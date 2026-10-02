@@ -130,11 +130,20 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 			return nil
 		},
 		func(errorResult computeapi.ErrorResult) error {
+			errType := string(errorResult.ErrorType)
+			if strings.Contains(errType, "AssetNotFound") {
+				msg := fmt.Sprintf("Asset `%s` not found.", qm.AssetRid)
+				if raw := qm.TemplateSources.AssetRid; raw != "" {
+					msg = fmt.Sprintf("Asset is `%s`, currently `%s`. No asset has that RID. Check that variable.", raw, qm.AssetRid)
+				}
+				response = backend.ErrDataResponseWithSource(backend.StatusNotFound, backend.ErrorSourceDownstream, msg)
+				return nil
+			}
+
 			errMsg := fmt.Sprintf("Compute error: %v (code: %v) [channel=%s, dataType=%s]", errorResult.ErrorType, errorResult.Code, qm.Channel, qm.ChannelDataType)
 
 			// The query's stored type and the channel's actual type disagree.
 			// Re-selecting the channel in the editor refreshes the stored type.
-			errType := string(errorResult.ErrorType)
 			if strings.Contains(errType, "ChannelHasWrongType") {
 				errMsg += ". Hint: The channel type in this query doesn't match what the API expects. " +
 					"Re-select the channel from the dropdown to update its type."

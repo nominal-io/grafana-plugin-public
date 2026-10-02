@@ -76,11 +76,13 @@ interface Run {
   queries: Map<string, QueryRun>;
 }
 
-// A query as sent for a Logs scroll page: the id of the line the page continues from, and whether
-// the page reads newer lines. Only request copies carry these; saved queries never do.
+// A query as sent to the backend. Only request copies carry these fields; saved queries never do.
 interface PageQuery extends NominalQuery {
+  // The line a Logs scroll page continues from, and whether the page reads newer lines.
   scrollId?: string;
   scrollNewer?: boolean;
+  // The RID text before interpolation, so backend errors can name the variable.
+  templateSources?: { assetRid?: string };
 }
 
 const runs = new Map<string, Run>();
@@ -444,7 +446,7 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     return DEFAULT_QUERY;
   }
 
-  applyTemplateVariables(query: NominalQuery, scopedVars: ScopedVars) {
+  applyTemplateVariables(query: NominalQuery, scopedVars: ScopedVars): PageQuery {
     if (query.queryType === QUERY_TYPE_SQL) {
       return {
         ...query,
@@ -478,6 +480,9 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       assetRid: getTemplateSrv().replace(query.assetRid || '', scopedVars),
       channel: getTemplateSrv().replace(query.channel || '', scopedVars),
       dataScopeName: getTemplateSrv().replace(query.dataScopeName || '', scopedVars),
+      // The RID text before interpolation, so backend errors can name the variable. Always assigned so a copied
+      // query with an interpolated RID drops it.
+      templateSources: query.assetRid?.includes('$') ? { assetRid: query.assetRid } : undefined,
     };
   }
 
