@@ -132,18 +132,9 @@ export function channelsToOptions(channels: Channel[]): ChannelOption[] {
   }));
 }
 
-function shouldPinTemplateFirst(raw: string, searchText: string): boolean {
-  const trimmed = searchText.trim();
-  if (!trimmed) {
-    return true;
-  }
-  return trimmed.startsWith('$') && raw.toLowerCase().startsWith(trimmed.toLowerCase());
-}
-
 /** Ranks the server results against searchText, then pins or appends the
  *  template-variable entry around them; the entry itself is never ranked.
- *  Ranking lives here so no caller can build the list without it, and so it sits
- *  next to shouldPinTemplateFirst: both decide position from searchText. */
+ *  Ranking lives here so no caller can build the list without it. */
 export function buildChannelOptions({
   channelResults,
   channel,
@@ -160,7 +151,7 @@ export function buildChannelOptions({
       value: channel.raw,
     };
     // Row 0 is the Combobox's default Enter target; a literal search must leave it to the best match.
-    if (shouldPinTemplateFirst(channel.raw, searchText)) {
+    if (!searchText.trim()) {
       options.unshift(templateOption);
     } else {
       options.push(templateOption);

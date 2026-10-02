@@ -296,7 +296,7 @@ describe('queryBuilderOptions', () => {
     expect(values).toEqual(['rpm', 'a.rpm.raw', 'ramp', '$rpm']);
   });
 
-  it('pins the template entry for blank or variable-prefix searches and appends it for literal searches', () => {
+  it('pins the template entry for a blank search and appends it for a typed one', () => {
     const channel = resolveTemplateValue('$chan', () => 'temperature');
     const channelResults = channelsToOptions([
       { name: 'temp.a', dataSource: 'ds', description: '', dataType: 'numeric' },
@@ -305,10 +305,7 @@ describe('queryBuilderOptions', () => {
       buildChannelOptions({ channelResults, channel, searchText }).map((option) => option.value);
 
     expect(values('')).toEqual(['$chan', 'temp.a']);
-    expect(values('$ch')).toEqual(['$chan', 'temp.a']);
-    expect(values('$chan')).toEqual(['$chan', 'temp.a']);
     expect(values('temp')).toEqual(['temp.a', '$chan']);
-    expect(values('$other')).toEqual(['temp.a', '$chan']);
   });
 
   it('builds channel combobox values for empty, plain, resolved, and unresolved channels', () => {
