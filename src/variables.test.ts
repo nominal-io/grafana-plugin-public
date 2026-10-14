@@ -208,18 +208,18 @@ describe('NominalVariableSupport.query', () => {
       beforeEach(() => {
         const inFlight = new Map<string, (reason: unknown) => void>();
         mockBackendSrv.post.mockImplementation(
-          (_url: string, _data: unknown, options?: { requestId?: string }) =>
+          (url: string, _data: unknown, options?: { requestId?: string }) =>
             new Promise((resolve, reject) => {
               if (options?.requestId) {
                 inFlight.get(options.requestId)?.({ cancelled: true });
                 inFlight.set(options.requestId, reject);
               }
-              setTimeout(() => resolve([]), 10);
+              setTimeout(() => resolve(url.endsWith('/datasets') ? { datasets: [], truncated: false } : []), 10);
             })
         );
       });
 
-      it.each(['assets($__searchFilter)', 'channels(ri.asset.1, , $__searchFilter)'])(
+      it.each(['assets($__searchFilter)', 'channels(ri.asset.1, , $__searchFilter)', 'datasets($__searchFilter)'])(
         'cancels the outdated %s search of a Scenes variable and marks it cancelled for Scenes',
         async (query) => {
           const { ds } = makeDataSource();
