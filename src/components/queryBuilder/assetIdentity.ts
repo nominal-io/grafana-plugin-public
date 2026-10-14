@@ -3,6 +3,8 @@ import { createBasicAsset, getSupportedScopeNames, type Asset } from '../../util
 export interface AssetIdentityState {
   selectedAsset: Asset | null;
   pendingAssetRid: string | null;
+  /** The lookup found no asset with the selected RID; selectedAsset is its placeholder. */
+  notFound: boolean;
 }
 
 export interface VisibleAssetIdentity {
@@ -12,7 +14,7 @@ export interface VisibleAssetIdentity {
 
 export type AssetIdentityAction =
   | { type: 'beginResolving'; rid: string }
-  | { type: 'resolveAsset'; rid: string; asset: Asset | null; fallbackLabel: string }
+  | { type: 'resolveAsset'; rid: string; asset: Asset | null; fallbackLabel: string; notFound?: boolean }
   | { type: 'cancelResolving'; rid: string }
   | { type: 'clear' };
 
@@ -20,6 +22,7 @@ export function createEmptyAssetIdentityState(): AssetIdentityState {
   return {
     selectedAsset: null,
     pendingAssetRid: null,
+    notFound: false,
   };
 }
 
@@ -46,6 +49,7 @@ export function assetIdentityReducer(state: AssetIdentityState, action: AssetIde
       return {
         selectedAsset,
         pendingAssetRid: null,
+        notFound: action.notFound ?? false,
       };
     }
     case 'cancelResolving':

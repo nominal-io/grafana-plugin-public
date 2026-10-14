@@ -1,6 +1,7 @@
 import React, { useSyncExternalStore } from 'react';
-import { css, keyframes } from '@emotion/css';
+import { css, cx } from '@emotion/css';
 import {
+  ClipboardButton,
   Combobox,
   RadioButtonGroup,
   InlineField,
@@ -9,24 +10,24 @@ import {
   MultiCombobox,
   useStyles2,
 } from '@grafana/ui';
-import { CoreApp, type GrafanaTheme2, type QueryEditorProps } from '@grafana/data';
+import { CoreApp, dateTimeFormat, type GrafanaTheme2, type QueryEditorProps, type TimeRange } from '@grafana/data';
 import type { DataQuery } from '@grafana/schema';
 import type { DataSource } from '../datasource';
-import { QUERY_TYPE_COMPUTE, QUERY_TYPE_SQL, type NominalDataSourceOptions, type NominalQuery } from '../types';
-import { getSupportedScopeNames } from '../utils/api';
+import {
+  isDatasetQuery,
+  QUERY_TYPE_COMPUTE,
+  QUERY_TYPE_SQL,
+  type NominalDataSourceOptions,
+  type NominalQuery,
+} from '../types';
+import { getSupportedScopeNames, type Dataset } from '../utils/api';
 import { useNominalQueryBuilder } from './queryBuilder/useNominalQueryBuilder';
+import type { SourceMode } from './queryBuilder/queryBuilderTypes';
 import { toAggregationComboboxOptions, toChannelOption } from './queryBuilder/queryBuilderOptions';
 import { SqlQueryEditor } from './SqlQueryEditor';
 import { NominalSignIn } from './NominalSignIn';
 
 type Props = QueryEditorProps<DataSource, NominalQuery, NominalDataSourceOptions>;
-
-const fadeInOut = keyframes({
-  '0%': { opacity: 0, transform: 'translateY(5px)' },
-  '20%': { opacity: 1, transform: 'translateY(0)' },
-  '80%': { opacity: 1, transform: 'translateY(0)' },
-  '100%': { opacity: 0, transform: 'translateY(-5px)' },
-});
 
 const getStyles = (theme: GrafanaTheme2) => ({
   root: css({
@@ -63,41 +64,35 @@ const getStyles = (theme: GrafanaTheme2) => ({
     borderRadius: theme.shape.radius.default,
     marginLeft: theme.spacing(0.75),
     marginRight: theme.spacing(1),
-  }),
-  ridWrapper: css({
-    position: 'relative',
+    // A block box, so a long value stays inside the summary instead of running past its edge.
     display: 'inline-block',
+    maxWidth: `calc(100% - ${theme.spacing(0.75)} - ${theme.spacing(1)})`,
+    verticalAlign: 'middle',
+    overflowWrap: 'anywhere',
   }),
-  ridClickTarget: css({
-    fontFamily: theme.typography.fontFamilyMonospace,
-    color: theme.colors.primary.text,
-    cursor: 'pointer',
-    textDecoration: 'underline',
-    textDecorationStyle: 'dotted',
-    textDecorationColor: theme.colors.primary.shade,
-    marginLeft: theme.spacing(0.75),
-    marginRight: theme.spacing(1),
-    fontSize: theme.typography.bodySmall.fontSize,
-    transition: 'background-color 0.15s ease, padding 0.15s ease',
-    '&:hover': {
-      backgroundColor: theme.colors.action.hover,
-      borderRadius: theme.shape.radius.default,
-      padding: theme.spacing(0.125, 0.375),
-    },
-  }),
-  copiedMessage: css({
-    position: 'absolute',
-    top: theme.spacing(-3),
-    left: theme.spacing(0.75),
-    backgroundColor: theme.colors.success.shade,
-    color: theme.colors.success.text,
-    padding: theme.spacing(0.25, 0.75),
-    borderRadius: theme.shape.radius.default,
-    fontSize: theme.typography.bodySmall.fontSize,
+  summaryName: css({
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    border: `1px solid ${theme.colors.success.border}`,
-    zIndex: theme.zIndex.tooltip,
-    animation: `${fadeInOut} 2s ease-in-out`,
+  }),
+  // The button is an unbreakable inline box, so a RID wider than the summary would run past its edge.
+  ridButton: css({
+    fontFamily: theme.typography.fontFamilyMonospace,
+    maxWidth: '100%',
+  }),
+  ridText: css({
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  }),
+  // The notice describes the options in the dataset menu, so it shows only while the menu is open: the Combobox
+  // sets aria-expanded on its input, which must sit in the element directly before the notice.
+  searchNotice: css({
+    color: theme.colors.text.secondary,
+    display: 'none',
+    '*:has([aria-expanded="true"]) + &': { display: 'inline' },
+  }),
+  rangeWarning: css({
+    color: theme.colors.warning.text,
   }),
   scopeCount: css({
     color: theme.colors.success.text,
@@ -106,7 +101,69 @@ const getStyles = (theme: GrafanaTheme2) => ({
   }),
 });
 
-function BuilderQueryEditor({ query, onChange, onRunQuery, datasource }: Props) {
+function SourceSummary({
+  label,
+  name,
+  rid,
+  children,
+}: {
+  label: string;
+  name: string;
+  rid: string;
+  children?: React.ReactNode;
+}) {
+  const styles = useStyles2(getStyles);
+  return (
+    <div className={styles.assetSummary}>
+      <span className={styles.summaryLabel}>{label}:</span>
+      <span className={cx(styles.summaryPill, styles.summaryName)} title={name}>
+        {name}
+      </span>
+      <span className={styles.summaryLabel}>RID:</span>
+      <ClipboardButton
+        getText={() => rid}
+        fill="text"
+        size="sm"
+        icon="copy"
+        tooltip="Copy RID"
+        className={styles.ridButton}
+      >
+        <span className={styles.ridText}>{rid}</span>
+      </ClipboardButton>
+      {children}
+    </div>
+  );
+}
+
+function DatasetDataRange({ dataset, range, timeZone }: { dataset: Dataset; range?: TimeRange; timeZone?: string }) {
+  const styles = useStyles2(getStyles);
+  const { startMs, endMs } = dataset;
+  if (startMs === undefined || endMs === undefined) {
+    return null;
+  }
+  const outside = range !== undefined && (range.to.valueOf() < startMs || range.from.valueOf() > endMs);
+  return (
+    <>
+      <span className={styles.summaryLabel}>Data:</span>
+      <span className={styles.summaryPill}>
+        {dateTimeFormat(startMs, { timeZone })} to {dateTimeFormat(endMs, { timeZone })}
+      </span>
+      {outside && <span className={styles.rangeWarning}>No data in the selected time range</span>}
+    </>
+  );
+}
+
+const COMBOBOX_PROPS = { width: 'auto', minWidth: 30, maxWidth: 100, createCustomValue: true } as const;
+
+function BuilderQueryEditor({
+  query,
+  onChange,
+  onRunQuery,
+  datasource,
+  data,
+  range,
+  mode,
+}: Props & { mode: SourceMode }) {
   const styles = useStyles2(getStyles);
   // Grafana's Combobox can repeat a selection the query already holds. In Explore
   // each onChange re-renders synchronously, so the repeats loop until React aborts
@@ -121,63 +178,80 @@ function BuilderQueryEditor({ query, onChange, onRunQuery, datasource }: Props) 
     },
     [onChange]
   );
-  const { state, commands } = useNominalQueryBuilder({
+  const timeRange = range ?? data?.timeRange;
+  const timeZone = data?.request?.timezone;
+  const { asset, dataset, channel, aggregation, source, configComplete } = useNominalQueryBuilder({
     query,
     onChange: onChangeIfChanged,
     onRunQuery,
     datasourceUrl: datasource.url,
+    mode,
+    timeZone,
+    scopedVars: data?.request?.scopedVars,
   });
 
   const aggregationOptions = React.useMemo(
-    () => toAggregationComboboxOptions(state.aggregationState.options),
-    [state.aggregationState.options]
+    () => toAggregationComboboxOptions(aggregation.aggregationState.options),
+    [aggregation.aggregationState.options]
   );
 
   return (
     <div className={styles.root}>
-      <div className={styles.editorBox(state.configComplete)}>
+      <div className={styles.editorBox(configComplete)}>
         <Stack gap={1} direction="column">
           <Stack gap={1} direction="row" wrap alignItems="center" data-testid="query-editor-asset-scope-row">
-            {/* Asset Selection */}
-            <InlineField label="Asset" labelWidth={8}>
-              <Combobox
-                id="nominal-query-asset-picker"
-                value={state.assetSelectValue}
-                options={state.assetOptions}
-                onChange={(selection) => commands.selectAsset(selection.value)}
-                placeholder="Search assets or paste a RID..."
-                createCustomValue
-                isClearable={false}
-                width="auto"
-                minWidth={30}
-                maxWidth={100}
-                data-testid="asset-combobox"
-              />
-            </InlineField>
+            {mode === 'dataset' ? (
+              <InlineField label="Dataset" labelWidth={8} invalid={!!dataset.datasetError} error={dataset.datasetError}>
+                <Combobox
+                  key="dataset"
+                  id="nominal-query-dataset-picker"
+                  value={dataset.datasetSelectValue}
+                  options={dataset.datasetOptions}
+                  onChange={(selection) => dataset.selectDataset(selection.value)}
+                  placeholder="Search datasets or paste a RID..."
+                  isClearable={false}
+                  {...COMBOBOX_PROPS}
+                  data-testid="dataset-combobox"
+                />
+              </InlineField>
+            ) : (
+              <InlineField label="Asset" labelWidth={8} invalid={!!asset.assetError} error={asset.assetError}>
+                <Combobox
+                  key="asset"
+                  id="nominal-query-asset-picker"
+                  value={asset.assetSelectValue}
+                  options={asset.assetOptions}
+                  onChange={(selection) => asset.selectAsset(selection.value)}
+                  placeholder="Search assets or paste a RID..."
+                  isClearable={false}
+                  {...COMBOBOX_PROPS}
+                  data-testid="asset-combobox"
+                />
+              </InlineField>
+            )}
+            {mode === 'dataset' && dataset.searchTruncated && (
+              <span className={styles.searchNotice}>More datasets may match. Refine your search.</span>
+            )}
 
-            {state.assetComplete && (
-              <InlineField label="Data scope" labelWidth={12} loading={!state.selectedAsset && state.assetComplete}>
+            {mode === 'asset' && source.complete && (
+              <InlineField label="Data scope" labelWidth={12} loading={!asset.selectedAsset}>
                 <Combobox
                   id="nominal-query-data-scope-picker"
                   value={query?.dataScopeName || ''}
-                  onChange={(selection) => commands.selectDataScope(selection.value)}
-                  options={state.dataScopeOptions}
+                  onChange={(selection) => asset.selectDataScope(selection.value)}
+                  options={asset.dataScopeOptions}
                   placeholder="Choose scope or use $variable..."
-                  width="auto"
-                  minWidth={30}
-                  maxWidth={100}
                   isClearable={false}
-                  createCustomValue
+                  {...COMBOBOX_PROPS}
                   data-testid="data-scope-combobox"
                 />
               </InlineField>
             )}
           </Stack>
 
-          {/* Channel Selection - only show if asset is selected */}
-          {state.assetComplete && (
+          {source.complete && (
             <Stack gap={1} direction="row" wrap alignItems="center" data-testid="query-editor-channel-aggregation-row">
-              {state.hasChannelSearch && (
+              {source.canSearchChannels && (
                 <InlineField label="Channel" labelWidth={8}>
                   {/*
                     TODO: add Combobox prefixIcon after bumping @grafana/ui to >=12.3.0;
@@ -185,32 +259,29 @@ function BuilderQueryEditor({ query, onChange, onRunQuery, datasource }: Props) 
                   */}
                   <Combobox
                     id="nominal-query-channel-picker"
-                    key={`${state.resolvedAssetRid || 'no-asset'}-${state.resolvedDataScopeName}`}
-                    value={state.channelSelectValue}
-                    onChange={(selection) => commands.selectChannel(toChannelOption(selection))}
-                    options={state.channelOptions}
+                    key={source.channelPickerKey}
+                    value={channel.channelSelectValue}
+                    onChange={(selection) => channel.selectChannel(toChannelOption(selection))}
+                    options={channel.channelOptions}
                     placeholder="Search for channel..."
-                    width="auto"
-                    minWidth={30}
-                    maxWidth={100}
-                    createCustomValue
                     isClearable={false}
+                    {...COMBOBOX_PROPS}
                     data-testid="channel-combobox"
                   />
                 </InlineField>
               )}
 
               {query?.channel && (
-                <InlineField label="Aggregation(s)" tooltip={state.aggregationState.tooltip}>
-                  {state.aggregationState.kind === 'string' ? (
-                    <Input value={state.aggregationState.value[0]} disabled readOnly width={10} />
-                  ) : state.aggregationState.kind === 'log' ? (
-                    <Input value={state.aggregationState.value[0]} disabled readOnly width={12} />
+                <InlineField label="Aggregation(s)" tooltip={aggregation.aggregationState.tooltip}>
+                  {aggregation.aggregationState.kind === 'string' ? (
+                    <Input value={aggregation.aggregationState.value[0]} disabled readOnly width={10} />
+                  ) : aggregation.aggregationState.kind === 'log' ? (
+                    <Input value={aggregation.aggregationState.value[0]} disabled readOnly width={12} />
                   ) : (
                     <MultiCombobox
                       options={aggregationOptions}
-                      value={state.aggregationState.value}
-                      onChange={commands.changeAggregations}
+                      value={aggregation.aggregationState.value}
+                      onChange={aggregation.changeAggregations}
                       placeholder="Select aggregations..."
                       width="auto"
                       minWidth={40}
@@ -224,33 +295,16 @@ function BuilderQueryEditor({ query, onChange, onRunQuery, datasource }: Props) 
           )}
         </Stack>
 
-        {/* Asset info display - compact single line */}
-        {state.selectedAsset && (
-          <div className={styles.assetSummary}>
-            <span className={styles.summaryLabel}>Asset:</span>
-            <span className={styles.summaryPill}>
-              {state.selectedAsset.title}
-            </span>
-            <span className={styles.summaryLabel}>RID:</span>
-            <span className={styles.ridWrapper}>
-              <span
-                onClick={commands.copySelectedAssetRid}
-                title="Click to copy RID"
-                className={styles.ridClickTarget}
-              >
-                {state.selectedAsset.rid}
-              </span>
-              {state.showCopiedMessage && (
-                <span className={styles.copiedMessage}>
-                  ✓ Copied to clipboard
-                </span>
-              )}
-            </span>
+        {mode === 'asset' && asset.selectedAsset && (
+          <SourceSummary label="Asset" name={asset.selectedAsset.title} rid={asset.selectedAsset.rid}>
             <span className={styles.summaryLabel}>Data Scopes:</span>
-            <span className={styles.scopeCount}>
-              {getSupportedScopeNames(state.selectedAsset).length}
-            </span>
-          </div>
+            <span className={styles.scopeCount}>{getSupportedScopeNames(asset.selectedAsset).length}</span>
+          </SourceSummary>
+        )}
+        {mode === 'dataset' && dataset.selectedDataset && (
+          <SourceSummary label="Dataset" name={dataset.selectedDataset.name} rid={dataset.selectedDataset.rid}>
+            <DatasetDataRange dataset={dataset.selectedDataset} range={timeRange} timeZone={timeZone} />
+          </SourceSummary>
         )}
       </div>
     </div>
@@ -297,11 +351,22 @@ const ownedValues = (query: NominalQuery, api: QueryAPI) =>
 const removedFields = (fields: Partial<NominalQuery>, app?: CoreApp) =>
   app === CoreApp.UnifiedAlerting ? Object.fromEntries(Object.keys(fields).map((key) => [key, undefined])) : {};
 
-export function QueryEditor({ query, onChange, onRunQuery, datasource, app }: Props) {
+export function QueryEditor(props: Props) {
+  const { query, onChange, onRunQuery, app, datasource } = props;
   const activeAPI: QueryAPI = query.queryType === QUERY_TYPE_SQL ? QUERY_TYPE_SQL : QUERY_TYPE_COMPUTE;
   // Remounting the builder after sign-in reloads the asset, data scope and channel lookups that failed signed out.
   const { signIns } = useSyncExternalStore(datasource.subscribeOAuthState, datasource.getOAuthState);
   const inactiveAPI: QueryAPI = activeAPI === QUERY_TYPE_SQL ? QUERY_TYPE_COMPUTE : QUERY_TYPE_SQL;
+  // Switching the source writes nothing, so the choice is held until the query's source changes: by a pick, or
+  // because Explore replaced the query while the editor stayed mounted.
+  const source = JSON.stringify([query.datasetRid, query.assetRid, query.dataScopeName]);
+  const [held, setHeld] = React.useState<{ mode: SourceMode; source: string }>();
+  const mode = held?.source === source ? held.mode : isDatasetQuery(query) ? 'dataset' : 'asset';
+  React.useEffect(() => {
+    if (held && held.source !== source) {
+      setHeld(undefined);
+    }
+  }, [held, source]);
 
   // Fields of the API not in use, kept out of the saved query so a leftover such as assetRid '$asset' cannot
   // re-run a SQL panel, and restored on switching back. Explore can replace the query while the editor stays
@@ -322,7 +387,11 @@ export function QueryEditor({ query, onChange, onRunQuery, datasource, app }: Pr
       const [clean, stale] = splitFields(current, ownedBy(inactiveAPI));
       const fields = Object.keys(stale).length > 0 ? stale : remembered();
       inactive.current = fields && { fields, sent: ownedValues(clean, activeAPI) };
-      onChange({ ...removedFields({ ...retired, ...stale }, app), ...clean });
+      // An edit can also leave out fields of the API in use, such as assetRid when a dataset is picked.
+      const dropped = Object.fromEntries(
+        Object.entries(latest.current).filter(([key]) => key in FIELD_API && !(key in clean))
+      );
+      onChange({ ...removedFields({ ...retired, ...dropped, ...stale }, app), ...clean });
     },
     [activeAPI, inactiveAPI, app, onChange, remembered]
   );
@@ -341,17 +410,41 @@ export function QueryEditor({ query, onChange, onRunQuery, datasource, app }: Pr
   return (
     <Stack direction="column" gap={1}>
       <NominalSignIn datasource={datasource} onSignedIn={onRunQuery} />
-      <InlineField label="Query API" labelWidth="auto" tooltip="Choose how this query reads Nominal data. Other queries can use either API on the same data source.">
-        <RadioButtonGroup
-          aria-label="Query API"
-          value={activeAPI}
-          options={[{ label: 'Compute', value: QUERY_TYPE_COMPUTE }, { label: 'SQL', value: QUERY_TYPE_SQL }]}
-          onChange={onQueryAPIChange}
-        />
-      </InlineField>
-      {activeAPI === QUERY_TYPE_SQL
-        ? <SqlQueryEditor query={query} onChange={onEdit} onRunQuery={onRunQuery} />
-        : <BuilderQueryEditor key={signIns} query={query} onChange={onEdit} onRunQuery={onRunQuery} datasource={datasource} />}
+      <Stack direction="row" gap={1} wrap>
+        <InlineField
+          label="Query API"
+          labelWidth="auto"
+          tooltip="Choose how this query reads Nominal data. Other queries can use either API on the same data source."
+        >
+          <RadioButtonGroup
+            aria-label="Query API"
+            value={activeAPI}
+            options={[
+              { label: 'Compute', value: QUERY_TYPE_COMPUTE },
+              { label: 'SQL', value: QUERY_TYPE_SQL },
+            ]}
+            onChange={onQueryAPIChange}
+          />
+        </InlineField>
+        {activeAPI === QUERY_TYPE_COMPUTE && (
+          <InlineField label="Source" labelWidth="auto">
+            <RadioButtonGroup
+              aria-label="Source"
+              value={mode}
+              options={[
+                { label: 'Asset', value: 'asset' },
+                { label: 'Dataset', value: 'dataset' },
+              ]}
+              onChange={(picked: SourceMode) => setHeld({ mode: picked, source })}
+            />
+          </InlineField>
+        )}
+      </Stack>
+      {activeAPI === QUERY_TYPE_SQL ? (
+        <SqlQueryEditor query={query} onChange={onEdit} onRunQuery={onRunQuery} />
+      ) : (
+        <BuilderQueryEditor key={signIns} {...props} onChange={onEdit} mode={mode} />
+      )}
     </Stack>
   );
 }

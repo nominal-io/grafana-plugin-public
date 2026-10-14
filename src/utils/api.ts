@@ -1,6 +1,12 @@
 import { getBackendSrv } from '@grafana/runtime';
 import resourceRoutes from '../resourceRoutes.json';
 
+/** The plugin backend's own message for a request it rejected, or the fallback. */
+export const badRequestMessage = (error: unknown, fallback: string): string => {
+  const { status, data } = (error ?? {}) as { status?: number; data?: { error?: unknown } };
+  return status === 400 && typeof data?.error === 'string' ? data.error : fallback;
+};
+
 export type WeakTimestampType = 'ABSOLUTE' | 'RELATIVE' | 'PENDING' | 'UNKNOWN';
 
 export interface Duration {
@@ -110,12 +116,6 @@ export const fetchAnyAssetByRid = async (datasourceUrl: string, rid: string): Pr
   return response?.[rid] ?? null;
 };
 
-/** Fetches a single asset by its exact RID, only if it has a data scope. */
-export const fetchAssetByRid = async (datasourceUrl: string, rid: string): Promise<Asset | null> => {
-  const asset = await fetchAnyAssetByRid(datasourceUrl, rid);
-  return asset && asset.dataScopes?.length > 0 ? asset : null;
-};
-
 /** Searches all assets, including those without supported data scopes. */
 export const searchAllAssets = async (datasourceUrl: string, searchText: string): Promise<Asset[]> => {
   const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.searchAssets}`, {
@@ -162,4 +162,31 @@ export const searchChannels = async (
     ? await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.channels}`, requestBody, { requestId: options.requestId })
     : await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.channels}`, requestBody);
   return response?.channels ?? [];
+};
+
+export interface Dataset {
+  rid: string;
+  name: string;
+  startMs?: number;
+  endMs?: number;
+}
+
+/**
+ * Searches datasets, most recently ingested first. `truncated` means more datasets may match;
+ * `partial` means a later page failed, so the list stopped early.
+ */
+export const searchDatasets = async (
+  datasourceUrl: string,
+  searchText: string
+): Promise<{ datasets: Dataset[]; truncated: boolean; partial: boolean }> => {
+  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.datasets}`, {
+    searchText: searchText || '',
+  });
+  return response ?? { datasets: [], truncated: false, partial: false };
+};
+
+/** Fetches datasets by exact RID. Unknown RIDs are skipped. */
+export const fetchDatasetsByRid = async (datasourceUrl: string, rids: string[]): Promise<Dataset[]> => {
+  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.datasetsByRid}`, { rids });
+  return response ?? [];
 };

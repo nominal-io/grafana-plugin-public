@@ -57,8 +57,8 @@ func (e *workspaceLookupError) Unwrap() error { return e.err }
 // executeSQLQuery expands macros, runs the query and shapes the result for its format.
 func (e *NominalQueryExecution) executeSQLQuery(ctx context.Context, prepared preparedQuery) (response backend.DataResponse) {
 	defer recoverQuery(ctx, "SQL query", &response)
-	if err := e.datasource.sqlErr; err != nil {
-		return backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, err.Error())
+	if e.datasource.sqlService == nil {
+		return backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, errNoSQLService.Error())
 	}
 	query := prepared.SQL
 	if query.Format == sqlutil.FormatOptionLogs {

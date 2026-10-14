@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useState } from 'react';
+import type { ScopedVars } from '@grafana/data';
 import { getTemplateSrv } from '@grafana/runtime';
-import type { NominalQuery } from '../../types';
-import type { QueryBuilderModel } from './queryBuilderTypes';
+import { isCompleteComputeQuery, type NominalQuery } from '../../types';
+import type { SourceMode } from './queryBuilderTypes';
 import { useAssetSelection } from './useAssetSelection';
+import { useDatasetSelection } from './useDatasetSelection';
 import { useChannelOptions } from './useChannelOptions';
 import { useAggregationRun } from './useAggregationRun';
 import { resolveQueryTemplateValues, resolveTemplateValue } from './templateResolution';
@@ -14,6 +16,9 @@ interface UseNominalQueryBuilderArgs {
   onChange: (query: NominalQuery) => void;
   onRunQuery: () => void;
   datasourceUrl: string;
+  mode: SourceMode;
+  timeZone?: string;
+  scopedVars?: ScopedVars;
 }
 
 export function useNominalQueryBuilder({
@@ -21,18 +26,22 @@ export function useNominalQueryBuilder({
   onChange,
   onRunQuery,
   datasourceUrl,
-}: UseNominalQueryBuilderArgs): QueryBuilderModel {
-  // Track whether the user has interacted with query fields - prevents auto-clearing on
-  // initial load. Cross-cutting: written by asset + channel commands, read by the asset
-  // dependent-fields effect. Owned here so it is single-sourced.
+  mode,
+  timeZone,
+  scopedVars,
+}: UseNominalQueryBuilderArgs) {
+  // Whether the user has edited the source or channel, so loading a saved query does not rewrite it.
+  // Set by the asset, dataset and channel commands; read by the asset and channel hooks.
   const [hasUserInteracted, setHasUserInteracted] = useState(false);
   const markInteracted = useCallback(() => setHasUserInteracted(true), []);
-  const [showCopiedMessage, setShowCopiedMessage] = useState(false);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   // Compute resolved values on every render - these change when template variables change.
   // Child hooks memoize work from the primitive fields, not these object identities.
-  const replaceTemplateValue = useCallback((value: string) => getTemplateSrv().replace(value), []);
+  // The last run's scopedVars carry a repeated panel's own value of the repeat variable.
+  const replaceTemplateValue = useCallback(
+    (value: string) => getTemplateSrv().replace(value, scopedVars),
+    [scopedVars]
+  );
   const queryResolution = resolveQueryTemplateValues({ query, replace: replaceTemplateValue });
   const resolveTemplateText = useCallback(
     (value: string) => resolveTemplateValue(value, replaceTemplateValue),
@@ -46,90 +55,43 @@ export function useNominalQueryBuilder({
     assetRidResolution: queryResolution.assetRid,
     dataScopeResolution: queryResolution.dataScopeName,
     resolveTemplateText,
-    hasUserInteracted,
+    // The asset hook fills in data scopes only while Asset is the chosen source, so a lookup that
+    // finishes after a switch to Dataset does not write to the query.
+    hasUserInteracted: hasUserInteracted && mode === 'asset',
     markInteracted,
+    active: mode === 'asset',
   });
+
+  const dataset = useDatasetSelection({
+    query,
+    onChange,
+    datasourceUrl,
+    datasetRidResolution: queryResolution.datasetRid,
+    markInteracted,
+    active: mode === 'dataset',
+    timeZone,
+  });
+
+  const source = mode === 'dataset' ? dataset.channelSource : asset.channelSource;
 
   const channel = useChannelOptions({
     query,
     onChange,
-    selectedAsset: asset.selectedAsset,
+    dataSourceRids: source.dataSourceRids,
     channelResolution: queryResolution.channel,
-    dataScopeResolution: queryResolution.dataScopeName,
     datasourceUrl,
+    hasUserInteracted,
     markInteracted,
   });
 
-  const aggregation = useAggregationRun({ query, onChange, onRunQuery });
+  const aggregation = useAggregationRun({
+    query,
+    onChange,
+    onRunQuery,
+    channelDataType: channel.channelDataType,
+  });
 
-  const showCopiedForDuration = useCallback(() => {
-    clearTimeout(copiedTimerRef.current);
-    setShowCopiedMessage(true);
-    copiedTimerRef.current = setTimeout(() => {
-      setShowCopiedMessage(false);
-    }, 2000);
-  }, []);
+  const configComplete = source.complete && isCompleteComputeQuery(query);
 
-  const copyToClipboard = useCallback(
-    async (text: string) => {
-      try {
-        await navigator.clipboard.writeText(text);
-      } catch {
-        const textArea = document.createElement('textarea');
-        textArea.value = text;
-        document.body.appendChild(textArea);
-        textArea.select();
-        // eslint-disable-next-line @typescript-eslint/no-deprecated
-        document.execCommand('copy');
-        document.body.removeChild(textArea);
-      }
-
-      showCopiedForDuration();
-    },
-    [showCopiedForDuration]
-  );
-
-  const copySelectedAssetRid = useCallback(() => {
-    if (asset.selectedAsset) {
-      copyToClipboard(asset.selectedAsset.rid);
-    }
-  }, [copyToClipboard, asset.selectedAsset]);
-
-  useEffect(() => {
-    return () => clearTimeout(copiedTimerRef.current);
-  }, []);
-
-  // Step completion status. Asset is complete only when the saved RID actually
-  // resolves - a template variable without a value does not open the
-  // scope/channel fields.
-  const assetComplete = queryResolution.assetRid.resolved !== '' && queryResolution.assetRid.isResolved;
-  const configComplete = assetComplete && Boolean(query?.dataScopeName) && Boolean(query?.channel);
-  // Show the channel selector whenever an asset is selected (even if dataScopes is empty).
-  const hasChannelSearch = asset.selectedAsset !== null;
-
-  return {
-    state: {
-      selectedAsset: asset.selectedAsset,
-      assetOptions: asset.assetOptions,
-      assetSelectValue: asset.assetSelectValue,
-      dataScopeOptions: asset.dataScopeOptions,
-      channelOptions: channel.channelOptions,
-      channelSelectValue: channel.channelSelectValue,
-      resolvedAssetRid: queryResolution.assetRid.resolved,
-      resolvedDataScopeName: queryResolution.dataScopeName.resolved,
-      resolvedChannel: queryResolution.channel.resolved,
-      assetComplete,
-      configComplete,
-      hasChannelSearch,
-      showCopiedMessage,
-      aggregationState: aggregation.aggregationState,
-    },
-    commands: {
-      selectAsset: asset.selectAsset,
-      selectDataScope: asset.selectDataScope,
-      selectChannel: channel.selectChannel,
-      changeAggregations: aggregation.changeAggregations,
-      copySelectedAssetRid,
-    },
-  };
+  return { asset, dataset, channel, aggregation, source, configComplete };
 }

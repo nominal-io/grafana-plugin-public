@@ -2,7 +2,7 @@ import {
   Asset,
   DataScope,
   createBasicAsset,
-  fetchAssetByRid,
+  fetchAnyAssetByRid,
   getDataSourceRid,
   searchChannels,
   getSupportedScopeNames,
@@ -117,22 +117,22 @@ describe('createBasicAsset', () => {
   });
 });
 
-describe('fetchAssetByRid', () => {
+describe('fetchAnyAssetByRid', () => {
   it('returns null for empty RID', async () => {
-    const result = await fetchAssetByRid(DATASOURCE_URL, '');
+    const result = await fetchAnyAssetByRid(DATASOURCE_URL, '');
     expect(result).toBeNull();
     expect(post).not.toHaveBeenCalled();
   });
 
   it('returns null for RID not starting with "ri."', async () => {
-    const result = await fetchAssetByRid(DATASOURCE_URL, 'not-a-valid-rid');
+    const result = await fetchAnyAssetByRid(DATASOURCE_URL, 'not-a-valid-rid');
     expect(result).toBeNull();
     expect(post).not.toHaveBeenCalled();
   });
 
   it('calls batch lookup endpoint with correct URL and payload', async () => {
     post.mockResolvedValue({});
-    await fetchAssetByRid(DATASOURCE_URL, VALID_RID);
+    await fetchAnyAssetByRid(DATASOURCE_URL, VALID_RID);
     expect(post).toHaveBeenCalledWith(
       `${DATASOURCE_URL}/assets-by-rid`,
       [VALID_RID]
@@ -148,30 +148,21 @@ describe('fetchAssetByRid', () => {
     };
     post.mockResolvedValue({ [VALID_RID]: asset });
 
-    const result = await fetchAssetByRid(DATASOURCE_URL, VALID_RID);
+    const result = await fetchAnyAssetByRid(DATASOURCE_URL, VALID_RID);
     expect(result).toEqual(asset);
-  });
-
-  it('returns null when asset has empty dataScopes', async () => {
-    post.mockResolvedValue({
-      [VALID_RID]: { rid: VALID_RID, title: 'Empty', dataScopes: [] },
-    });
-
-    const result = await fetchAssetByRid(DATASOURCE_URL, VALID_RID);
-    expect(result).toBeNull();
   });
 
   it('returns null when RID is not in response map', async () => {
     post.mockResolvedValue({});
 
-    const result = await fetchAssetByRid(DATASOURCE_URL, VALID_RID);
+    const result = await fetchAnyAssetByRid(DATASOURCE_URL, VALID_RID);
     expect(result).toBeNull();
   });
 
   it('propagates API errors to caller', async () => {
     post.mockRejectedValue(new Error('Network error'));
 
-    await expect(fetchAssetByRid(DATASOURCE_URL, VALID_RID)).rejects.toThrow('Network error');
+    await expect(fetchAnyAssetByRid(DATASOURCE_URL, VALID_RID)).rejects.toThrow('Network error');
   });
 });
 
