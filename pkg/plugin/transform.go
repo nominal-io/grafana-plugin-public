@@ -248,7 +248,7 @@ func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel) data.Frames {
 		if labels != nil {
 			frame.Meta = &data.FrameMeta{Type: data.FrameTypeTimeSeriesMulti, TypeVersion: data.FrameTypeVersion{0, 1}}
 		}
-		valueField := data.NewField("value", fieldLabels, agg.Values)
+		valueField := data.NewField("value", fieldLabels, agg.fieldValues())
 		valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
 		frame.Fields = append(frame.Fields, data.NewField("time", nil, agg.TimePoints), valueField)
 		frames = append(frames, frame)

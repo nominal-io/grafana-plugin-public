@@ -506,6 +506,28 @@ func TestDisplayNameFromDS(t *testing.T) {
 		}
 	})
 
+	t.Run("LTTB value field is nullable only when a value is missing", func(t *testing.T) {
+		for _, tc := range []struct {
+			nulls []bool
+			want  data.FieldType
+		}{
+			{nil, data.FieldTypeFloat64},
+			{[]bool{false, true}, data.FieldTypeNullableFloat64},
+		} {
+			plot := computeapi.ArrowPlot{ArrowBinary: createTestArrowTwoColumn("timestamp", "value", []int64{100, 200}, []float64{1, 2}, tc.nulls)}
+			result := computeapi.ComputeWithUnitsResult{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
+				computeapi.NewComputeNodeResponseFromArrowNumeric(plot))}
+			qm := NominalQueryModel{Channel: "temperature", Aggregations: []string{AggLTTB}}
+			resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
+			if resp.Error != nil {
+				t.Fatalf("unexpected error: %v", resp.Error)
+			}
+			if got := resp.Frames[0].Fields[1].Type(); got != tc.want {
+				t.Errorf("nulls %v: value type = %s, want %s", tc.nulls, got, tc.want)
+			}
+		}
+	})
+
 	t.Run("enum path with data sets DisplayNameFromDS to channel name", func(t *testing.T) {
 		result := createMockEnumComputeResult("on", "off")
 		qm := NominalQueryModel{
@@ -994,7 +1016,8 @@ func TestGroupedNumericResponse(t *testing.T) {
 				value := frame.Fields[1]
 				var got []float64
 				for j := 0; j < value.Len(); j++ {
-					got = append(got, *value.At(j).(*float64))
+					v, _ := value.FloatAt(j)
+					got = append(got, v)
 				}
 				if frame.Name != w.name || value.Config.DisplayNameFromDS != w.name || !maps.Equal(value.Labels, w.labels) || !slices.Equal(got, w.values) {
 					t.Errorf("frame %d = %q %v %v (display %q), want %q %v %v", i, frame.Name, value.Labels, got, value.Config.DisplayNameFromDS, w.name, w.labels, w.values)
