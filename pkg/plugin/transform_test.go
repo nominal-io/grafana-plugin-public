@@ -1022,6 +1022,9 @@ func TestGroupedNumericResponse(t *testing.T) {
 				if frame.Name != w.name || value.Config.DisplayNameFromDS != w.name || !maps.Equal(value.Labels, w.labels) || !slices.Equal(got, w.values) {
 					t.Errorf("frame %d = %q %v %v (display %q), want %q %v %v", i, frame.Name, value.Labels, got, value.Config.DisplayNameFromDS, w.name, w.labels, w.values)
 				}
+				if value.Type() != data.FieldTypeFloat64 {
+					t.Errorf("frame %d value type = %s, want float64 when no value is missing", i, value.Type())
+				}
 				if frame.Meta == nil || frame.Meta.Type != data.FrameTypeTimeSeriesMulti || frame.Meta.TypeVersion != (data.FrameTypeVersion{0, 1}) {
 					t.Errorf("frame %d meta = %+v, want timeseries-multi 0.1", i, frame.Meta)
 				}

@@ -55,7 +55,7 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 					"entries", result.LogLines.Len())
 				response.Frames = append(response.Frames, frame)
 			} else {
-				response.Frames = framesFor(result, qm, e.splitGroupLimit(qm), e.nonFiniteOK)
+				response.Frames = framesFor(result, qm, e.splitGroupLimit(qm), e.nulls)
 				log.DefaultLogger.Debug("Successfully processed query", "frames", len(response.Frames))
 				// The fieldless frame carries the warning, since Grafana shows notices only from frames.
 				if _, ok := noMatchNotice(qm); ok && len(response.Frames) == 0 {
@@ -163,7 +163,7 @@ func (e *NominalQueryExecution) splitGroupLimit(qm NominalQueryModel) int {
 
 // framesFor builds the frames of a decoded numeric or enum result, one set per group in label order.
 // A positive limit keeps only that many groups and adds a warning to the first frame.
-func framesFor(result TransformResult, qm NominalQueryModel, limit int, nonFiniteOK bool) data.Frames {
+func framesFor(result TransformResult, qm NominalQueryModel, limit int, nulls nullability) data.Frames {
 	slices.SortStableFunc(result.Groups, func(a, b seriesGroup) int {
 		return naturalCompare(a.Labels.String(), b.Labels.String())
 	})
@@ -173,7 +173,7 @@ func framesFor(result TransformResult, qm NominalQueryModel, limit int, nonFinit
 	}
 	var frames data.Frames
 	for _, g := range result.Groups {
-		frames = append(frames, groupFrames(g, result.IsEnum, qm, nonFiniteOK)...)
+		frames = append(frames, groupFrames(g, result.IsEnum, qm, nulls)...)
 	}
 	if len(frames) > 0 && limit > 0 && total > limit {
 		shown := fmt.Sprintf("the first %d", limit)
@@ -189,7 +189,7 @@ func framesFor(result TransformResult, qm NominalQueryModel, limit int, nonFinit
 	return frames
 }
 
-func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel, nonFiniteOK bool) data.Frames {
+func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel, nulls nullability) data.Frames {
 	labels := g.Labels
 	suffix := labelPairs(labels)
 	named := func(name string) string {
@@ -248,7 +248,7 @@ func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel, nonFiniteOK b
 		if labels != nil {
 			frame.Meta = &data.FrameMeta{Type: data.FrameTypeTimeSeriesMulti, TypeVersion: data.FrameTypeVersion{0, 1}}
 		}
-		valueField := data.NewField("value", fieldLabels, agg.fieldValues(nonFiniteOK))
+		valueField := data.NewField("value", fieldLabels, agg.fieldValues(nulls))
 		valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
 		frame.Fields = append(frame.Fields, data.NewField("time", nil, agg.TimePoints), valueField)
 		frames = append(frames, frame)
