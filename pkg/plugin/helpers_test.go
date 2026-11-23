@@ -821,10 +821,17 @@ type errorCountingLogger struct {
 
 func (l *errorCountingLogger) Error(string, ...any) { l.errors.Add(1) }
 
+// FromContext keeps counting: the SDK request logger logs through the context logger.
+func (l *errorCountingLogger) FromContext(context.Context) sdklog.Logger { return l }
+
+func newErrorCountingLogger() *errorCountingLogger {
+	return &errorCountingLogger{Logger: sdklog.NewNullLogger()}
+}
+
 // countErrorLogs installs an errorCountingLogger as the default logger for the test.
 func countErrorLogs(t *testing.T) *errorCountingLogger {
 	t.Helper()
-	logger := &errorCountingLogger{Logger: sdklog.NewNullLogger()}
+	logger := newErrorCountingLogger()
 	previous := sdklog.DefaultLogger
 	sdklog.DefaultLogger = logger
 	t.Cleanup(func() { sdklog.DefaultLogger = previous })
