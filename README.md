@@ -108,6 +108,16 @@ Optional settings:
   test to create temporary resources against the default production base URL.
   Without this, set `NOMINAL_BASE_URL` explicitly for writeful live tests.
 
+To check tag filters and the tag key and value routes, run the live test below with
+the same environment. It creates a temporary dataset with two tagged vehicles and
+archives it during cleanup.
+
+```sh
+NOMINAL_LIVE_TESTS=1 \
+NOMINAL_BASE_URL=https://api-staging.gov.nominal.io/api \
+go test -count=1 ./pkg/plugin -run TestLiveNominalTagFilters -v
+```
+
 ### Verify Plugin Installation
 
 After starting the container, verify the plugin is installed:
@@ -285,7 +295,7 @@ With Backend Plugin (Go + TypeScript): The backend plugin uses `/resources/` end
 
 - Asset Search
 
-  The backend exposes a fixed set of resource endpoints: `channels`, `assets`, `datascopes`, `channelvariables`, `search-assets`, `assets-by-rid`, `datasets` (POST, dataset search), `datasets-by-rid` (POST, exact dataset lookup by RID) and `event-labels`, plus `oauth/start`, `oauth/callback`, `oauth/status` and `oauth/logout` for Nominal sign-in. Any other path returns 404. To call other Nominal APIs, use the API key directly against the Nominal base URL.
+  The backend exposes a fixed set of resource endpoints: `channels`, `assets`, `datascopes`, `channelvariables`, `search-assets`, `assets-by-rid`, `datasets` (POST, dataset search), `datasets-by-rid` (POST, exact dataset lookup by RID), `tag-keys` (POST, tag key search), `tag-values` (POST, tag value search) and `event-labels`, plus `oauth/start`, `oauth/callback`, `oauth/status` and `oauth/logout` for Nominal sign-in. Any other path returns 404. To call other Nominal APIs, use the API key directly against the Nominal base URL.
 
   ```sh
   curl -s -X POST "http://localhost:3000/api/datasources/uid/{UID}/resources/search-assets" \

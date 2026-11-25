@@ -57,29 +57,6 @@ func TestEnumPlotTransformation(t *testing.T) {
 		}
 	})
 
-	t.Run("handles empty enum response", func(t *testing.T) {
-		result := createMockEnumComputeResult()
-		qm := NominalQueryModel{
-			Channel:  "status",
-			AssetRid: "ri.nominal.asset.test",
-		}
-
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if len(resp.Frames) != 1 {
-			t.Fatalf("expected 1 frame, got %d", len(resp.Frames))
-		}
-
-		frame := resp.Frames[0]
-		if len(frame.Fields) != 2 {
-			t.Fatalf("expected 2 fields, got %d", len(frame.Fields))
-		}
-
-		// Empty enum should have []string{} not []float64{}
-		valueField := frame.Fields[1]
-		if valueField.Len() != 0 {
-			t.Errorf("expected 0 values for empty enum, got %d", valueField.Len())
-		}
-	})
 }
 
 func TestExtractionTruncatesToShortestInput(t *testing.T) {
@@ -214,31 +191,6 @@ func TestEnumPointTransformation(t *testing.T) {
 		}
 	})
 
-	t.Run("nil enum point produces empty enum frame not numeric", func(t *testing.T) {
-		computeResponse := computeapi.NewComputeNodeResponseFromEnumPoint(nil)
-		computeResult := computeapi.NewComputeNodeResultFromSuccess(computeResponse)
-		result := computeapi.ComputeWithUnitsResult{ComputeResult: computeResult}
-		qm := NominalQueryModel{
-			Channel:         "status",
-			AssetRid:        "ri.nominal.asset.test",
-			ChannelDataType: "string",
-		}
-
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if len(resp.Frames) != 1 {
-			t.Fatalf("expected 1 frame, got %d", len(resp.Frames))
-		}
-		frame := resp.Frames[0]
-		if frame.Meta == nil {
-			t.Fatal("expected frame metadata on empty enum response")
-		}
-		if frame.Meta.Type != data.FrameTypeTable {
-			t.Errorf("expected FrameTypeTable (enum path), got %v — nil enum points must not fall through to numeric", frame.Meta.Type)
-		}
-		if frame.Meta.PreferredVisualization != data.VisTypeTable {
-			t.Errorf("expected VisTypeTable, got %v", frame.Meta.PreferredVisualization)
-		}
-	})
 }
 
 func TestTransformArrowBucketedNumericResponse(t *testing.T) {
@@ -527,23 +479,6 @@ func TestDisplayNameFromDS(t *testing.T) {
 		}
 	})
 
-	t.Run("numeric aggregation with no buckets returns a named no-data frame", func(t *testing.T) {
-		result := createMockArrowComputeResult([]float64{})
-		qm := NominalQueryModel{
-			Channel:      "pressure",
-			AssetRid:     "ri.nominal.asset.test",
-			Aggregations: []string{AggMean},
-		}
-
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if resp.Error != nil {
-			t.Fatalf("unexpected error: %v", resp.Error)
-		}
-		if len(resp.Frames) != 1 || resp.Frames[0].Name != "pressure" || len(resp.Frames[0].Fields) != 0 {
-			t.Fatalf("expected one fieldless pressure frame, got %v", resp.Frames)
-		}
-	})
-
 	t.Run("enum path with data sets DisplayNameFromDS to channel name", func(t *testing.T) {
 		result := createMockEnumComputeResult("on", "off")
 		qm := NominalQueryModel{
@@ -571,26 +506,6 @@ func TestDisplayNameFromDS(t *testing.T) {
 		}
 	})
 
-	t.Run("enum path with empty data sets DisplayNameFromDS to channel name", func(t *testing.T) {
-		result := createMockEnumComputeResult()
-		qm := NominalQueryModel{
-			Channel:  "state",
-			AssetRid: "ri.nominal.asset.test",
-		}
-
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if resp.Error != nil {
-			t.Fatalf("unexpected error: %v", resp.Error)
-		}
-		frame := resp.Frames[0]
-		valueField := frame.Fields[1]
-		if valueField.Config == nil {
-			t.Fatal("expected non-nil Config on value field")
-		}
-		if valueField.Config.DisplayNameFromDS != "state" {
-			t.Errorf("DisplayNameFromDS = %q, want %q", valueField.Config.DisplayNameFromDS, "state")
-		}
-	})
 }
 
 // Checks FieldConfig.Unit wiring through transformBatchResult's three branches:
@@ -628,26 +543,6 @@ func TestFieldConfigUnit(t *testing.T) {
 		}
 		if valueField.Config.DisplayNameFromDS != "engine_state" {
 			t.Errorf("DisplayNameFromDS = %q, want %q", valueField.Config.DisplayNameFromDS, "engine_state")
-		}
-		assertTimeFieldUnitFree(t, resp.Frames[0])
-	})
-
-	t.Run("enum path with empty data does NOT set Unit", func(t *testing.T) {
-		// Enum branch, no data.
-		result := createMockEnumComputeResult()
-		qm := NominalQueryModel{
-			Channel:     "engine_state",
-			AssetRid:    "ri.nominal.asset.test",
-			ChannelUnit: "Cel",
-		}
-
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if resp.Error != nil {
-			t.Fatalf("unexpected error: %v", resp.Error)
-		}
-		valueField := resp.Frames[0].Fields[1]
-		if valueField.Config.Unit != "" {
-			t.Errorf("Unit = %q, want empty", valueField.Config.Unit)
 		}
 		assertTimeFieldUnitFree(t, resp.Frames[0])
 	})
@@ -902,6 +797,18 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 		}
 	})
 
+	t.Run("a filter that matches nothing returns an empty frame with a warning", func(t *testing.T) {
+		qm := NominalQueryModel{Channel: "col_1", AssetRid: "ri.nominal.asset.test", DataScopeName: "mavlink",
+			TagFilters: []TagFilter{{Key: "vehicle", Operator: "=", Values: []string{"a"}}}}
+		resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockErrorResult(400, "Compute:SelectSeriesResolvedNoChannels"), qm)
+		if resp.Error != nil || len(resp.Frames) != 1 || len(resp.Frames[0].Fields) != 0 {
+			t.Fatalf("want one fieldless frame, got %+v", resp)
+		}
+		if want := noMatchNotice(qm); len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
+			t.Errorf("notices = %+v, want %+v", resp.Frames[0].Meta.Notices, want)
+		}
+	})
+
 	t.Run("bare ChannelHasWrongType also gets hint", func(t *testing.T) {
 		result := createMockErrorResult(400, "ChannelHasWrongType")
 		qm := NominalQueryModel{
@@ -918,4 +825,54 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 			t.Errorf("expected hint for bare ChannelHasWrongType, got: %s", errMsg)
 		}
 	})
+}
+
+// Grafana's state timeline shows "No data" only for a response with no frames. Tag filters that
+// match nothing are the exception: their warning needs a frame to ride on.
+func TestEmptyComputeResultsReturnNoFrames(t *testing.T) {
+	arrowNumeric := func(arrow []byte) computeapi.ComputeWithUnitsResult {
+		return computeapi.ComputeWithUnitsResult{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
+			computeapi.NewComputeNodeResponseFromArrowNumeric(computeapi.ArrowPlot{ArrowBinary: arrow}))}
+	}
+	tests := []struct {
+		name     string
+		result   computeapi.ComputeWithUnitsResult
+		qm       NominalQueryModel
+		filtered bool
+	}{
+		{"mean with no buckets", createMockArrowComputeResult([]float64{}), NominalQueryModel{Aggregations: []string{AggMean}}, false},
+		{"min and max with only missing buckets", arrowNumeric(createTestArrowMultiAggWithNullPattern(t,
+			[]int64{1000000000000}, map[string][]float64{"min": {0}, "max": {0}}, func(int, int) bool { return true })),
+			NominalQueryModel{Aggregations: []string{AggMin, AggMax}, ExplicitAggregations: true}, false},
+		{"lttb with no points", arrowNumeric(createTestArrowRawNumeric([]int64{}, []float64{})), NominalQueryModel{Aggregations: []string{AggLTTB}}, false},
+		{"bucketed enum with no rows", createMockEnumComputeResult(), NominalQueryModel{ChannelDataType: "string"}, false},
+		{"nil enum point", computeapi.ComputeWithUnitsResult{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
+			computeapi.NewComputeNodeResponseFromEnumPoint(nil))}, NominalQueryModel{ChannelDataType: "string"}, false},
+		{"mean with no buckets and tag filters", createMockArrowComputeResult([]float64{}), NominalQueryModel{Aggregations: []string{AggMean}}, true},
+		{"enum with no rows and tag filters", createMockEnumComputeResult(), NominalQueryModel{ChannelDataType: "string"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.qm.Channel, tt.qm.AssetRid = "speed", "ri.nominal.asset.test"
+			if tt.filtered {
+				tt.qm.TagFilters = []TagFilter{{Key: "vehicle", Operator: "=", Values: []string{"a"}}}
+			}
+			resp := newTestQueryExecution(withCatalog(&Datasource{}), nil).transformBatchResult(tt.result, tt.qm)
+			if resp.Error != nil {
+				t.Fatalf("unexpected error: %v", resp.Error)
+			}
+			if !tt.filtered {
+				if len(resp.Frames) != 0 {
+					t.Fatalf("got %d frames, want none", len(resp.Frames))
+				}
+				return
+			}
+			if len(resp.Frames) != 1 || resp.Frames[0].Name != "speed" || len(resp.Frames[0].Fields) != 0 {
+				t.Fatalf("want one fieldless speed frame, got %v", resp.Frames)
+			}
+			if want := noMatchNotice(tt.qm); len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
+				t.Errorf("notices = %+v, want [%+v]", resp.Frames[0].Meta.Notices, want)
+			}
+		})
+	}
 }

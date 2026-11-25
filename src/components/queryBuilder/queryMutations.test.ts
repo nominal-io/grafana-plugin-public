@@ -1,10 +1,13 @@
 import { AggregationType, DEFAULT_AGGREGATIONS, type NominalQuery } from '../../types';
 import {
+  addTagFilterQuery,
   changeAggregationsQuery,
   changeAssetRidQuery,
   changeSelectedChannelQuery,
   changeSelectedDataScopeQuery,
+  changeTagFilterQuery,
   inferChannelDataTypeQuery,
+  removeTagFilterQuery,
 } from './queryMutations';
 
 const baseQuery: NominalQuery = {
@@ -62,5 +65,27 @@ describe('queryMutations', () => {
     expect(inferChannelDataTypeQuery(baseQuery, 'string')).toEqual(
       expect.objectContaining({ assetRid: 'asset-a', channel: 'temp', channelDataType: 'string' })
     );
+  });
+
+  describe('tag filters', () => {
+    const withRows = { ...baseQuery, tagFilters: [{ key: 'unit', operator: '=' as const, values: ['a'] }] };
+
+    it('adds an empty row', () => {
+      expect(addTagFilterQuery(baseQuery).tagFilters).toEqual([{ key: '', operator: '=', values: [] }]);
+      expect(addTagFilterQuery(withRows).tagFilters).toHaveLength(2);
+    });
+
+    it('removes a row and drops the field when none are left', () => {
+      expect(removeTagFilterQuery(withRows, 0)).not.toHaveProperty('tagFilters');
+    });
+
+    it('clears the values when the key changes, not when only the operator does', () => {
+      expect(changeTagFilterQuery(withRows, 0, { key: 'stage' }).tagFilters).toEqual([
+        { key: 'stage', operator: '=', values: [] },
+      ]);
+      expect(changeTagFilterQuery(withRows, 0, { operator: '!=' }).tagFilters).toEqual([
+        { key: 'unit', operator: '!=', values: ['a'] },
+      ]);
+    });
   });
 });

@@ -50,7 +50,7 @@ const replaceScopedVariable = (
   });
 };
 
-const mockTemplateSrv = { replace: jest.fn(replaceScopedVariable) };
+const mockTemplateSrv = { replace: jest.fn(replaceScopedVariable), getVariables: jest.fn((): unknown[] => []) };
 const mockBackendSrv = { post: jest.fn() };
 
 beforeEach(() => {
@@ -58,6 +58,7 @@ beforeEach(() => {
   (getTemplateSrv as jest.Mock).mockReturnValue(mockTemplateSrv);
   (getBackendSrv as jest.Mock).mockReturnValue(mockBackendSrv);
   mockTemplateSrv.replace.mockImplementation(replaceScopedVariable);
+  mockTemplateSrv.getVariables.mockReturnValue([]);
 });
 
 function createDataSource(): DataSource {
@@ -232,6 +233,52 @@ describe('applyTemplateVariables', () => {
     mockTemplateSrv.replace.mockImplementation((value: string) => (value === '$dataset' ? 'ri.dataset.1' : value));
     const result = createDataSource().applyTemplateVariables({ refId: 'A', datasetRid: '$dataset', channel: 'c' }, {});
     expect(result.datasetRid).toBe('ri.dataset.1');
+  });
+});
+
+describe('tag filter variables', () => {
+  const filters = (key: string, ...values: string[]) => [{ key, operator: '=' as const, values }];
+  // Grafana hands the formatter an array for a multi-value variable and for All, and the custom all value
+  // string when the variable defines one.
+  const variables: Record<string, string | string[]> = {
+    $env: ['prod', 'dev,eu'],
+    $__all: ['a', 'b', 'c'],
+    $custom: '.*',
+    $none: [],
+  };
+  const resolve = (value: string, _scopedVars?: unknown, format?: any) =>
+    value in variables ? format(variables[value]) : value;
+
+  const notEqual = (key: string, ...values: string[]) => [{ key, operator: '!=' as const, values }];
+
+  it.each([
+    ['a multi-value or All variable', filters('$k', '$env'), filters('k', 'prod', 'dev,eu')],
+    ['a custom all value', filters('k', '$custom'), filters('k', '.*')],
+    ['a variable with no values', filters('k', '$none', 'x'), filters('k', 'x')],
+    ['plain values', filters('k', 'a', 'b'), filters('k', 'a', 'b')],
+    ['a row without values', filters('k'), []],
+    ['= on a variable set to All', filters('k', '$__all'), []],
+    ['= on a braced variable set to All', filters('k', '${__all:raw}'), []],
+    ['!= on a variable set to All', notEqual('k', '$__all'), notEqual('k', 'a', 'b', 'c')],
+    ['All next to another value', filters('k', '$__all', 'x'), filters('k', 'a', 'b', 'c', 'x')],
+    ['a key variable with no value', filters('$blank', 'x'), filters('$blank', 'x')],
+  ])('resolves %s', (_, tagFilters, want) => {
+    mockTemplateSrv.getVariables.mockReturnValue([{ name: '__all', current: { value: ['$__all'] } }]);
+    mockTemplateSrv.replace.mockImplementation((value: string, s?: unknown, format?: any) =>
+      value === '$k' ? 'k' : value === '$blank' ? '' : resolve(value.replace(/^\$\{(\w+):raw\}$/, '$$$1'), s, format)
+    );
+    const result = createDataSource().applyTemplateVariables({ refId: 'A', tagFilters }, {});
+    expect(result.tagFilters).toEqual(want);
+  });
+
+  it('keeps a row whose All variable a repeated panel set to one value', () => {
+    mockTemplateSrv.getVariables.mockReturnValue([{ name: 'env', current: { value: ['$__all'] } }]);
+    mockTemplateSrv.replace.mockImplementation((value: string, s?: unknown) => replaceScopedVariable(value, s as never));
+    const result = createDataSource().applyTemplateVariables(
+      { refId: 'A', tagFilters: filters('k', '$env') },
+      { env: { text: 'prod', value: 'prod' } }
+    );
+    expect(result.tagFilters).toEqual(filters('k', 'prod'));
   });
 });
 
@@ -838,6 +885,49 @@ describe('query', () => {
       await scroll(ds, { targets: [sql, other], range: range(0, 2000) }, [page, otherPage]);
       const [a, b] = mockBackendQuery.mock.calls.at(-1)[0].targets;
       expect([a.scrollId, b.scrollId]).toEqual(['oldest', 'b oldest']);
+    });
+
+    describe('when the effective query changes', () => {
+      const templated = { ...sql, rawSql: 'SELECT $v' };
+      const withVar = (v: string, request: object = {}) => ({ scopedVars: { v: { value: v } }, ...request });
+
+      const changes: Array<[string, (v: string) => object]> = [
+        ['a variable in the query', (v) => withVar(v, { targets: [templated] })],
+      ];
+
+      it.each(changes)('starts a new run when %s changes between scroll pages', async (_, request) => {
+        const ds = createDataSource();
+        await scroll(ds, { ...request('a'), range: range(0, 5000) });
+        expect(await continues(ds, { ...request('a'), range: range(0, 2000) })).toEqual(older('oldest'));
+        expect(await continues(ds, { ...request('b'), range: range(0, 2000) })).toEqual(none);
+      });
+
+      it('continues a query whose only change is the interval', async () => {
+        const ds = createDataSource();
+        const target = { ...sql, rawSql: 'SELECT $__interval' };
+        const withInterval = (ms: number, range: object) => ({
+          targets: [target],
+          range,
+          scopedVars: { __interval: { value: `${ms}ms` }, __interval_ms: { value: ms } },
+        });
+        await scroll(ds, withInterval(1000, range(0, 5000)));
+        expect(await continues(ds, withInterval(500, range(0, 2000)))).toEqual(older('oldest'));
+      });
+
+      it.each([
+        ['lines', [logPage([2000, 1500], [345, 0], ['b oldest', 'b older newest'])], ['b oldest', 'b older newest']],
+        ['no lines', [logPage([], [], [])], []],
+      ])('does not merge the old page into a repeated bound that returns %s', async (_, retry, want) => {
+        const ds = createDataSource();
+        const request = (v: string) =>
+          inExplore(
+            withVar(v, { targets: [{ ...templated, supportingQueryType: 'infiniteScroll' }], range: range(0, 2000) })
+          );
+        await scroll(ds, inExplore(withVar('a', { targets: [templated], range: range(0, 5000) })));
+        await scroll(ds, request('a'), [olderPage]);
+        const { response } = await scroll(ds, request('b'), retry);
+        expect(response.data[0].fields[1].values).toEqual(want);
+      });
     });
 
     it('moves only the edge a page continued from when lines share a time', async () => {

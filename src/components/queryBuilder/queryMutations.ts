@@ -4,6 +4,7 @@ import {
   isDatasetQuery,
   QUERY_TYPE_COMPUTE,
   type NominalQuery,
+  type TagFilter,
 } from '../../types';
 
 export function changeAssetRidQuery(query: NominalQuery, assetRid: string): NominalQuery {
@@ -60,4 +61,34 @@ export function changeAggregationsQuery(query: NominalQuery, aggregations: strin
     ...query,
     aggregations: selected.length > 0 ? selected : [...DEFAULT_AGGREGATIONS],
   };
+}
+
+const withTagFilters = (query: NominalQuery, tagFilters: TagFilter[]): NominalQuery => {
+  const { tagFilters: _previous, ...rest } = query;
+  return tagFilters.length > 0 ? { ...rest, tagFilters } : rest;
+};
+
+export function addTagFilterQuery(query: NominalQuery): NominalQuery {
+  return withTagFilters(query, [...(query.tagFilters ?? []), { key: '', operator: '=', values: [] }]);
+}
+
+export function removeTagFilterQuery(query: NominalQuery, index: number): NominalQuery {
+  return withTagFilters(
+    query,
+    (query.tagFilters ?? []).filter((_, i) => i !== index)
+  );
+}
+
+/** Changing a row's key clears its values, which belong to the old key. */
+export function changeTagFilterQuery(query: NominalQuery, index: number, patch: Partial<TagFilter>): NominalQuery {
+  return withTagFilters(
+    query,
+    (query.tagFilters ?? []).map((filter, i) => {
+      if (i !== index) {
+        return filter;
+      }
+      const keyChanged = patch.key !== undefined && patch.key !== filter.key;
+      return { ...filter, ...patch, ...(keyChanged && { values: [] }) };
+    })
+  );
 }

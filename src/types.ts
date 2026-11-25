@@ -6,6 +6,14 @@ export const QUERY_TYPE_COMPUTE = 'compute' as const;
 export const QUERY_TYPE_SQL = 'sql' as const;
 export const QUERY_TYPE_EVENTS = 'events' as const;
 
+export type TagFilterOperator = '=' | '!=';
+
+export interface TagFilter {
+  key: string;
+  operator: TagFilterOperator;
+  values: string[];
+}
+
 export interface NominalQuery extends DataQuery {
   // A query reads from a dataset or an asset, not both. A dataset has no data scope.
   datasetRid?: string;
@@ -16,6 +24,9 @@ export interface NominalQuery extends DataQuery {
 
   // Bucket aggregations, or LTTB alone. Empty means MEAN. Numeric channels only.
   aggregations?: string[];
+
+  // Rows are validated when the query runs, so a half-filled row can be saved.
+  tagFilters?: TagFilter[];
 
   // Saved dashboards may still hold the retired 'timeShift', 'decimation' or 'raw'; treat anything but SQL as Compute.
   queryType?: typeof QUERY_TYPE_COMPUTE | typeof QUERY_TYPE_SQL | typeof QUERY_TYPE_EVENTS;
@@ -39,6 +50,13 @@ export const isDatasetQuery = (q?: Partial<NominalQuery>) => Boolean(q?.datasetR
 
 export const isCompleteComputeQuery = (q?: Partial<NominalQuery>) =>
   Boolean(q?.channel?.trim() && (isDatasetQuery(q) || (q?.assetRid?.trim() && q?.dataScopeName?.trim())));
+
+/** Tag keys the pickers never offer. A typed key is still accepted. */
+export const HIDDEN_TAG_KEYS = ['ASSET_RID', 'DATA_SCOPE', 'RUN_RID', 'NOMINAL_CHANNEL', '_nominal_ingest_rid'];
+
+/** The rows a query uses. A row without values is still being edited, so it is ignored. */
+export const usedTagFilters = (filters?: TagFilter[]): TagFilter[] =>
+  (filters ?? []).filter((f) => f.values.length > 0);
 
 // Aggregation enum values matching the API. Keep in sync with Go constants in pkg/plugin/aggregation.go.
 export const AggregationType = {

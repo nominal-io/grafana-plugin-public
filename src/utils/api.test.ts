@@ -3,6 +3,8 @@ import {
   DataScope,
   createBasicAsset,
   fetchAnyAssetByRid,
+  fetchTagKeys,
+  fetchTagValues,
   getDataSourceRid,
   searchChannels,
   getSupportedScopeNames,
@@ -181,6 +183,34 @@ describe('searchChannels', () => {
         searchText: 'temp',
       },
       { requestId: 'nominal-channel-options-1' }
+    );
+  });
+});
+
+describe('tag lists', () => {
+  const source = { datasetRid: 'ri.catalog.main.dataset.1', tagFilters: [], from: 1, to: 2 };
+
+  it('drops hidden keys from the key list only', async () => {
+    post.mockResolvedValue({ values: ['ASSET_RID', 'rack1', '_nominal_ingest_rid'] });
+
+    expect(await fetchTagKeys(DATASOURCE_URL, source)).toEqual(['rack1']);
+    expect(await fetchTagValues(DATASOURCE_URL, source, 'rack')).toContain('ASSET_RID');
+  });
+
+  it('sorts keys and values naturally and passes the request through', async () => {
+    post.mockResolvedValue({ values: ['rack10', 'rack2', 'Alpha', 'rack1'] });
+
+    const keys = await fetchTagKeys(DATASOURCE_URL, source, 'tag-keys-1');
+    const values = await fetchTagValues(DATASOURCE_URL, source, 'rack', 'tag-values-1');
+
+    expect(keys).toEqual(['Alpha', 'rack1', 'rack2', 'rack10']);
+    expect(values).toEqual(keys);
+    expect(post).toHaveBeenNthCalledWith(1, `${DATASOURCE_URL}/tag-keys`, source, { requestId: 'tag-keys-1' });
+    expect(post).toHaveBeenNthCalledWith(
+      2,
+      `${DATASOURCE_URL}/tag-values`,
+      { ...source, key: 'rack' },
+      { requestId: 'tag-values-1' }
     );
   });
 });

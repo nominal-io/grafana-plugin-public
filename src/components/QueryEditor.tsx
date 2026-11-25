@@ -25,6 +25,7 @@ import { useNominalQueryBuilder } from './queryBuilder/useNominalQueryBuilder';
 import type { SourceMode } from './queryBuilder/queryBuilderTypes';
 import { toAggregationComboboxOptions, toChannelOption } from './queryBuilder/queryBuilderOptions';
 import { SqlQueryEditor } from './SqlQueryEditor';
+import { TagSection } from './TagFilterRows';
 import { NominalSignIn } from './NominalSignIn';
 
 type Props = QueryEditorProps<DataSource, NominalQuery, NominalDataSourceOptions>;
@@ -180,7 +181,7 @@ function BuilderQueryEditor({
   );
   const timeRange = range ?? data?.timeRange;
   const timeZone = data?.request?.timezone;
-  const { asset, dataset, channel, aggregation, source, configComplete } = useNominalQueryBuilder({
+  const { asset, dataset, channel, aggregation, tagFilters, source, configComplete } = useNominalQueryBuilder({
     query,
     onChange: onChangeIfChanged,
     onRunQuery,
@@ -188,6 +189,7 @@ function BuilderQueryEditor({
     mode,
     timeZone,
     scopedVars: data?.request?.scopedVars,
+    range: timeRange,
   });
 
   const aggregationOptions = React.useMemo(
@@ -293,6 +295,10 @@ function BuilderQueryEditor({
               )}
             </Stack>
           )}
+
+          {source.complete && query?.channel && aggregation.aggregationState.kind !== 'log' && (
+            <TagSection filters={query.tagFilters ?? []} model={tagFilters} />
+          )}
         </Stack>
 
         {mode === 'asset' && asset.selectedAsset && (
@@ -321,6 +327,7 @@ const FIELD_API = {
   dataScopeName: QUERY_TYPE_COMPUTE,
   channelDataType: QUERY_TYPE_COMPUTE,
   aggregations: QUERY_TYPE_COMPUTE,
+  tagFilters: QUERY_TYPE_COMPUTE,
   templateVariables: QUERY_TYPE_COMPUTE,
   queryText: QUERY_TYPE_COMPUTE,
   constant: QUERY_TYPE_COMPUTE,

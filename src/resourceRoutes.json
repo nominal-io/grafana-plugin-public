@@ -8,6 +8,8 @@
   "datascopes": "datascopes",
   "channelVariables": "channelvariables",
   "eventLabels": "event-labels",
+  "tagKeys": "tag-keys",
+  "tagValues": "tag-values",
   "oauthStart": "oauth/start",
   "oauthLogin": "oauth/login",
   "oauthStatus": "oauth/status",

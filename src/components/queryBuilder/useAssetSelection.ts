@@ -6,6 +6,7 @@ import {
   resolveDataSourceRids,
   searchAssets,
   type Asset,
+  type TagSource,
 } from '../../utils/api';
 import { buildAssetOptions, buildDataScopeOptions, getAssetSelectValue, resolvedRidError } from './queryBuilderOptions';
 import { ridType } from '../../utils/rid';
@@ -42,6 +43,8 @@ export interface AssetSelectionModel {
   assetSelectValue: AssetOption | null;
   assetError: string | undefined;
   channelSource: ChannelSource;
+  /** The asset and data scope for a tag search. Undefined while either is unresolved. */
+  tagSource: TagSource | undefined;
   dataScopeOptions: DataScopeOption[];
   selectAsset: (assetRid: string) => void;
   selectDataScope: (dataScopeName: string) => void;
@@ -367,6 +370,11 @@ export function useAssetSelection({
     }),
     [assetComplete, shownAsset, assetRidResolved, resolvedScopeName]
   );
+  const sourceIsResolved = assetRidIsResolved && dataScopeResolution.isResolved;
+  const tagSource = useMemo<TagSource | undefined>(
+    () => (sourceIsResolved ? { assetRid: assetRidResolved, dataScopeName: resolvedScopeName } : undefined),
+    [sourceIsResolved, assetRidResolved, resolvedScopeName]
+  );
 
   return {
     selectedAsset: shownAsset,
@@ -374,6 +382,7 @@ export function useAssetSelection({
     assetSelectValue,
     assetError: inputError ?? assetError,
     channelSource,
+    tagSource,
     dataScopeOptions,
     selectAsset,
     selectDataScope,

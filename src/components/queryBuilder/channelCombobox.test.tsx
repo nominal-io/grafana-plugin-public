@@ -2,25 +2,11 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Combobox } from '@grafana/ui';
 import { buildChannelOptions, channelsToOptions } from './queryBuilderOptions';
+import { setupComboboxEnv, silenceVirtualizerWarning } from '../../test/comboboxEnv';
 import { resolveTemplateValue } from './templateResolution';
 
-class IntersectionObserverMock {
-  disconnect() {}
-  observe() {}
-  unobserve() {}
-}
-
 describe('channel Combobox', () => {
-  beforeAll(() => {
-    Object.defineProperty(globalThis, 'IntersectionObserver', {
-      configurable: true,
-      value: IntersectionObserverMock,
-    });
-    Object.defineProperties(HTMLElement.prototype, {
-      offsetHeight: { configurable: true, get: () => 234 },
-      offsetWidth: { configurable: true, get: () => 384 },
-    });
-  });
+  beforeAll(setupComboboxEnv);
 
   it('selects the exact returned channel when Enter is pressed', async () => {
     const exact = 'vehicle.telemetry.engine_metrics.rpm_rx_count';
@@ -52,8 +38,7 @@ describe('channel Combobox', () => {
     );
 
     const input = screen.getByTestId('channel-combobox');
-    // JSDOM cannot provide item offsets to Grafana's virtualizer while the menu opens.
-    const virtualizerWarning = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const virtualizerWarning = silenceVirtualizerWarning();
     fireEvent.click(input);
     fireEvent.change(input, { target: { value: exact } });
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { dateTimeFormat } from '@grafana/data';
 import type { NominalQuery } from '../../types';
-import { badRequestMessage, fetchDatasetsByRid, searchDatasets, type Dataset } from '../../utils/api';
+import { badRequestMessage, fetchDatasetsByRid, searchDatasets, type Dataset, type TagSource } from '../../utils/api';
 import { ridType } from '../../utils/rid';
 import { changeDatasetRidQuery } from './queryMutations';
 import { resolvedRidError } from './queryBuilderOptions';
@@ -29,6 +29,8 @@ export interface DatasetSelectionModel {
   /** The latest search left out datasets that may match. */
   searchTruncated: boolean;
   channelSource: ChannelSource;
+  /** The dataset for a tag search. Undefined while it is unresolved. */
+  tagSource: TagSource | undefined;
   selectDataset: (value: string) => void;
 }
 
@@ -161,6 +163,10 @@ export function useDatasetSelection({
     }),
     [complete, resolved]
   );
+  const tagSource = useMemo<TagSource | undefined>(
+    () => (isResolved ? { datasetRid: resolved } : undefined),
+    [isResolved, resolved]
+  );
 
   return {
     selectedDataset,
@@ -169,6 +175,7 @@ export function useDatasetSelection({
     datasetError: inputError ?? datasetError,
     searchTruncated,
     channelSource,
+    tagSource,
     selectDataset,
   };
 }

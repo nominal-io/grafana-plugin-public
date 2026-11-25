@@ -1,5 +1,7 @@
 import { getBackendSrv } from '@grafana/runtime';
 import resourceRoutes from '../resourceRoutes.json';
+import { naturalCompare } from './naturalCompare';
+import { HIDDEN_TAG_KEYS, TagFilter } from '../types';
 
 /** The plugin backend's own message for a request it rejected, or the fallback. */
 export const badRequestMessage = (error: unknown, fallback: string): string => {
@@ -194,3 +196,47 @@ export const fetchDatasetsByRid = async (datasourceUrl: string, rids: string[]):
   const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.datasetsByRid}`, { rids });
   return response ?? [];
 };
+
+/** Names the source like a query does. Rows that are not `=` or `!=`, or are incomplete, are ignored.
+ *  `from` and `to` are epoch milliseconds, as `TimeRange.from.valueOf()` gives. */
+export interface TagSearchSource {
+  assetRid?: string;
+  dataScopeName?: string;
+  datasetRid?: string;
+  channel?: string;
+  tagFilters: TagFilter[];
+  from: number;
+  to: number;
+}
+
+/** The fields of a tag search that name the source. */
+export type TagSource = Pick<TagSearchSource, 'assetRid' | 'dataScopeName' | 'datasetRid'>;
+
+/** Lists the tag keys of the source's series, hidden keys removed, sorted naturally. */
+export const fetchTagKeys = async (
+  datasourceUrl: string,
+  source: TagSearchSource,
+  requestId?: string
+): Promise<string[]> =>
+  (
+    await getBackendSrv().post<{ values: string[] }>(`${datasourceUrl}/${resourceRoutes.tagKeys}`, source, {
+      requestId,
+    })
+  ).values
+    .filter((k) => !HIDDEN_TAG_KEYS.includes(k))
+    .sort(naturalCompare);
+
+/** Lists the values of one tag key across the source's series, sorted naturally. */
+export const fetchTagValues = async (
+  datasourceUrl: string,
+  source: TagSearchSource,
+  key: string,
+  requestId?: string
+): Promise<string[]> =>
+  (
+    await getBackendSrv().post<{ values: string[] }>(
+      `${datasourceUrl}/${resourceRoutes.tagValues}`,
+      { ...source, key },
+      { requestId }
+    )
+  ).values.sort(naturalCompare);

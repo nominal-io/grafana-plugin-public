@@ -20,6 +20,7 @@ import (
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
 	"github.com/nominal-io/nominal-api-go/scout/metadata"
+	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	workspaceapi "github.com/nominal-io/nominal-api-go/security/api/workspace"
 	datasetsv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/datasets/v1"
 	sqlv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/sql/v1"
@@ -112,6 +113,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		workspaceService:    workspaceapi.NewWorkspaceServiceClient(conjureClient),
 		eventService:        event.NewEventServiceClient(conjureClient),
 		metadataService:     metadata.NewResourceMetadataServiceClient(conjureClient),
+		tagSearchService:    tagapi.NewTagSearchServiceClient(conjureClient),
 		workspaceRid:        workspaceRid,
 		usesOAuth:           config.UsesOAuth(),
 		oauthSessions:       newSessionStore(),
@@ -137,6 +139,7 @@ type Datasource struct {
 	workspaceService  workspaceapi.WorkspaceServiceClient
 	eventService      event.EventServiceClient
 	metadataService   metadata.ResourceMetadataServiceClient
+	tagSearchService  tagapi.TagSearchServiceClient
 
 	workspaceRid   *rids.WorkspaceRid
 	usesOAuth      bool

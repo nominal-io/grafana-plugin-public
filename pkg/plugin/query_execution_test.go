@@ -309,6 +309,84 @@ func TestBatchQueryNoticesCappedMaxDataPoints(t *testing.T) {
 	}
 }
 
+func TestContradictoryTagFiltersAreNoDataWithoutARequest(t *testing.T) {
+	row := func(key, op string, values ...string) TagFilter {
+		return TagFilter{Key: key, Operator: op, Values: values}
+	}
+	tests := []struct {
+		name      string
+		filters   []TagFilter
+		wantEmpty bool
+		dataType  string
+		// scope, when set, reads from an asset with this data scope instead of a dataset.
+		scope string
+	}{
+		{"disjoint equals", []TagFilter{row("vehicle", "=", "a"), row("vehicle", "=", "b", "c")}, true, "", ""},
+		{"equals all excluded", []TagFilter{row("vehicle", "=", "a", "b"), row("vehicle", "!=", "b", "a")}, true, "", ""},
+		{"equals excluded across rows", []TagFilter{row("vehicle", "=", "a", "b"), row("vehicle", "!=", "a"), row("vehicle", "!=", "b")}, true, "", ""},
+		{"several keys, one contradicting", []TagFilter{row("site", "=", "x"), row("vehicle", "=", "a"), row("vehicle", "=", "b")}, true, "", ""},
+		{"equals with no values", []TagFilter{row("vehicle", "=")}, true, "", ""},
+		{"overlapping equals", []TagFilter{row("vehicle", "=", "a"), row("vehicle", "=", "a", "b")}, false, "", ""},
+		{"equals partly excluded", []TagFilter{row("vehicle", "=", "a", "b"), row("vehicle", "!=", "b")}, false, "", ""},
+		{"different keys", []TagFilter{row("vehicle", "=", "a"), row("site", "=", "b")}, false, "", ""},
+		{"only not-equals", []TagFilter{row("vehicle", "!=", "a")}, false, "", ""},
+		{"log query", []TagFilter{row("vehicle", "=", "a"), row("vehicle", "=", "b")}, false, ChannelDataTypeLog, ""},
+		{"typed scope contradicts the asset's", []TagFilter{row("DATA_SCOPE", "=", "other")}, true, "", "ds1"},
+		{"typed scope excludes the asset's", []TagFilter{row("DATA_SCOPE", "!=", "ds1")}, true, "", "ds1"},
+		{"typed scope matches the asset's", []TagFilter{row("DATA_SCOPE", "=", "ds1", "other")}, false, "", "ds1"},
+		{"typed asset contradicts the query's", []TagFilter{row("ASSET_RID", "=", "ri.nominal.main.asset.2")}, true, "", "ds1"},
+		{"typed asset matches the query's", []TagFilter{row("ASSET_RID", "=", "ri.nominal.main.asset.1")}, false, "", "ds1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockService := &mockComputeService{batchComputeFunc: func(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
+				return makeBatchComputeWithUnitsResponse(len(req.Requests)), nil
+			}}
+			ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mockService})
+			timeRange := backend.TimeRange{From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC)}
+			filtered := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.abc", Channel: "speed", ChannelDataType: cmp.Or(tt.dataType, ChannelDataTypeNumeric), TagFilters: tt.filters}
+			if tt.scope != "" {
+				filtered.DatasetRid, filtered.AssetRid, filtered.DataScopeName = "", "ri.nominal.main.asset.1", tt.scope
+			}
+			plain := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.abc", Channel: "temp", ChannelDataType: ChannelDataTypeNumeric}
+			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{
+				{RefID: "A", JSON: mustMarshal(filtered), TimeRange: timeRange, MaxDataPoints: 100},
+				{RefID: "B", JSON: mustMarshal(plain), TimeRange: timeRange, MaxDataPoints: 100},
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for refID, r := range resp.Responses {
+				// The mock answers log queries with a numeric result, which they cannot decode.
+				if r.Error != nil && (refID != "A" || tt.dataType != ChannelDataTypeLog) {
+					t.Fatalf("%s: unexpected error %v", refID, r.Error)
+				}
+			}
+			sent := 0
+			for _, req := range mockService.batchRequests {
+				sent += len(req.Requests)
+			}
+			if tt.dataType == ChannelDataTypeLog {
+				if sent != 2 {
+					t.Errorf("sent %d queries, want both", sent)
+				}
+				return
+			}
+			a := resp.Responses["A"].Frames[0]
+			if tt.wantEmpty {
+				if want := noMatchNotice(filtered); sent != 1 || len(a.Fields) != 0 || len(a.Meta.Notices) != 1 || a.Meta.Notices[0] != want {
+					t.Errorf("sent %d, fields %d, notices %+v, want 1 sent, no fields, [%+v]", sent, len(a.Fields), a.Meta, want)
+				}
+			} else if sent != 2 {
+				t.Errorf("sent %d queries, want both", sent)
+			}
+			if len(resp.Responses["B"].Frames[0].Fields) == 0 {
+				t.Error("the unfiltered query lost its data")
+			}
+		})
+	}
+}
+
 func TestBatchQueryChunksAtSubrequestLimit(t *testing.T) {
 	mockService := &mockComputeService{
 		batchComputeResponses: []computeapi.BatchComputeWithUnitsResponse{
@@ -1367,8 +1445,8 @@ func TestBatchQueryOmitsMissingNumericBuckets(t *testing.T) {
 	}
 
 	b := resp.Responses["B"]
-	if b.Error != nil || len(b.Frames) != 1 || len(b.Frames[0].Fields) != 0 {
-		t.Fatalf("B: want one fieldless no-data frame, got %+v", b)
+	if b.Error != nil || len(b.Frames) != 0 {
+		t.Fatalf("B: want no frames, got %+v", b)
 	}
 }
 

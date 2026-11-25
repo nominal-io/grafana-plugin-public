@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react';
-import type { ScopedVars } from '@grafana/data';
+import type { ScopedVars, TimeRange } from '@grafana/data';
 import { getTemplateSrv } from '@grafana/runtime';
 import { isCompleteComputeQuery, type NominalQuery } from '../../types';
 import type { SourceMode } from './queryBuilderTypes';
@@ -7,6 +7,7 @@ import { useAssetSelection } from './useAssetSelection';
 import { useDatasetSelection } from './useDatasetSelection';
 import { useChannelOptions } from './useChannelOptions';
 import { useAggregationRun } from './useAggregationRun';
+import { useTagFilters } from './useTagFilters';
 import { resolveQueryTemplateValues, resolveTemplateValue } from './templateResolution';
 
 export { AGGREGATION_RUN_DELAY_MS } from './useAggregationRun';
@@ -19,6 +20,7 @@ interface UseNominalQueryBuilderArgs {
   mode: SourceMode;
   timeZone?: string;
   scopedVars?: ScopedVars;
+  range?: TimeRange;
 }
 
 export function useNominalQueryBuilder({
@@ -29,6 +31,7 @@ export function useNominalQueryBuilder({
   mode,
   timeZone,
   scopedVars,
+  range,
 }: UseNominalQueryBuilderArgs) {
   // Whether the user has edited the source or channel, so loading a saved query does not rewrite it.
   // Set by the asset, dataset and channel commands; read by the asset and channel hooks.
@@ -72,7 +75,7 @@ export function useNominalQueryBuilder({
     timeZone,
   });
 
-  const source = mode === 'dataset' ? dataset.channelSource : asset.channelSource;
+  const { channelSource: source, tagSource } = mode === 'dataset' ? dataset : asset;
 
   const channel = useChannelOptions({
     query,
@@ -91,7 +94,17 @@ export function useNominalQueryBuilder({
     channelDataType: channel.channelDataType,
   });
 
+  const tagFilters = useTagFilters({
+    query,
+    onChange,
+    datasourceUrl,
+    range,
+    scopedVars,
+    source: queryResolution.channel.isResolved ? tagSource : undefined,
+    channel: queryResolution.channel.resolved,
+  });
+
   const configComplete = source.complete && isCompleteComputeQuery(query);
 
-  return { asset, dataset, channel, aggregation, source, configComplete };
+  return { asset, dataset, channel, aggregation, tagFilters, source, configComplete };
 }

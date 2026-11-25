@@ -1,0 +1,144 @@
+import React from 'react';
+import { css } from '@emotion/css';
+import type { GrafanaTheme2 } from '@grafana/data';
+import { Combobox, Icon, IconButton, InlineLabel, MultiCombobox, Stack, useStyles2 } from '@grafana/ui';
+import { usedTagFilters, type TagFilter, type TagFilterOperator } from '../types';
+import type { TagFilterModel } from './queryBuilder/useTagFilters';
+
+const OPERATOR_OPTIONS = (['=', '!='] as const).map((value) => ({ value }));
+
+// The single comboboxes take their accessible name from a label element, not from aria-label. MultiCombobox uses its placeholder.
+const HiddenLabel = ({ id, children }: { id: string; children: string }) => (
+  <span id={id} hidden>
+    {children}
+  </span>
+);
+
+function TagFilterRow({
+  filter,
+  row,
+  model,
+  children,
+}: {
+  filter: TagFilter;
+  row: number;
+  model: TagFilterModel;
+  children?: React.ReactNode;
+}) {
+  const { loadKeys, loadValues, changeRow, removeRow } = model;
+  const id = React.useId();
+  const keyOptions = React.useCallback((searchText: string) => loadKeys(searchText, row), [loadKeys, row]);
+  const valueOptions = React.useCallback((searchText: string) => loadValues(searchText, row), [loadValues, row]);
+
+  return (
+    <Stack gap={1} direction="row" wrap alignItems="center" data-testid="tag-filter-row">
+      <HiddenLabel id={`${id}-key`}>Tag key</HiddenLabel>
+      <Combobox
+        aria-labelledby={`${id}-key`}
+        value={filter.key || null}
+        options={keyOptions}
+        onChange={(selection) => changeRow(row, { key: selection.value })}
+        placeholder="Tag key"
+        width="auto"
+        minWidth={20}
+        maxWidth={60}
+        createCustomValue
+        isClearable={false}
+      />
+      <HiddenLabel id={`${id}-operator`}>Tag operator</HiddenLabel>
+      <Combobox
+        aria-labelledby={`${id}-operator`}
+        value={filter.operator}
+        options={OPERATOR_OPTIONS}
+        onChange={(selection) => changeRow(row, { operator: selection.value as TagFilterOperator })}
+        width={8}
+        isClearable={false}
+      />
+      <MultiCombobox
+        value={filter.values}
+        options={valueOptions}
+        onChange={(selected) => changeRow(row, { values: selected.map((s) => s.value) })}
+        placeholder="Tag values"
+        disabled={!filter.key}
+        width="auto"
+        minWidth={30}
+        maxWidth={100}
+        createCustomValue
+      />
+      <IconButton name="times" tooltip="Remove tag filter" onClick={() => removeRow(row)} />
+      {children}
+    </Stack>
+  );
+}
+
+const getStyles = (theme: GrafanaTheme2) => ({
+  // Without rows, the add button sits at the height of a row so it lines up with the label.
+  addOnly: css({ display: 'flex', alignItems: 'center', height: theme.spacing(theme.components.height.md) }),
+  toggle: css({ border: 'none', cursor: 'pointer', gap: theme.spacing(0.5) }),
+  summary: css({ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '80ch' }),
+  hint: css({ color: theme.colors.text.secondary }),
+});
+
+const LABEL_WIDTH = 15;
+
+function TagFilterRows({ filters, model }: { filters: TagFilter[]; model: TagFilterModel }) {
+  const styles = useStyles2(getStyles);
+  const addButton = <IconButton name="plus" tooltip="Add tag filter" onClick={model.addRow} />;
+  return (
+    <Stack gap={1} direction="column" data-testid="tag-filter-rows">
+      {filters.length === 0 ? (
+        <div className={styles.addOnly}>{addButton}</div>
+      ) : (
+        filters.map((filter, row) => (
+          <TagFilterRow key={row} filter={filter} row={row} model={model}>
+            {row === filters.length - 1 && addButton}
+          </TagFilterRow>
+        ))
+      )}
+    </Stack>
+  );
+}
+
+const ToggleButton = (props: React.ComponentProps<'button'>) => <button type="button" {...props} />;
+
+/** The tag filters, folded to one summary line until a query uses them. Expanded, the toggle is the first
+ *  label, so the section adds no header of its own. */
+export function TagSection({ filters, model }: { filters: TagFilter[]; model: TagFilterModel }) {
+  const styles = useStyles2(getStyles);
+  const used = usedTagFilters(filters);
+  const [open, setOpen] = React.useState(used.length > 0);
+  if (!open) {
+    const summary = used.map((f) => `${f.key} ${f.operator} ${f.values.join(', ')}`).join(' · ');
+    return (
+      <Stack direction="row" gap={1} alignItems="center">
+        <InlineLabel
+          as={ToggleButton}
+          width={LABEL_WIDTH}
+          className={styles.toggle}
+          aria-expanded={false}
+          onClick={() => setOpen(true)}
+        >
+          <Icon name="angle-right" />
+          Tags
+        </InlineLabel>
+        <span className={summary ? styles.summary : styles.hint}>{summary || 'Filter by'}</span>
+      </Stack>
+    );
+  }
+  return (
+    <Stack direction="row" gap={0.5} alignItems="flex-start">
+      <InlineLabel
+        as={ToggleButton}
+        width={LABEL_WIDTH}
+        className={styles.toggle}
+        tooltip="Keep series whose tags match every row"
+        aria-expanded
+        onClick={() => setOpen(false)}
+      >
+        <Icon name="angle-down" />
+        Filter by
+      </InlineLabel>
+      <TagFilterRows filters={filters} model={model} />
+    </Stack>
+  );
+}

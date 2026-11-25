@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"cmp"
 	"fmt"
 	"runtime/debug"
 	"slices"
@@ -58,9 +59,12 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 						if agg.ownTimes {
 							agg.dropOutsideRange(qm.Range)
 						}
-						if len(agg.Values) == 0 {
-							continue
-						}
+					}
+					// Empty series get no frame. State timeline and status history panels show
+					// "No data" only for a query with no frames; any frame without rows makes them
+					// report a missing time field. Alerting reads no frames as NoData.
+					if len(agg.Values) == 0 {
+						continue
 					}
 					capTimes(agg.TimePoints, qm.Range.To)
 					frame := data.NewFrame("response")
@@ -69,62 +73,47 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 						displayName = fmt.Sprintf("%s (%s)", qm.Channel, agg.Name)
 					}
 					frame.Name = displayName
-					if len(agg.TimePoints) > 0 && len(agg.Values) > 0 {
-						valueField := data.NewField("value", nil, agg.Values)
-						valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
-						frame.Fields = append(frame.Fields,
-							data.NewField("time", nil, agg.TimePoints),
-							valueField,
-						)
-					} else {
-						valueField := data.NewField("value", nil, []*float64{})
-						valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
-						frame.Fields = append(frame.Fields,
-							data.NewField("time", nil, []time.Time{}),
-							valueField,
-						)
-					}
+					valueField := data.NewField("value", nil, agg.Values)
+					valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
+					frame.Fields = append(frame.Fields,
+						data.NewField("time", nil, agg.TimePoints),
+						valueField,
+					)
 					response.Frames = append(response.Frames, frame)
-				}
-				if len(response.Frames) == 0 {
-					// A fieldless frame tells Grafana Alerting the query returned no data.
-					response.Frames = append(response.Frames, data.NewFrame(qm.Channel))
 				}
 				log.DefaultLogger.Debug("Successfully processed multi-agg query",
 					"series", len(result.AggSeries),
 					"dataPoints", len(result.AggSeries[0].TimePoints))
 			} else if result.IsEnum {
-				capTimes(result.TimePoints, qm.Range.To)
-				frame := data.NewFrame("response")
-				frame.Name = qm.Channel
-				// Mark enum frames as table type so panels like Stat can pick up string fields.
-				// Time series frames filter to numeric fields only by default.
-				frame.Meta = &data.FrameMeta{
-					Type:                   data.FrameTypeTable,
-					PreferredVisualization: data.VisTypeTable,
-				}
-				if len(result.TimePoints) > 0 && len(result.StringValues) > 0 {
+				log.DefaultLogger.Debug("Successfully processed enum query", "dataPoints", len(result.TimePoints))
+				// Like an empty numeric series, an empty enum result gets no frame.
+				if len(result.StringValues) > 0 {
+					capTimes(result.TimePoints, qm.Range.To)
+					frame := data.NewFrame("response")
+					frame.Name = qm.Channel
+					// Mark enum frames as table type so panels like Stat can pick up string fields.
+					// Time series frames filter to numeric fields only by default.
+					frame.Meta = &data.FrameMeta{
+						Type:                   data.FrameTypeTable,
+						PreferredVisualization: data.VisTypeTable,
+					}
 					valueField := data.NewField("value", nil, result.StringValues)
 					valueField.Config = fieldConfigForEnum(&qm)
 					frame.Fields = append(frame.Fields,
 						data.NewField("time", nil, result.TimePoints),
 						valueField,
 					)
-				} else {
-					valueField := data.NewField("value", nil, []string{})
-					valueField.Config = fieldConfigForEnum(&qm)
-					frame.Fields = append(frame.Fields,
-						data.NewField("time", nil, []time.Time{}),
-						valueField,
-					)
+					response.Frames = append(response.Frames, frame)
 				}
-				log.DefaultLogger.Debug("Successfully processed enum query", "dataPoints", len(result.TimePoints))
-				response.Frames = append(response.Frames, frame)
 			} else {
 				response = backend.ErrDataResponse(
 					backend.StatusInternal,
 					"Transform failed: compute response produced no series",
 				)
+			}
+			// The fieldless frame carries the warning, since Grafana shows notices only from frames.
+			if response.Error == nil && len(response.Frames) == 0 && len(qm.datasetTagFilters()) > 0 {
+				response = noMatchResponse(qm)
 			}
 
 			return nil
@@ -156,10 +145,19 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 					errMsg = fmt.Sprintf("Channel %q or dataset %s not found (%s)", qm.Channel, qm.DatasetRid, errType)
 				}
 			}
-			// Usually an asset without the data scope, for example after a $scope variable
-			// outlives a change of asset. A data source the user cannot read gives the same error.
-			if strings.Contains(errType, "SelectSeriesResolvedNoChannels") && qm.DatasetRid == "" {
-				errMsg = fmt.Sprintf("Found no data in data scope %q (%s). Check that the asset has this data scope.", qm.DataScopeName, errType)
+			if strings.Contains(errType, "SelectSeriesResolvedNoChannels") {
+				// The same error comes back when the filters match no series, when the data scope is
+				// wrong, and when a filter contradicts the scope's own tags. Grafana shows notices only
+				// from frame metadata, so this returns a frame rather than an error.
+				if len(qm.datasetTagFilters()) > 0 {
+					response = noMatchResponse(qm)
+					return nil
+				}
+				// Usually an asset without the data scope, for example after a $scope variable
+				// outlives a change of asset. A data source the user cannot read gives the same error.
+				if qm.DatasetRid == "" {
+					errMsg = fmt.Sprintf("Found no data in data scope %q (%s). Check that the asset has this data scope.", qm.DataScopeName, errType)
+				}
 			}
 
 			response = backend.ErrDataResponse(
@@ -185,6 +183,27 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 	}
 
 	return response
+}
+
+// noMatchNotice warns that a query's tag filters left it without data.
+func noMatchNotice(qm NominalQueryModel) data.Notice {
+	rows := make([]string, len(qm.TagFilters))
+	for i, f := range qm.TagFilters {
+		rows[i] = fmt.Sprintf("%s %s %s", f.Key, f.Operator, cmp.Or(strings.Join(f.Values, ", "), "(no values)"))
+	}
+	filters := strings.Join(rows, "; ")
+	text := fmt.Sprintf("No data for channel %q in data scope %q with the tag filters %s. Check the filters, the data scope and the time range.", qm.Channel, qm.DataScopeName, filters)
+	if qm.DatasetRid != "" {
+		text = fmt.Sprintf("No data for channel %q with the tag filters %s. Check the filters and the time range.", qm.Channel, filters)
+	}
+	return data.Notice{Severity: data.NoticeSeverityWarning, Text: text}
+}
+
+// noMatchResponse is a fieldless frame, which Grafana reads as no data, carrying the warning.
+func noMatchResponse(qm NominalQueryModel) backend.DataResponse {
+	frame := data.NewFrame(qm.Channel)
+	frame.AppendNotices(noMatchNotice(qm))
+	return backend.DataResponse{Frames: data.Frames{frame}}
 }
 
 type TransformResult struct {
