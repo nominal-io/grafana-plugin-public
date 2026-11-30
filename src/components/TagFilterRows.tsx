@@ -2,7 +2,7 @@ import React from 'react';
 import { css } from '@emotion/css';
 import type { GrafanaTheme2 } from '@grafana/data';
 import { Combobox, Icon, IconButton, InlineLabel, MultiCombobox, Stack, useStyles2 } from '@grafana/ui';
-import { isRegexOperator, usedTagFilters, type TagFilter, type TagFilterOperator } from '../types';
+import { isRegexOperator, MAX_SPLIT_SERIES, usedTagFilters, type TagFilter, type TagFilterOperator } from '../types';
 import { CommitInput } from './CommitInput';
 import type { TagFilterModel } from './queryBuilder/useTagFilters';
 
@@ -101,6 +101,9 @@ const getStyles = (theme: GrafanaTheme2) => ({
   toggle: css({ border: 'none', cursor: 'pointer', gap: theme.spacing(0.5) }),
   summary: css({ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '80ch' }),
   hint: css({ color: theme.colors.text.secondary }),
+  warning: css({ color: theme.colors.warning.text, paddingLeft: theme.spacing(3.5) }),
+  // Lines Split by up with the Filter by text, which follows the toggle's icon.
+  indented: css({ paddingLeft: theme.spacing(3.5) }),
 });
 
 const LABEL_WIDTH = 15;
@@ -129,12 +132,25 @@ const ToggleButton = (props: React.ComponentProps<'button'>) => <button type="bu
 
 /** The tag filters, folded to one summary line until a query uses them. Expanded, the toggle is the first
  *  label, so the section adds no header of its own. */
-export function TagSection({ filters, model }: { filters: TagFilter[]; model: TagFilterModel }) {
+export function TagSection({
+  filters,
+  splitKeys,
+  model,
+}: {
+  filters: TagFilter[];
+  splitKeys: string[];
+  model: TagFilterModel;
+}) {
   const styles = useStyles2(getStyles);
   const used = usedTagFilters(filters);
-  const [open, setOpen] = React.useState(used.length > 0);
+  // Log channels cannot split.
+  const split = model.isLog ? [] : splitKeys.filter((key) => key.trim());
+  const [open, setOpen] = React.useState(used.length > 0 || split.length > 0);
   if (!open) {
-    const summary = used.map((f) => `${f.key} ${f.operator} ${f.values.join(', ')}`).join(' · ');
+    const summary = [
+      ...used.map((f) => `${f.key} ${f.operator} ${f.values.join(', ')}`),
+      ...(split.length ? [`split by ${split.join(', ')}`] : []),
+    ].join(' · ');
     return (
       <Stack direction="row" gap={1} alignItems="center">
         <InlineLabel
@@ -147,24 +163,79 @@ export function TagSection({ filters, model }: { filters: TagFilter[]; model: Ta
           <Icon name="angle-right" />
           {model.isLog ? 'Args' : 'Tags'}
         </InlineLabel>
-        <span className={summary ? styles.summary : styles.hint}>{summary || 'Filter by'}</span>
+        <span className={summary ? styles.summary : styles.hint}>
+          {summary || (model.isLog ? 'Filter by' : 'Filter by · Split by')}
+        </span>
       </Stack>
     );
   }
   return (
-    <Stack direction="row" gap={0.5} alignItems="flex-start">
-      <InlineLabel
-        as={ToggleButton}
-        width={LABEL_WIDTH}
-        className={styles.toggle}
-        tooltip={model.isLog ? 'Keep log lines whose args match every row' : 'Keep series whose tags match every row'}
-        aria-expanded
-        onClick={() => setOpen(false)}
-      >
-        <Icon name="angle-down" />
-        Filter by
-      </InlineLabel>
-      <TagFilterRows filters={filters} model={model} />
+    <Stack direction="column" gap={1}>
+      <Stack direction="row" gap={0.5} alignItems="flex-start">
+        <InlineLabel
+          as={ToggleButton}
+          width={LABEL_WIDTH}
+          className={styles.toggle}
+          tooltip={model.isLog ? 'Keep log lines whose args match every row' : 'Keep series whose tags match every row'}
+          aria-expanded
+          onClick={() => setOpen(false)}
+        >
+          <Icon name="angle-down" />
+          Filter by
+        </InlineLabel>
+        <TagFilterRows filters={filters} model={model} />
+      </Stack>
+      {!model.isLog && <SplitByTags keys={splitKeys} model={model} />}
+    </Stack>
+  );
+}
+
+function SplitByTags({ keys, model }: { keys: string[]; model: TagFilterModel }) {
+  const styles = useStyles2(getStyles);
+  const { countSplitValues, seriesPerGroup } = model;
+  const [counts, setCounts] = React.useState<Record<string, number>>({});
+  const keyList = JSON.stringify(keys);
+  React.useEffect(() => {
+    let current = true;
+    const lookups = (JSON.parse(keyList) as string[]).map(async (key) => [key, await countSplitValues(key)] as const);
+    Promise.all(lookups).then((found) => current && setCounts(Object.fromEntries(found)));
+    return () => {
+      current = false;
+    };
+  }, [keyList, countSplitValues]);
+  const limit = Math.max(1, Math.floor(MAX_SPLIT_SERIES / seriesPerGroup));
+  const warning = (key: string) =>
+    seriesPerGroup > 1
+      ? `${key} has more than ${limit} values. With ${seriesPerGroup} aggregations the split shows the first ${limit}; add a filter to narrow it.`
+      : `${key} has more than ${limit} values. The split shows the first ${limit}; add a filter to narrow it.`;
+  return (
+    <Stack direction="column" gap={0.5}>
+      <Stack direction="row" gap={0.5} alignItems="center">
+        <InlineLabel
+          width={LABEL_WIDTH}
+          className={styles.indented}
+          tooltip="Return one series for each combination of these tag values"
+        >
+          Split by
+        </InlineLabel>
+        <MultiCombobox
+          value={keys}
+          options={model.loadSplitKeys}
+          onChange={(selected) => model.changeSplitBy(selected.map((s) => s.value))}
+          placeholder="Tag keys"
+          width="auto"
+          minWidth={30}
+          maxWidth={100}
+          createCustomValue
+        />
+      </Stack>
+      {keys
+        .filter((key) => (counts[key] ?? 0) > limit)
+        .map((key) => (
+          <div key={key} className={styles.warning} role="alert">
+            {warning(key)}
+          </div>
+        ))}
     </Stack>
   );
 }

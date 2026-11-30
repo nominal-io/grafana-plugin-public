@@ -5,6 +5,7 @@ import {
   changeAssetRidQuery,
   changeSelectedChannelQuery,
   changeSelectedDataScopeQuery,
+  changeSplitByQuery,
   changeTagFilterQuery,
   inferChannelDataTypeQuery,
   removeTagFilterQuery,
@@ -65,10 +66,11 @@ describe('queryMutations', () => {
     const filtered: NominalQuery = {
       ...baseQuery,
       tagFilters: [{ key: 'host', operator: '=', values: ['a'] }],
+      splitByTags: ['host'],
       logSearch: 'boom',
       logSearchMode: 'regex',
     };
-    const pick = (q: NominalQuery) => ({ f: q.tagFilters, l: q.logSearch, m: q.logSearchMode });
+    const pick = (q: NominalQuery) => ({ f: q.tagFilters, s: q.splitByTags, l: q.logSearch, m: q.logSearchMode });
     it.each([
       { from: 'log', to: 'numeric', kept: false },
       { from: 'string', to: 'log', kept: false },
@@ -76,7 +78,7 @@ describe('queryMutations', () => {
       { from: 'log', to: 'log', kept: true },
     ])('$from to $to keeps filters: $kept', ({ from, to, kept }) => {
       const start = { ...filtered, channelDataType: from };
-      const expected = kept ? pick(start) : { f: undefined, l: undefined, m: undefined };
+      const expected = kept ? pick(start) : { f: undefined, s: undefined, l: undefined, m: undefined };
       expect(pick(changeSelectedChannelQuery(start, { channel: 'x', dataType: to }))).toEqual(expected);
       expect(pick(inferChannelDataTypeQuery(start, to))).toEqual(expected);
     });
@@ -92,6 +94,14 @@ describe('queryMutations', () => {
     expect(inferChannelDataTypeQuery(baseQuery, 'string')).toEqual(
       expect.objectContaining({ assetRid: 'asset-a', channel: 'temp', channelDataType: 'string' })
     );
+  });
+
+  describe('split by', () => {
+    it('sets the keys and drops the field when none are left', () => {
+      const split = changeSplitByQuery(baseQuery, ['vehicle']);
+      expect(split.splitByTags).toEqual(['vehicle']);
+      expect(changeSplitByQuery(split, [])).not.toHaveProperty('splitByTags');
+    });
   });
 
   describe('tag filters', () => {

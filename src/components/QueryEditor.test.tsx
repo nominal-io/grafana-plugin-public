@@ -27,6 +27,11 @@ const post = jest.fn();
 const publish = jest.fn();
 const mockComboboxProps = jest.fn();
 const mockMultiComboboxProps = jest.fn();
+const lastAggregationProps = () =>
+  mockMultiComboboxProps.mock.calls
+    .map(([props]) => props)
+    .filter((props) => props['data-testid'] === 'aggregation-multi-combobox')
+    .at(-1);
 // Per-test overrides for template variable resolution. Lets a test simulate a
 // dashboard variable changing value mid-session (e.g. $asset resolving to a new RID).
 let mockReplaceOverrides: Record<string, string> = {};
@@ -303,7 +308,7 @@ describe('query API selection', () => {
     };
     const setAggregations = async (values: string[]) => {
       // eslint-disable-next-line @typescript-eslint/no-deprecated
-      act(() => mockMultiComboboxProps.mock.calls.at(-1)![0].onChange(values.map((value) => ({ value }))));
+      act(() => lastAggregationProps().onChange(values.map((value) => ({ value }))));
       await settleEffects();
     };
     const withoutUndefined = (query: NominalQuery) => JSON.parse(JSON.stringify(query));
@@ -714,6 +719,16 @@ describe('channel data type inference effect', () => {
     });
   });
 
+  it.each([
+    ['numeric', true],
+    ['log', false],
+  ])('shows Split by on a %s channel: %s', async (channelDataType, shown) => {
+    render(editor(makeQuery({ channel: 'chan', channelDataType })));
+    await screen.findByTestId('channel-combobox');
+    fireEvent.click(screen.getByRole('button', { name: channelDataType === 'log' ? 'Args' : 'Tags' }));
+    expect(screen.queryByText('Split by') !== null).toBe(shown);
+  });
+
   it('renders channel and aggregation pickers with autosizing bounds', async () => {
     render(
       <QueryEditor
@@ -740,7 +755,7 @@ describe('channel data type inference effect', () => {
     expect(lastProps.createCustomValue).toBe(true);
     expect(lastProps.isClearable).toBe(false);
 
-    const lastMultiProps = mockMultiComboboxProps.mock.calls.at(-1)?.[0];
+    const lastMultiProps = lastAggregationProps();
     expect(lastMultiProps.value).toEqual(['MEAN']);
   });
 

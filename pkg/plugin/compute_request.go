@@ -84,12 +84,14 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 		Dataset: new(buildDataset(qm)),
 	}
 	noTagKeys := []computeapi.StringConstant{}
+	splitKeys := uniqueStringConstants(qm.SplitByTags)
+	arrowFormat := computeapi.New_OutputFormat(computeapi.OutputFormat_ARROW_V4)
 
 	switch qm.ChannelDataType {
 	case ChannelDataTypeString:
 		selected := computeapi1.NewEnumSeriesFromSelectTags(computeapi1.EnumSelectTagsSeries{
 			Input:   computeapi1.NewEnumSeriesFromSelectEnum(selectSeries),
-			TagKeys: noTagKeys,
+			TagKeys: splitKeys,
 		})
 		enumTimeShiftSeries := computeapi1.EnumTimeShiftSeries{
 			Input:    selected,
@@ -99,7 +101,6 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 		series := computeapi1.NewSeriesFromEnum(enumSeries)
 
 		buckets := enumBucketCount(timeRange, qm.Points.Count)
-		arrowFormat := computeapi.New_OutputFormat(computeapi.OutputFormat_ARROW_V4)
 		return computeapi1.SummarizeSeries{
 			Input:        series,
 			Buckets:      &buckets,
@@ -127,12 +128,11 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 	default:
 		selected := computeapi1.NewNumericSeriesFromSelectTags(computeapi1.NumericSelectTagsSeries{
 			Input:   computeapi1.NewNumericSeriesFromSelectNumeric(selectSeries),
-			TagKeys: noTagKeys,
+			TagKeys: splitKeys,
 		})
 		if slices.Contains(qm.Aggregations, AggLTTB) {
 			series := computeapi1.NewSeriesFromNumeric(selected)
 			strategy := computeapi.NewSummarizationStrategyFromLargestTriangleThreeBuckets(computeapi.LttbStrategy{MaxPointsPerGroup: qm.Points.Count})
-			arrowFormat := computeapi.New_OutputFormat(computeapi.OutputFormat_ARROW_V3)
 			return computeapi1.SummarizeSeries{Input: series, SummarizationStrategy: &strategy, OutputFormat: &arrowFormat}, timeRange
 		}
 		numericTimeShiftSeries := computeapi1.NumericTimeShiftSeries{
@@ -150,7 +150,6 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 		}
 		series := computeapi1.NewSeriesFromNumeric(numericSeries)
 
-		arrowFormat := computeapi.New_OutputFormat(computeapi.OutputFormat_ARROW_V3)
 		outputFields := numericOutputFields(qm.Aggregations)
 		return computeapi1.SummarizeSeries{
 			Input:               series,
@@ -181,6 +180,19 @@ func (qm NominalQueryModel) tagFiltersContradict() bool {
 	return contradictoryTagFilters(rows)
 }
 
+// uniqueStringConstants returns the values as literal constants, dropping repeats and keeping order.
+func uniqueStringConstants(values []string) []computeapi.StringConstant {
+	constants := make([]computeapi.StringConstant, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, v := range values {
+		if !seen[v] {
+			seen[v] = true
+			constants = append(constants, computeapi.NewStringConstantFromLiteral(v))
+		}
+	}
+	return constants
+}
+
 // buildDataset selects a saved dataset directly, or an asset's series restricted to
 // one data scope.
 //
@@ -205,14 +217,7 @@ func buildDataset(qm NominalQueryModel) computeapi1.Dataset {
 func tagFilterPredicates(filters []TagFilter) []computeapi.TagPredicate {
 	predicates := make([]computeapi.TagPredicate, 0, len(filters))
 	for _, f := range filters {
-		var values []computeapi.StringConstant
-		seen := map[string]bool{}
-		for _, v := range f.Values {
-			if !seen[v] {
-				seen[v] = true
-				values = append(values, computeapi.NewStringConstantFromLiteral(v))
-			}
-		}
+		values := uniqueStringConstants(f.Values)
 		key := computeapi.NewStringConstantFromLiteral(f.Key)
 		set := computeapi.NewStringSetConstantV2FromLiteral(values)
 		if f.Operator == tagOpNotIn {

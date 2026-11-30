@@ -26,13 +26,13 @@ export function changeSelectedDataScopeQuery(query: NominalQuery, dataScopeName:
   };
 }
 
-// Tag filters and the log search mean different things on log and other channels.
+// Tag filters, Split by and the log search mean different things on log and other channels.
 function clearedWhenKindChanges(query: NominalQuery, newType: string): NominalQuery {
   const oldType = query.channelDataType;
   if (!oldType || !newType || (oldType === 'log') === (newType === 'log')) {
     return query;
   }
-  const { tagFilters: _f, logSearch: _l, logSearchMode: _m, ...rest } = query;
+  const { tagFilters: _f, splitByTags: _s, logSearch: _l, logSearchMode: _m, ...rest } = query;
   return rest;
 }
 
@@ -102,6 +102,11 @@ export function changeTagFilterQuery(query: NominalQuery, index: number, patch: 
       return { ...filter, ...patch, ...(keyChanged && { values: [] }) };
     })
   );
+}
+
+export function changeSplitByQuery(query: NominalQuery, splitByTags: string[]): NominalQuery {
+  const { splitByTags: _previous, ...rest } = query;
+  return splitByTags.length > 0 ? { ...rest, splitByTags } : rest;
 }
 
 export function changeLogSearchQuery(

@@ -412,24 +412,67 @@ type enumCount struct {
 // enumRow is one bucket: its end time, its histogram in wire order, and its
 // last value, which defaults to the last histogram key.
 type enumRow struct {
-	ts   int64
-	hist []enumCount
-	last string
+	ts    int64
+	hist  []enumCount
+	last  string
+	first int64  // first sample's timestamp; zero means ts
+	tags  string // a JSON object; when the first row has one, the table gets tags and group_size
+}
+
+// runLengths returns, for each tag, the length of the run of equal tags that contains it.
+func runLengths(tags []string) []int64 {
+	out := make([]int64, len(tags))
+	for i := 0; i < len(tags); {
+		j := i
+		for j < len(tags) && tags[j] == tags[i] {
+			j++
+		}
+		for k := i; k < j; k++ {
+			out[k] = int64(j - i)
+		}
+		i = j
+	}
+	return out
+}
+
+// extractArrowBucketedNumericSeries decodes a numeric table into one series per spec.
+func extractArrowBucketedNumericSeries(plot computeapi.ArrowPlot, specs []aggColumnSpec) ([]AggregationSeries, error) {
+	result, _, err := decodeArrowBucketedNumeric(plot, specs, 0)
+	if err != nil {
+		return nil, err
+	}
+	return result[0].AggSeries, nil
 }
 
 // createTestArrowBucketedEnum writes one zstd record batch per argument.
 // No batches gives a schema-only stream, as an empty range returns.
 func createTestArrowBucketedEnum(batches ...[]enumRow) []byte {
-	schema := arrow.NewSchema([]arrow.Field{
+	fields := []arrow.Field{
 		{Name: "end_bucket_timestamp", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "histogram", Type: arrow.MapOf(arrow.BinaryTypes.String, arrow.PrimitiveTypes.Uint64)},
 		{Name: "last_value", Type: arrow.BinaryTypes.String},
-	}, nil)
+		{Name: "first_timestamp", Type: arrow.PrimitiveTypes.Int64},
+	}
+	grouped := len(batches) > 0 && len(batches[0]) > 0 && batches[0][0].tags != ""
+	if grouped {
+		fields = append(fields,
+			arrow.Field{Name: "tags", Type: &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}},
+			arrow.Field{Name: "group_size", Type: arrow.PrimitiveTypes.Int64})
+	}
+	var tags []string
+	for _, rows := range batches {
+		for _, row := range rows {
+			tags = append(tags, row.tags)
+		}
+	}
+	sizes := runLengths(tags)
+	schema := arrow.NewSchema(fields, nil)
 	var buf bytes.Buffer
 	w := ipc.NewWriter(&buf, ipc.WithSchema(schema), ipc.WithZstd())
+	next := 0 // index of the next row to write across all batches
 	for _, rows := range batches {
 		rb := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-		ts, hist, last := rb.Field(0).(*array.Int64Builder), rb.Field(1).(*array.MapBuilder), rb.Field(2).(*array.StringBuilder)
+		ts, hist, last, first := rb.Field(0).(*array.Int64Builder), rb.Field(1).(*array.MapBuilder), rb.Field(2).(*array.StringBuilder), rb.Field(3).(*array.Int64Builder)
 		keys, counts := hist.KeyBuilder().(*array.StringBuilder), hist.ItemBuilder().(*array.Uint64Builder)
 		for _, row := range rows {
 			ts.Append(row.ts)
@@ -442,6 +485,17 @@ func createTestArrowBucketedEnum(batches ...[]enumRow) []byte {
 				row.last = row.hist[len(row.hist)-1].key
 			}
 			last.Append(row.last)
+			if row.first == 0 {
+				row.first = row.ts
+			}
+			first.Append(row.first)
+			if grouped {
+				if err := rb.Field(4).(*array.BinaryDictionaryBuilder).AppendString(row.tags); err != nil {
+					panic(err)
+				}
+				rb.Field(5).(*array.Int64Builder).Append(sizes[next])
+				next++
+			}
 		}
 		rec := rb.NewRecordBatch()
 		if err := w.Write(rec); err != nil {
@@ -619,6 +673,65 @@ func createTestArrowMultiAggWithNullPattern(
 	columns map[string][]float64,
 	nullPattern testArrowMultiAggNullPattern,
 ) []byte {
+	return createTestArrowMultiAggGrouped(tb, timestamps, columns, nullPattern, nil)
+}
+
+// testGrouping adds the tags and group_size columns of a grouped response. tags is one JSON
+// object per row, and group_size is each row's run length. batchRows splits the table into record
+// batches of those row counts; nil writes one batch.
+type testGrouping struct {
+	tags       []string
+	dictionary bool
+	batchRows  []int64
+}
+
+// groupingColumns returns the tags and group_size fields and arrays for a table of len(tags) rows.
+func (g testGrouping) groupingColumns(pool memory.Allocator) ([]arrow.Field, []arrow.Array) {
+	var tagsType arrow.DataType = arrow.BinaryTypes.String
+	var tagsBuilder array.Builder = array.NewStringBuilder(pool)
+	if g.dictionary {
+		tagsType = &arrow.DictionaryType{IndexType: arrow.PrimitiveTypes.Int32, ValueType: arrow.BinaryTypes.String}
+		tagsBuilder = array.NewBuilder(pool, tagsType)
+	}
+	defer tagsBuilder.Release()
+	sizes := array.NewInt64Builder(pool)
+	defer sizes.Release()
+	runs := runLengths(g.tags)
+	for row, tag := range g.tags {
+		if err := tagsBuilder.(interface{ AppendValueFromString(string) error }).AppendValueFromString(tag); err != nil {
+			panic(err)
+		}
+		sizes.Append(runs[row])
+	}
+	return []arrow.Field{{Name: "tags", Type: tagsType}, {Name: "group_size", Type: arrow.PrimitiveTypes.Int64}},
+		[]arrow.Array{tagsBuilder.NewArray(), sizes.NewArray()}
+}
+
+// writeBatches writes rec as one IPC stream, split into batches of g.batchRows rows.
+func (g *testGrouping) writeBatches(w *ipc.Writer, rec arrow.RecordBatch) error {
+	if g == nil || g.batchRows == nil {
+		return w.Write(rec)
+	}
+	var start int64
+	for _, n := range g.batchRows {
+		part := rec.NewSlice(start, start+n)
+		err := w.Write(part)
+		part.Release()
+		if err != nil {
+			return err
+		}
+		start += n
+	}
+	return nil
+}
+
+func createTestArrowMultiAggGrouped(
+	tb testing.TB,
+	timestamps []int64,
+	columns map[string][]float64,
+	nullPattern testArrowMultiAggNullPattern,
+	grouping *testGrouping,
+) []byte {
 	if tb != nil {
 		tb.Helper()
 	}
@@ -634,7 +747,7 @@ func createTestArrowMultiAggWithNullPattern(
 		{Name: "end_bucket_timestamp", Type: arrow.PrimitiveTypes.Int64},
 	}
 	// Deterministic column order across all standard aggregations.
-	colOrder := []string{"mean", "min", "max", "count", "variance"}
+	colOrder := []string{"mean", "min", "max", "count", "variance", "global_min", "global_max"}
 	var orderedNames []string
 	for _, name := range colOrder {
 		if _, ok := columns[name]; ok {
@@ -646,6 +759,15 @@ func createTestArrowMultiAggWithNullPattern(
 	}
 	for _, name := range orderedNames {
 		fields = append(fields, arrow.Field{Name: name, Type: arrow.PrimitiveTypes.Float64, Nullable: true})
+	}
+	var groupArrays []arrow.Array
+	if grouping != nil {
+		var groupFields []arrow.Field
+		groupFields, groupArrays = grouping.groupingColumns(pool)
+		fields = append(fields, groupFields...)
+		for _, a := range groupArrays {
+			defer a.Release()
+		}
 	}
 	schema := arrow.NewSchema(fields, nil)
 
@@ -676,12 +798,12 @@ func createTestArrowMultiAggWithNullPattern(
 		b.Release()
 	}
 
-	rec := array.NewRecord(schema, arrays, int64(len(timestamps)))
+	rec := array.NewRecordBatch(schema, append(arrays, groupArrays...), int64(len(timestamps)))
 	defer rec.Release()
 
 	var buf bytes.Buffer
 	writer := ipc.NewWriter(&buf, ipc.WithSchema(schema))
-	if err := writer.Write(rec); err != nil {
+	if err := grouping.writeBatches(writer, rec); err != nil {
 		failf("write multi-aggregation Arrow record: %v", err)
 	}
 	if err := writer.Close(); err != nil {
@@ -763,7 +885,7 @@ func createMockErrorResult(code int, errorType string) computeapi.ComputeWithUni
 	}
 }
 
-// Mirrors production: numeric queries send OutputFormat=ARROW_V3 and receive
+// Mirrors production: numeric queries send OutputFormat=ARROW_V4 and receive
 // an ArrowBucketedNumericPlot with a mean column.
 func createMockArrowComputeResult(values []float64) computeapi.ComputeWithUnitsResult {
 	baseTime := int64(1704067200000000000) // 2024-01-01 00:00:00 UTC in nanos

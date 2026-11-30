@@ -3,6 +3,7 @@ package plugin
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -53,70 +54,13 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 				log.DefaultLogger.Debug("Successfully processed log query",
 					"entries", result.LogLines.Len())
 				response.Frames = append(response.Frames, frame)
-			} else if len(result.AggSeries) > 0 {
-				// Multi-aggregation Arrow path: one frame per series
-				bucketed := !slices.Contains(qm.Aggregations, AggLTTB)
-				for _, agg := range result.AggSeries {
-					if bucketed {
-						agg.dropMissingBuckets()
-						if agg.ownTimes {
-							agg.dropOutsideRange(qm.Range)
-						}
-					}
-					// Empty series get no frame. State timeline and status history panels show
-					// "No data" only for a query with no frames; any frame without rows makes them
-					// report a missing time field. Alerting reads no frames as NoData.
-					if len(agg.Values) == 0 {
-						continue
-					}
-					capTimes(agg.TimePoints, qm.Range.To)
-					frame := data.NewFrame("response")
-					displayName := qm.Channel
-					if qm.ExplicitAggregations {
-						displayName = fmt.Sprintf("%s (%s)", qm.Channel, agg.Name)
-					}
-					frame.Name = displayName
-					valueField := data.NewField("value", nil, agg.Values)
-					valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
-					frame.Fields = append(frame.Fields,
-						data.NewField("time", nil, agg.TimePoints),
-						valueField,
-					)
-					response.Frames = append(response.Frames, frame)
-				}
-				log.DefaultLogger.Debug("Successfully processed multi-agg query",
-					"series", len(result.AggSeries),
-					"dataPoints", len(result.AggSeries[0].TimePoints))
-			} else if result.IsEnum {
-				log.DefaultLogger.Debug("Successfully processed enum query", "dataPoints", len(result.TimePoints))
-				// Like an empty numeric series, an empty enum result gets no frame.
-				if len(result.StringValues) > 0 {
-					capTimes(result.TimePoints, qm.Range.To)
-					frame := data.NewFrame("response")
-					frame.Name = qm.Channel
-					// Mark enum frames as table type so panels like Stat can pick up string fields.
-					// Time series frames filter to numeric fields only by default.
-					frame.Meta = &data.FrameMeta{
-						Type:                   data.FrameTypeTable,
-						PreferredVisualization: data.VisTypeTable,
-					}
-					valueField := data.NewField("value", nil, result.StringValues)
-					valueField.Config = fieldConfigForEnum(&qm)
-					frame.Fields = append(frame.Fields,
-						data.NewField("time", nil, result.TimePoints),
-						valueField,
-					)
-					response.Frames = append(response.Frames, frame)
-				}
 			} else {
-				response = backend.ErrDataResponse(
-					backend.StatusInternal,
-					"Transform failed: compute response produced no series",
-				)
-			}
-			// The fieldless frame carries the warning, since Grafana shows notices only from frames.
-			if response.Error == nil && len(response.Frames) == 0 && len(qm.datasetTagFilters()) > 0 {
-				response = noMatchResponse(qm)
+				response.Frames = framesFor(result, qm, e.splitGroupLimit(qm))
+				log.DefaultLogger.Debug("Successfully processed query", "frames", len(response.Frames))
+				// The fieldless frame carries the warning, since Grafana shows notices only from frames.
+				if _, ok := noMatchNotice(qm); ok && len(response.Frames) == 0 {
+					response = noMatchResponse(qm)
+				}
 			}
 
 			return nil
@@ -188,6 +132,134 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 	return response
 }
 
+// aggregationLabel tells apart the series of a split result that has several aggregations.
+const aggregationLabel = "nominal.aggregation"
+
+// maxSplitSeries is the most series a split query returns to a dashboard.
+const maxSplitSeries = 500
+
+// framesPerGroup is the number of frames each group of a split query produces.
+func framesPerGroup(qm NominalQueryModel) int {
+	if qm.ChannelDataType == ChannelDataTypeString {
+		return 1
+	}
+	return max(1, len(qm.Aggregations))
+}
+
+// splitGroupLimit is the most groups a query returns. Alert queries have no limit, because each
+// series is an alert instance.
+func (e *NominalQueryExecution) splitGroupLimit(qm NominalQueryModel) int {
+	if e.fromAlert {
+		return 0
+	}
+	return max(1, maxSplitSeries/framesPerGroup(qm))
+}
+
+// framesFor builds the frames of a decoded numeric or enum result, one set per group in label order.
+// A positive limit keeps only that many groups and adds a warning to the first frame.
+func framesFor(result TransformResult, qm NominalQueryModel, limit int) data.Frames {
+	slices.SortStableFunc(result.Groups, func(a, b seriesGroup) int {
+		return naturalCompare(a.Labels.String(), b.Labels.String())
+	})
+	total := max(result.GroupCount, len(result.Groups))
+	if limit > 0 && total > limit {
+		result.Groups = result.Groups[:limit]
+	}
+	var frames data.Frames
+	for _, g := range result.Groups {
+		frames = append(frames, groupFrames(g, result.IsEnum, qm)...)
+	}
+	if len(frames) > 0 && limit > 0 && total > limit {
+		shown := fmt.Sprintf("the first %d", limit)
+		if per := framesPerGroup(qm); per > 1 {
+			shown = fmt.Sprintf("the first %d, %d series across %d aggregations", limit, limit*per, per)
+		}
+		frames[0].AppendNotices(data.Notice{
+			Severity: data.NoticeSeverityWarning,
+			Text: fmt.Sprintf("Split by %s returned %d tag combinations. Showing %s. Add a filter to narrow the split.",
+				strings.Join(qm.SplitByTags, ", "), total, shown),
+		})
+	}
+	return frames
+}
+
+func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel) data.Frames {
+	labels := g.Labels
+	suffix := labelPairs(labels)
+	named := func(name string) string {
+		if suffix == "" {
+			return name
+		}
+		return name + " " + suffix
+	}
+
+	// Empty series get no frame. State timeline and status history panels show "No data" only
+	// for a query with no frames; any frame without rows makes them report a missing time field.
+	// Alerting reads no frames as NoData.
+	if isEnum {
+		if len(g.StringValues) == 0 {
+			return nil
+		}
+		capTimes(g.TimePoints, qm.Range.To)
+		frame := data.NewFrame(named(qm.Channel))
+		// Mark enum frames as table type so panels like Stat can pick up string fields.
+		// Time series frames filter to numeric fields only by default.
+		frame.Meta = &data.FrameMeta{
+			Type:                   data.FrameTypeTable,
+			PreferredVisualization: data.VisTypeTable,
+		}
+		valueField := data.NewField("value", labels, g.StringValues)
+		valueField.Config = &data.FieldConfig{DisplayNameFromDS: frame.Name}
+		frame.Fields = append(frame.Fields, data.NewField("time", nil, g.TimePoints), valueField)
+		return data.Frames{frame}
+	}
+
+	var frames data.Frames
+	bucketed := !slices.Contains(qm.Aggregations, AggLTTB)
+	for _, agg := range g.AggSeries {
+		if bucketed {
+			agg.dropMissingBuckets()
+			if agg.ownTimes {
+				agg.dropOutsideRange(qm.Range)
+			}
+		}
+		if len(agg.Values) == 0 {
+			continue
+		}
+		capTimes(agg.TimePoints, qm.Range.To)
+		displayName := qm.Channel
+		fieldLabels := labels
+		if qm.ExplicitAggregations {
+			displayName = fmt.Sprintf("%s (%s)", qm.Channel, agg.Name)
+			if labels != nil && len(qm.Aggregations) > 1 {
+				// The group's labels go in last, so a split tag of the same name keeps its value.
+				fieldLabels = data.Labels{aggregationLabel: agg.Name}
+				maps.Copy(fieldLabels, labels)
+			}
+		}
+		displayName = named(displayName)
+		frame := data.NewFrame(displayName)
+		if labels != nil {
+			frame.Meta = &data.FrameMeta{Type: data.FrameTypeTimeSeriesMulti, TypeVersion: data.FrameTypeVersion{0, 1}}
+		}
+		valueField := data.NewField("value", fieldLabels, agg.Values)
+		valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
+		frame.Fields = append(frame.Fields, data.NewField("time", nil, agg.TimePoints), valueField)
+		frames = append(frames, frame)
+	}
+	return frames
+}
+
+// labelPairs joins key=value pairs ordered by key, as a series name suffix.
+func labelPairs(labels data.Labels) string {
+	keys := slices.Sorted(maps.Keys(labels))
+	pairs := make([]string, len(keys))
+	for i, k := range keys {
+		pairs[i] = k + "=" + labels[k]
+	}
+	return strings.Join(pairs, " ")
+}
+
 // tagFilterRows formats the filter rows of a query for a notice.
 func tagFilterRows(qm NominalQueryModel) string {
 	rows := make([]string, len(qm.TagFilters))
@@ -216,35 +288,61 @@ func emptyLogNotice(qm NominalQueryModel, lines int) string {
 	return text + ". Check the filters, the search and the time range."
 }
 
-// noMatchNotice warns that a query's tag filters left it without data.
-func noMatchNotice(qm NominalQueryModel) data.Notice {
-	filters := tagFilterRows(qm)
-	text := fmt.Sprintf("No data for channel %q in data scope %q with the tag filters %s. Check the filters, the data scope and the time range.", qm.Channel, qm.DataScopeName, filters)
-	if qm.DatasetRid != "" {
-		text = fmt.Sprintf("No data for channel %q with the tag filters %s. Check the filters and the time range.", qm.Channel, filters)
+// noMatchNotice warns that a query's tag filters or split keys left it without data. It reports
+// false for a query with neither, since nothing it sets can explain the missing data.
+func noMatchNotice(qm NominalQueryModel) (data.Notice, bool) {
+	var with, check []string
+	if len(qm.datasetTagFilters()) > 0 {
+		with = append(with, "the tag filters "+tagFilterRows(qm))
+		check = append(check, "the filters")
 	}
-	return data.Notice{Severity: data.NoticeSeverityWarning, Text: text}
+	if len(qm.SplitByTags) > 0 {
+		with = append(with, "split by "+strings.Join(qm.SplitByTags, ", "))
+		check = append(check, "the split keys")
+	}
+	if len(with) == 0 {
+		return data.Notice{}, false
+	}
+	text := fmt.Sprintf("No data for channel %q", qm.Channel)
+	if qm.DatasetRid == "" {
+		text += fmt.Sprintf(" in data scope %q", qm.DataScopeName)
+		check = append(check, "the data scope")
+	}
+	text += fmt.Sprintf(" with %s. Check %s and the time range.", strings.Join(with, " and "), strings.Join(check, ", "))
+	return data.Notice{Severity: data.NoticeSeverityWarning, Text: text}, true
 }
 
 // noMatchResponse is a fieldless frame, which Grafana reads as no data, carrying the warning.
 func noMatchResponse(qm NominalQueryModel) backend.DataResponse {
 	frame := data.NewFrame(qm.Channel)
-	frame.AppendNotices(noMatchNotice(qm))
+	notice, _ := noMatchNotice(qm)
+	frame.AppendNotices(notice)
 	return backend.DataResponse{Frames: data.Frames{frame}}
 }
 
 type TransformResult struct {
+	// Groups holds the series, one entry per tag group. An ungrouped result is one group with
+	// nil Labels. IsEnum says whether the groups hold enum points rather than numeric series.
+	Groups []seriesGroup
+	IsEnum bool
+	// GroupCount is the number of groups in the response. It exceeds len(Groups) when the groups
+	// past the split limit were left out.
+	GroupCount int
+
+	// Log path
+	IsLog    bool
+	LogLines logLines
+}
+
+type seriesGroup struct {
+	Labels data.Labels
+
 	// Numeric series from an Arrow response, one entry per requested aggregation
 	AggSeries []AggregationSeries
 
 	// Enum path
 	TimePoints   []time.Time
 	StringValues []string
-	IsEnum       bool
-
-	// Log path
-	IsLog    bool
-	LogLines logLines
 }
 
 func unsupportedComputeResponse[T any](typeName string) func(T) error {
@@ -258,7 +356,9 @@ func unsupportedComputeResponseError(typeName string) error {
 }
 
 // Variable so a test can inject a panic into the result transform.
-var decodeArrowBucketedNumeric = extractArrowBucketedNumericSeries
+var decodeArrowBucketedNumeric = func(plot computeapi.ArrowPlot, specs []aggColumnSpec, limit int) ([]seriesGroup, int, error) {
+	return decodeArrowGroups(plot.ArrowBinary, func() batchDecoder { return newNumericDecoder(specs) }, limit)
+}
 
 // transformNominalResponseFromClient converts a compute response into a
 // TransformResult. qm names the aggregation columns the Arrow numeric arms read.
@@ -276,11 +376,46 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 		if len(specs) == 0 {
 			return fmt.Errorf("no aggregation fields requested for Arrow numeric response")
 		}
-		series, err := decodeArrowBucketedNumeric(plot, specs)
-		if err != nil {
-			return err
+		var err error
+		result.Groups, result.GroupCount, err = decodeArrowBucketedNumeric(plot, specs, e.splitGroupLimit(qm))
+		return err
+	}
+
+	grouped := func(g computeapi.GroupedComputeNodeResponses) error {
+		labels := make([]data.Labels, len(g.Responses))
+		keys := make([]string, len(g.Responses))
+		order := make([]int, len(g.Responses))
+		for i, r := range g.Responses {
+			labels[i] = data.Labels{}
+			if err := r.Grouping.AcceptFuncs(
+				func(tags map[string]string) error { maps.Copy(labels[i], tags); return nil },
+				func(typeName string) error { return fmt.Errorf("unsupported grouping %q", typeName) },
+			); err != nil {
+				return err
+			}
+			// Empty tags mean the series is not split, as in parseGroupTags.
+			if len(labels[i]) == 0 {
+				labels[i] = nil
+			}
+			keys[i], order[i] = labels[i].String(), i
 		}
-		result.AggSeries = series
+		// Past the split limit, only the first groups in label order are transformed.
+		if limit := e.splitGroupLimit(qm); limit > 0 && len(order) > limit {
+			slices.SortStableFunc(order, func(a, b int) int { return naturalCompare(keys[a], keys[b]) })
+			order = order[:limit]
+		}
+		for _, i := range order {
+			inner, err := e.transformNominalResponseFromClient(g.Responses[i].Response, qm)
+			if err != nil {
+				return err
+			}
+			result.IsEnum = inner.IsEnum
+			for _, ig := range inner.Groups {
+				ig.Labels = labels[i]
+				result.Groups = append(result.Groups, ig)
+			}
+		}
+		result.GroupCount = len(result.Groups) + len(g.Responses) - len(order)
 		return nil
 	}
 
@@ -298,26 +433,26 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 		unsupportedComputeResponse[computeapi.EnumPlot]("enum"),
 		// enumPointFunc - single-point enum response (value is already a resolved string)
 		func(ep *computeapi.EnumPoint) error {
+			result.IsEnum = true
 			if ep == nil {
-				result.IsEnum = true
+				result.Groups = []seriesGroup{{}}
 				return nil
 			}
 			seconds := int64(ep.Timestamp.Seconds)
 			nanos := int64(ep.Timestamp.Nanos)
-			result.TimePoints = []time.Time{time.Unix(seconds, nanos)}
-			result.StringValues = []string{ep.Value}
-			result.IsEnum = true
+			result.Groups = []seriesGroup{{
+				TimePoints:   []time.Time{time.Unix(seconds, nanos)},
+				StringValues: []string{ep.Value},
+			}}
 			return nil
 		},
 		unsupportedComputeResponse[computeapi.BucketedEnumPlot]("bucketedEnum"),
 		unsupportedComputeResponse[computeapi.ArrowPlot]("arrowEnum"),
 		func(plot computeapi.ArrowPlot) error {
-			timePoints, values, err := extractArrowBucketedEnum(plot)
-			if err != nil {
-				return err
-			}
-			result.TimePoints, result.StringValues, result.IsEnum = timePoints, values, true
-			return nil
+			var err error
+			result.Groups, result.GroupCount, err = decodeArrowGroups(plot.ArrowBinary, newEnumDecoder, e.splitGroupLimit(qm))
+			result.IsEnum = true
+			return err
 		},
 		func(paged computeapi.PagedLogPlot) error {
 			n := min(len(paged.Timestamps), len(paged.Values))
@@ -366,7 +501,7 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 		unsupportedComputeResponse[computeapi.EnumHistogramPlot]("enumHistogram"),
 		unsupportedComputeResponse[computeapi.CurveFitResult]("curveFit"),
 		unsupportedComputeResponse[computeapi.CurveFitResultV2]("curveFitV2"),
-		unsupportedComputeResponse[computeapi.GroupedComputeNodeResponses]("grouped"),
+		grouped,
 		unsupportedComputeResponse[computeapi.ArrowArrayPlot]("array"),
 		unsupportedComputeResponse[computeapi.ArrowPlot]("bucketedStruct"),
 		unsupportedComputeResponse[computeapi.ArrowPlot]("arrowStruct"),
@@ -383,15 +518,17 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 	return result, nil
 }
 
-// extractArrowBucketedEnum takes each bucket's most frequent category as its
-// value. Count ties go to the bucket's last value when it is among them, and
-// otherwise to the category seen first in the response.
-func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string, error) {
-	var tsIdx, histIdx, lastIdx []int
+// newEnumDecoder takes each bucket's most frequent category as its value. Count
+// ties go to the bucket's last value when it is among them, and otherwise to the
+// category seen first in the response. A bucket holding a single sample is placed
+// at that sample's own timestamp instead of the bucket end, so sparse channels
+// plot at their real times.
+func newEnumDecoder() batchDecoder {
+	var tsIdx, histIdx, lastIdx, firstTsIdx []int
 	open := func(schema *arrow.Schema) error {
-		tsIdx, histIdx, lastIdx = schema.FieldIndices("end_bucket_timestamp"), schema.FieldIndices("histogram"), schema.FieldIndices("last_value")
-		if len(tsIdx) == 0 || len(histIdx) == 0 || len(lastIdx) == 0 {
-			return fmt.Errorf("enum Arrow schema missing end_bucket_timestamp, histogram or last_value: have %v", schema.Fields())
+		tsIdx, histIdx, lastIdx, firstTsIdx = schema.FieldIndices("end_bucket_timestamp"), schema.FieldIndices("histogram"), schema.FieldIndices("last_value"), schema.FieldIndices("first_timestamp")
+		if len(tsIdx) == 0 || len(histIdx) == 0 || len(lastIdx) == 0 || len(firstTsIdx) == 0 {
+			return fmt.Errorf("enum Arrow schema missing end_bucket_timestamp, histogram, last_value or first_timestamp: have %v", schema.Fields())
 		}
 		return nil
 	}
@@ -404,8 +541,9 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 		ts, tsOK := rec.Column(tsIdx[0]).(*array.Int64)
 		hist, histOK := rec.Column(histIdx[0]).(*array.Map)
 		last, lastOK := rec.Column(lastIdx[0]).(*array.String)
-		if !tsOK || !histOK || !lastOK {
-			return fmt.Errorf("unexpected Arrow enum column types %T, %T, %T", rec.Column(tsIdx[0]), rec.Column(histIdx[0]), rec.Column(lastIdx[0]))
+		firstTs, firstTsOK := rec.Column(firstTsIdx[0]).(*array.Int64)
+		if !tsOK || !histOK || !lastOK || !firstTsOK {
+			return fmt.Errorf("unexpected Arrow enum column types %T, %T, %T, %T", rec.Column(tsIdx[0]), rec.Column(histIdx[0]), rec.Column(lastIdx[0]), rec.Column(firstTsIdx[0]))
 		}
 		keys, keysOK := hist.Keys().(*array.String)
 		counts, countsOK := hist.Items().(*array.Uint64)
@@ -416,6 +554,7 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 			start, end := hist.ValueOffsets(i)
 			mode, best := -1, uint64(0)
 			lastRank, lastCount := -1, uint64(0)
+			total := uint64(0)
 			for j := int(start); j < int(end); j++ {
 				key := keys.Value(j)
 				r, ok := rank[key]
@@ -426,6 +565,7 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 					names = append(names, name)
 				}
 				c := counts.Value(j)
+				total += c
 				if key == last.Value(i) {
 					lastRank, lastCount = r, c
 				}
@@ -439,15 +579,19 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 			if mode < 0 {
 				return fmt.Errorf("enum Arrow bucket at %d has an empty histogram", ts.Value(i))
 			}
-			times = append(times, time.Unix(0, ts.Value(i)))
+			at := ts.Value(i)
+			if total == 1 {
+				at = firstTs.Value(i)
+			}
+			times = append(times, time.Unix(0, at))
 			values = append(values, names[mode])
 		}
 		return nil
 	}
-	if err := readArrowBatches(plot.ArrowBinary, open, each); err != nil {
-		return nil, nil, err
+	finish := func() seriesGroup {
+		return seriesGroup{TimePoints: times, StringValues: values}
 	}
-	return times, values, nil
+	return batchDecoder{open, each, finish}
 }
 
 // carriesChannelUnit is false for COUNT (dimensionless) and VARIANCE (unit²).
@@ -460,14 +604,41 @@ func fieldConfigForNumeric(qm *NominalQueryModel, displayName string, carriesCha
 	return cfg
 }
 
-func fieldConfigForEnum(qm *NominalQueryModel) *data.FieldConfig {
-	return &data.FieldConfig{DisplayNameFromDS: qm.Channel}
-}
-
 // capTimes caps times at end: a last bucket that runs past the range still belongs
 // on the chart, so it is drawn at end. Times ascend, so only the tail is scanned.
 func capTimes(times []time.Time, end time.Time) {
 	for i := len(times) - 1; i >= 0 && !end.IsZero() && times[i].After(end); i-- {
 		times[i] = end
 	}
+}
+
+// naturalCompare orders strings with digit runs compared by value, so "2" sorts before "10".
+// Other text compares without regard to case, as the query editor's natural sort does.
+func naturalCompare(a, b string) int {
+	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
+	run := func(s string, digits bool) string {
+		n := 0
+		for n < len(s) && isDigit(s[n]) == digits {
+			n++
+		}
+		return s[:n]
+	}
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		digits := isDigit(a[i])
+		ra, rb := run(a[i:], digits), run(b[j:], isDigit(b[j]))
+		i, j = i+len(ra), j+len(rb)
+		var c int
+		if digits && isDigit(rb[0]) {
+			ta, tb := strings.TrimLeft(ra, "0"), strings.TrimLeft(rb, "0")
+			c = cmp.Or(cmp.Compare(len(ta), len(tb)), strings.Compare(ta, tb))
+		} else {
+			c = strings.Compare(strings.ToLower(ra), strings.ToLower(rb))
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	// The string with nothing left comes first, whatever its total length.
+	return cmp.Or(cmp.Compare(len(a)-i, len(b)-j), cmp.Compare(len(a), len(b)), strings.Compare(a, b))
 }

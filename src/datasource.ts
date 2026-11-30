@@ -533,6 +533,9 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       // query with interpolated RIDs drops it.
       templateSources: Object.values(templateSources).some(Boolean) ? templateSources : undefined,
       tagFilters: query.tagFilters && interpolateTagFilters(query.tagFilters, scopedVars),
+      splitByTags: query.splitByTags
+        ?.flatMap((key) => expandTemplateValues(key, scopedVars))
+        .filter((key) => key.trim()),
       logSearch:
         query.logSearch &&
         (query.logSearchMode === 'regex'

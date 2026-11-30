@@ -319,6 +319,14 @@ describe('tag filter variables', () => {
   });
 });
 
+describe('split by variables', () => {
+  it('expands a multi-value variable into keys and drops blanks', () => {
+    mockVariables({ keys: ['a,b', 'c'] });
+    const result = createDataSource().applyTemplateVariables({ refId: 'A', splitByTags: ['$keys', '', ' ', 'd'] }, {});
+    expect(result.splitByTags).toEqual(['a,b', 'c', 'd']);
+  });
+});
+
 describe('log search variables', () => {
   it.each([
     ['contains', '{a,b}'],

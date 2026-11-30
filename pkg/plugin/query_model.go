@@ -39,6 +39,9 @@ type NominalQueryModel struct {
 	// TagFilters narrow the series to those whose tags match every row.
 	TagFilters []TagFilter `json:"tagFilters,omitempty"`
 
+	// SplitByTags returns one series per combination of these tag values. Ignored for log channels.
+	SplitByTags []string `json:"splitByTags,omitempty"`
+
 	// LogSearch keeps the log lines whose message matches. LogSearchMode is "contains"
 	// (the default, case-insensitive) or "regex". Log channels only.
 	LogSearch     string `json:"logSearch,omitempty"`
@@ -309,9 +312,10 @@ func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
 }
 
 // normalizeTagFilters drops rows that cannot narrow the result, rejects rows with values but no
-// key and rows the channel type cannot use, and checks that a log search regex compiles. A `=`
-// row with no values, for example from a variable with no options, is kept so it matches
-// nothing, while `!=`, `=~` and `!~` rows with no values are dropped. It runs after channel
+// key and rows the channel type cannot use, drops blank split keys and rejects those with an
+// unknown variable, and checks that a log search regex compiles. A `=` row with no values, for
+// example from a variable with no options, is kept so it matches nothing, while `!=`, `=~` and
+// `!~` rows with no values are dropped. It runs after channel
 // inference so the rules see the inferred type.
 func normalizeTagFilters(qm *NominalQueryModel) error {
 	isLog := qm.ChannelDataType == ChannelDataTypeLog
@@ -331,6 +335,14 @@ func normalizeTagFilters(qm *NominalQueryModel) error {
 		rows = append(rows, row)
 	}
 	qm.TagFilters = rows
+	if !isLog {
+		qm.SplitByTags = slices.DeleteFunc(qm.SplitByTags, func(key string) bool { return strings.TrimSpace(key) == "" })
+		for _, key := range qm.SplitByTags {
+			if err := unresolvedVariableError(key); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

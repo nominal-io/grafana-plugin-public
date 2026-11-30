@@ -2,9 +2,11 @@ package plugin
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,7 +16,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
-	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 )
 
 // Aggregation enum constants matching the API's expected values.
@@ -350,14 +352,15 @@ func extractDenseUint32ColumnValues(series *AggregationSeries, col *array.Uint32
 	}
 }
 
-// extractArrowBucketedNumericSeries parses an Arrow IPC stream into one
-// AggregationSeries per aggColumnSpec. Despite the name, it also decodes raw
-// LTTB responses. Specs without a TimestampCol share end_bucket_timestamp.
-func extractArrowBucketedNumericSeries(
-	arrowPlot computeapi.ArrowPlot,
-	specs []aggColumnSpec,
-) ([]AggregationSeries, error) {
-	// Initialize result slices — always non-nil so callers don't depend on nil semantics.
+// batchDecoder consumes the record batches of one Arrow table and returns what they decode to.
+type batchDecoder struct {
+	open   func(*arrow.Schema) error
+	each   func(arrow.RecordBatch) error
+	finish func() seriesGroup
+}
+
+func newNumericDecoder(specs []aggColumnSpec) batchDecoder {
+	// Result slices start non-nil so callers do not depend on nil semantics.
 	seriesData := make([]AggregationSeries, len(specs))
 	for i, spec := range specs {
 		seriesData[i].Name = spec.Name
@@ -430,21 +433,19 @@ func extractArrowBucketedNumericSeries(
 		}
 		return nil
 	}
-	if err := readArrowBatches(arrowPlot.ArrowBinary, open, each); err != nil {
-		return nil, err
-	}
-
-	// Assign timestamps: per-series for FIRST/LAST, shared for everything else.
-	for i := range seriesData {
-		if perSeriesTime[i] != nil {
-			seriesData[i].TimePoints = perSeriesTime[i]
-			seriesData[i].ownTimes = true
-		} else {
-			seriesData[i].TimePoints = sharedTimePoints
+	finish := func() seriesGroup {
+		// Assign timestamps: per-series for FIRST/LAST, shared for everything else.
+		for i := range seriesData {
+			if perSeriesTime[i] != nil {
+				seriesData[i].TimePoints = perSeriesTime[i]
+				seriesData[i].ownTimes = true
+			} else {
+				seriesData[i].TimePoints = sharedTimePoints
+			}
 		}
+		return seriesGroup{AggSeries: seriesData}
 	}
-
-	return seriesData, nil
+	return batchDecoder{open, each, finish}
 }
 
 // readArrowBatches opens an Arrow IPC stream, passes its schema to open, then
@@ -467,4 +468,145 @@ func readArrowBatches(binary []byte, open func(*arrow.Schema) error, each func(a
 		return fmt.Errorf("failed to read Arrow IPC stream: %w", err)
 	}
 	return nil
+}
+
+// decodeArrowGroups decodes a table with newDecoder. A table with a tags column holds one group
+// per run of equal tags values, each through its own decoder. A table without one is a single
+// group with nil labels.
+//
+// A positive limit returns only the first limit groups in natural label order, the order framesFor
+// sorts by. The returned total counts every group in the table.
+func decodeArrowGroups(binary []byte, newDecoder func() batchDecoder, limit int) ([]seriesGroup, int, error) {
+	var groups *groupSplitter
+	open := func(schema *arrow.Schema) error {
+		groups = &groupSplitter{schema: schema, tagsIdx: -1, newDecoder: newDecoder, limit: limit}
+		if idx := schema.FieldIndices("tags"); len(idx) > 0 {
+			groups.tagsIdx = idx[0]
+			return nil
+		}
+		return groups.begin("", nil)
+	}
+	if err := readArrowBatches(binary, open, func(rec arrow.RecordBatch) error { return groups.add(rec) }); err != nil {
+		return nil, 0, err
+	}
+	groups.close()
+	return groups.done, groups.total, nil
+}
+
+// groupSplitter cuts a stream into groups. The group of a row is its tags value, and the rows of
+// one group are contiguous, though a group may continue into the next record batch.
+type groupSplitter struct {
+	schema     *arrow.Schema
+	tagsIdx    int
+	newDecoder func() batchDecoder
+	limit      int // the most groups to keep, or 0 for all
+	total      int // the groups seen so far, kept or not
+	cur        *openGroup
+	done       []seriesGroup
+	keys       []string // with a limit, the label string of each done group, both in natural order
+}
+
+type openGroup struct {
+	tags    string
+	labels  data.Labels
+	key     string
+	decoder batchDecoder
+	skipped bool // sorts after limit groups already done: the rows are not decoded
+}
+
+func (g *groupSplitter) add(rec arrow.RecordBatch) error {
+	if g.tagsIdx < 0 {
+		return g.cur.decoder.each(rec)
+	}
+	tagAt, err := stringColumn(rec.Column(g.tagsIdx))
+	if err != nil {
+		return fmt.Errorf("tags column: %w", err)
+	}
+	n := int(rec.NumRows())
+	start := 0
+	for i := 0; i < n; i++ {
+		tags := tagAt(i)
+		if g.cur != nil && tags == g.cur.tags {
+			continue
+		}
+		if err := g.feed(rec, start, i); err != nil {
+			return err
+		}
+		g.close()
+		labels, err := parseGroupTags(tags)
+		if err != nil {
+			return err
+		}
+		if err := g.begin(strings.Clone(tags), labels); err != nil {
+			return err
+		}
+		start = i
+	}
+	return g.feed(rec, start, n)
+}
+
+func (g *groupSplitter) feed(rec arrow.RecordBatch, start, end int) error {
+	if start == end || g.cur.skipped {
+		return nil
+	}
+	part := rec.NewSlice(int64(start), int64(end))
+	defer part.Release()
+	return g.cur.decoder.each(part)
+}
+
+func parseGroupTags(tags string) (data.Labels, error) {
+	var labels data.Labels
+	if err := json.Unmarshal([]byte(tags), &labels); err != nil || labels == nil {
+		return nil, fmt.Errorf("group tags %s are not a JSON object of strings", tags)
+	}
+	// Empty tags mean the series is not split, so it renders like a table without a tags column.
+	if len(labels) == 0 {
+		return nil, nil
+	}
+	return labels, nil
+}
+
+func (g *groupSplitter) begin(tags string, labels data.Labels) error {
+	g.total++
+	g.cur = &openGroup{tags: tags, labels: labels}
+	if g.limit > 0 {
+		g.cur.key = labels.String()
+		if len(g.done) == g.limit && naturalCompare(g.cur.key, g.keys[g.limit-1]) >= 0 {
+			g.cur.skipped = true
+			return nil
+		}
+	}
+	g.cur.decoder = g.newDecoder()
+	return g.cur.decoder.open(g.schema)
+}
+
+func (g *groupSplitter) close() {
+	if g.cur != nil && !g.cur.skipped {
+		group := g.cur.decoder.finish()
+		group.Labels = g.cur.labels
+		if g.limit == 0 {
+			g.done = append(g.done, group)
+		} else {
+			// The group goes after any with an equal key, and the last one drops out over the limit.
+			at := sort.Search(len(g.keys), func(i int) bool { return naturalCompare(g.keys[i], g.cur.key) > 0 })
+			n := min(len(g.done)+1, g.limit)
+			g.done, g.keys = slices.Insert(g.done, at, group)[:n], slices.Insert(g.keys, at, g.cur.key)[:n]
+		}
+	}
+	g.cur = nil
+}
+
+// stringColumn reads a string column that is plain or dictionary encoded.
+func stringColumn(col arrow.Array) (func(int) string, error) {
+	switch c := col.(type) {
+	case *array.String:
+		return c.Value, nil
+	case *array.Dictionary:
+		values, ok := c.Dictionary().(*array.String)
+		if !ok {
+			return nil, fmt.Errorf("unexpected dictionary values %T", c.Dictionary())
+		}
+		return func(i int) string { return values.Value(c.GetValueIndex(i)) }, nil
+	}
+	return nil, fmt.Errorf("expected a string column, got %T", col)
 }

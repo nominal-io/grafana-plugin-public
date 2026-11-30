@@ -104,6 +104,8 @@ export function useNominalQueryBuilder({
     scopedVars,
     series,
     isLog: channel.channelDataType === 'log',
+    seriesPerGroup:
+      aggregation.aggregationState.kind === 'numeric' ? new Set(aggregation.aggregationState.value).size : 1,
     source: queryResolution.channel.isResolved ? tagSource : undefined,
     channel: queryResolution.channel.resolved,
   });
