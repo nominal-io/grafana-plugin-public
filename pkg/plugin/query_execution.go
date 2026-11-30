@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -124,42 +126,151 @@ func (b *queryBatch) add(prepared preparedQuery) {
 	b.models = append(b.models, prepared.Model)
 }
 
+// byRefID keys responses, which are in the order of queries, by RefID.
+func byRefID(queries []backend.DataQuery, responses []backend.DataResponse) map[string]backend.DataResponse {
+	results := make(map[string]backend.DataResponse, len(queries))
+	for i, q := range queries {
+		results[q.RefID] = responses[i]
+	}
+	return results
+}
+
 func (e *NominalQueryExecution) executePreparedBatches(ctx context.Context, prepared []preparedQuery) map[string]backend.DataResponse {
 	if len(prepared) == 0 {
 		return nil
 	}
 
 	logBatch, otherBatch := partitionPreparedQueries(prepared)
-
-	runBatch := func(label string, batch queryBatch) map[string]backend.DataResponse {
-		if len(batch.queries) == 0 {
-			return nil
-		}
-		log.DefaultLogger.Debug("Executing batch query", "partition", label, "count", len(batch.queries))
-		return e.executeBatchQuery(ctx, batch)
-	}
-
+	var logResults map[string]backend.DataResponse
 	var wg sync.WaitGroup
-	var logResults, otherResults map[string]backend.DataResponse
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		logResults = runBatch("log", logBatch)
-	}()
-	go func() {
-		defer wg.Done()
-		otherResults = runBatch("other", otherBatch)
-	}()
+	wg.Go(func() { logResults = e.runLogBatch(ctx, logBatch) })
+	results := byRefID(otherBatch.queries, e.executeBatchQuery(ctx, otherBatch))
 	wg.Wait()
-
-	results := make(map[string]backend.DataResponse, len(logResults)+len(otherResults))
-	for refID, res := range logResults {
-		results[refID] = res
-	}
-	for refID, res := range otherResults {
-		results[refID] = res
+	maps.Copy(results, logResults)
+	for _, p := range prepared {
+		noteSkippedAdHoc(results[p.Query.RefID], p.Model)
 	}
 	return results
+}
+
+// runLogBatch runs log pages. Ad hoc filters reach every panel, so a key from another panel's series
+// could empty a log panel. Every page leaves out the filters on args the frontend remembers as
+// missing. A first page whose ad hoc filters need an arg also checks, in the same batch, whether any
+// line in its range has that arg, and when the checks find a different set missing, runs again
+// without the filters on those args. Those filters get a notice, and the frame lists their args so
+// the frontend leaves them out of the run's scroll pages and of the next refresh.
+func (e *NominalQueryExecution) runLogBatch(ctx context.Context, batch queryBatch) map[string]backend.DataResponse {
+	if len(batch.queries) == 0 {
+		return nil
+	}
+	type probe struct {
+		query int
+		key   string
+	}
+	var probes []probe
+	sent := queryBatch{queries: slices.Clone(batch.queries), models: slices.Clone(batch.models)}
+	for i, qm := range batch.models {
+		sent.models[i] = withoutArgFilters(qm, qm.SkipAdHocArgs)
+		if qm.ScrollPage {
+			continue
+		}
+		for _, key := range requiredArgs(qm.AdHocFilters) {
+			check := qm
+			check.TagFilters, check.LogSearch, check.logPageSize = nil, "", 1
+			check.AdHocFilters = []TagFilter{{Key: key, Operator: tagOpRegex, Values: []string{".*"}}}
+			sent.add(preparedQuery{Query: batch.queries[i], Model: check})
+			probes = append(probes, probe{query: i, key: key})
+		}
+	}
+	results := e.executeBatchQuery(ctx, sent)
+	missing := make(map[int][]string)
+	for k, p := range probes {
+		check := results[len(batch.queries)+k]
+		if check.Error == nil && !hasRows(check.Frames) {
+			missing[p.query] = append(missing[p.query], p.key)
+		}
+	}
+	var retry queryBatch
+	var retryOf []int
+	for i, qm := range batch.models {
+		page := results[i]
+		if qm.ScrollPage || page.Error != nil {
+			continue
+		}
+		keys := missing[i]
+		dropped := slices.DeleteFunc(requiredArgs(qm.AdHocFilters), func(key string) bool { return !slices.Contains(qm.SkipAdHocArgs, key) })
+		if slices.Equal(dropped, keys) {
+			markLeftOut(page.Frames, qm, keys)
+			continue
+		}
+		model := withoutArgFilters(qm, keys)
+		retry.add(preparedQuery{Query: batch.queries[i], Model: model})
+		retryOf = append(retryOf, i)
+	}
+	if len(retry.queries) > 0 {
+		for j, response := range e.executeBatchQuery(ctx, retry) {
+			markLeftOut(response.Frames, batch.models[retryOf[j]], missing[retryOf[j]])
+			results[retryOf[j]] = response
+		}
+	}
+	return byRefID(batch.queries, results)
+}
+
+// markLeftOut adds the notice for the ad hoc filters of qm that need one of keys, and lists keys in
+// the frame's metadata.
+func markLeftOut(frames data.Frames, qm NominalQueryModel, keys []string) {
+	if len(keys) == 0 || len(frames) == 0 || frames[0].Meta == nil {
+		return
+	}
+	var left []string
+	for _, row := range qm.AdHocFilters {
+		if needsArg(row) && slices.Contains(keys, row.Key) {
+			left = append(left, formatTagFilter(row))
+		}
+	}
+	text := fmt.Sprintf("Ad hoc filter %s is not applied here: no log line in the time range has the arg %s.", left[0], keys[0])
+	if len(keys) > 1 || len(left) > 1 {
+		text = fmt.Sprintf("Ad hoc filters %s are not applied here: no log line in the time range has the args %s.",
+			strings.Join(left, "; "), strings.Join(keys, ", "))
+	}
+	frames[0].AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: text})
+	frames[0].Meta.Custom = map[string]any{"missingAdHocArgs": keys}
+}
+
+// noteSkippedAdHoc adds a notice for each ad hoc row the query left out.
+func noteSkippedAdHoc(response backend.DataResponse, qm NominalQueryModel) {
+	if response.Error != nil || len(response.Frames) == 0 || qm.ScrollPage || len(qm.skippedAdHoc) == 0 {
+		return
+	}
+	response.Frames[0].AppendNotices(qm.skippedAdHoc...)
+}
+
+// withoutArgFilters drops the ad hoc rows that need one of keys.
+func withoutArgFilters(qm NominalQueryModel, keys []string) NominalQueryModel {
+	qm.AdHocFilters = slices.DeleteFunc(slices.Clone(qm.AdHocFilters), func(row TagFilter) bool {
+		return needsArg(row) && slices.Contains(keys, row.Key)
+	})
+	return qm
+}
+
+// needsArg reports whether a log row keeps only lines that have its arg.
+func needsArg(row TagFilter) bool {
+	return row.Operator == tagOpIn || row.Operator == tagOpRegex
+}
+
+// requiredArgs returns the distinct args the rows need, in order.
+func requiredArgs(rows []TagFilter) []string {
+	var keys []string
+	for _, row := range rows {
+		if needsArg(row) && !slices.Contains(keys, row.Key) {
+			keys = append(keys, row.Key)
+		}
+	}
+	return keys
+}
+
+func hasRows(frames data.Frames) bool {
+	return slices.ContainsFunc(frames, func(f *data.Frame) bool { return f.Rows() > 0 })
 }
 
 func partitionPreparedQueries(prepared []preparedQuery) (queryBatch, queryBatch) {
@@ -174,17 +285,21 @@ func partitionPreparedQueries(prepared []preparedQuery) (queryBatch, queryBatch)
 	return logBatch, otherBatch
 }
 
-func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch queryBatch) (results map[string]backend.DataResponse) {
-	results = make(map[string]backend.DataResponse)
+func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch queryBatch) (results []backend.DataResponse) {
+	results = make([]backend.DataResponse, len(batch.queries))
+	set := make([]bool, len(batch.queries))
+	put := func(i int, response backend.DataResponse) {
+		results[i], set[i] = response, true
+	}
 
 	// After a panic the function returns its named result, so results keeps what was
 	// collected and only queries still without one get the error.
 	var panicked backend.DataResponse
 	defer func() {
 		if panicked.Error != nil {
-			for _, q := range batch.queries {
-				if _, ok := results[q.RefID]; !ok {
-					results[q.RefID] = panicked
+			for i := range results {
+				if !set[i] {
+					results[i] = panicked
 				}
 			}
 		}
@@ -194,11 +309,11 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 	bearerToken := bearertoken.Token(e.config.Secrets.AuthToken)
 
 	if len(batch.queries) != len(batch.models) {
-		for _, q := range batch.queries {
-			results[q.RefID] = backend.ErrDataResponse(
+		for i := range batch.queries {
+			put(i, backend.ErrDataResponse(
 				backend.StatusInternal,
 				"Batch query internal error: query/model count mismatch",
-			)
+			))
 		}
 		return results
 	}
@@ -208,8 +323,8 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 			// The caller is gone; stop minting requestIDs for work that would
 			// only fail client-side and enqueue kills the server never saw.
 			errMsg := fmt.Sprintf("Batch compute cancelled: %v", ctx.Err())
-			for _, q := range batch.queries[chunkStart:] {
-				results[q.RefID] = backend.ErrDataResponse(backend.StatusInternal, errMsg)
+			for i := chunkStart; i < len(batch.queries); i++ {
+				put(i, backend.ErrDataResponse(backend.StatusInternal, errMsg))
 			}
 			break
 		}
@@ -253,8 +368,8 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 			logErrorWithConjureFields("Batch compute API call failed", err,
 				"chunkStart", chunkStart, "chunkEnd", chunkEnd)
 			errMsg := formatUserError("Batch compute failed", err)
-			for _, q := range chunkQueries {
-				results[q.RefID] = backend.ErrDataResponse(backend.StatusInternal, errMsg)
+			for i := range chunkQueries {
+				put(chunkStart+i, backend.ErrDataResponse(backend.StatusInternal, errMsg))
 			}
 			continue
 		}
@@ -266,12 +381,12 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 			"resultCount", len(batchResponse.Results),
 		)
 
-		for i, q := range chunkQueries {
+		for i := range chunkQueries {
 			if i >= len(batchResponse.Results) {
-				results[q.RefID] = backend.ErrDataResponse(
+				put(chunkStart+i, backend.ErrDataResponse(
 					backend.StatusInternal,
 					"Missing result in batch response",
-				)
+				))
 				continue
 			}
 
@@ -279,7 +394,7 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 			if notice := chunkModels[i].Points.Notice; notice != "" && len(response.Frames) > 0 {
 				response.Frames[0].AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: notice})
 			}
-			results[q.RefID] = response
+			put(chunkStart+i, response)
 		}
 	}
 

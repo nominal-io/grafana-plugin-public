@@ -341,13 +341,18 @@ const FIELD_API = {
   constant: QUERY_TYPE_COMPUTE,
   rawSql: QUERY_TYPE_SQL,
   format: QUERY_TYPE_SQL,
-} satisfies Record<Exclude<keyof NominalQuery, keyof DataQuery | 'eventTypes' | 'eventLabels' | 'assetRids'>, QueryAPI>;
+} satisfies Record<
+  Exclude<keyof NominalQuery, keyof DataQuery | 'eventTypes' | 'eventLabels' | 'assetRids'>,
+  QueryAPI
+>;
 
 const ownedBy = (api: QueryAPI) => (key: string) => FIELD_API[key as keyof typeof FIELD_API] === api;
 
-// Fields older saved queries can hold that NominalQuery no longer has. They are dropped on the next edit.
-const RETIRED_FIELDS = ['assetInputMethod', 'buckets'];
-const isRetired = (key: string) => RETIRED_FIELDS.includes(key);
+// Fields a saved query can hold that the editor drops on the next edit: ones NominalQuery no longer has, and
+// templateSources, which a query copied from a panel carries. It names the panel's variables for the RIDs as
+// copied, so it is wrong once a RID field changes.
+const DISCARDED_FIELDS = ['assetInputMethod', 'buckets', 'templateSources'];
+const isDiscarded = (key: string) => DISCARDED_FIELDS.includes(key);
 
 // A field whose value is undefined was already removed, so it is not moved or restored.
 function splitFields(query: NominalQuery, takes: (key: string) => boolean): [rest: NominalQuery, taken: Partial<NominalQuery>] {
@@ -398,7 +403,7 @@ export function QueryEditor(props: Props) {
   // so opening the editor alone does not modify the dashboard.
   const onEdit = React.useCallback(
     (next: NominalQuery) => {
-      const [current, retired] = splitFields(next, isRetired);
+      const [current, discarded] = splitFields(next, isDiscarded);
       const [clean, stale] = splitFields(current, ownedBy(inactiveAPI));
       const fields = Object.keys(stale).length > 0 ? stale : remembered();
       inactive.current = fields && { fields, sent: ownedValues(clean, activeAPI) };
@@ -406,7 +411,7 @@ export function QueryEditor(props: Props) {
       const dropped = Object.fromEntries(
         Object.entries(latest.current).filter(([key]) => key in FIELD_API && !(key in clean))
       );
-      onChange({ ...removedFields({ ...retired, ...dropped, ...stale }, app), ...clean });
+      onChange({ ...removedFields({ ...discarded, ...dropped, ...stale }, app), ...clean });
     },
     [activeAPI, inactiveAPI, app, onChange, remembered]
   );
@@ -415,11 +420,11 @@ export function QueryEditor(props: Props) {
     if (api === activeAPI) {
       return;
     }
-    const [current, retired] = splitFields(query, isRetired);
+    const [current, discarded] = splitFields(query, isDiscarded);
     const [shared, leaving] = splitFields(current, ownedBy(activeAPI));
     const next = { ...remembered(), ...shared, queryType: api };
     inactive.current = { fields: leaving, sent: ownedValues(next, api) };
-    onChange({ ...removedFields({ ...retired, ...leaving }, app), ...next });
+    onChange({ ...removedFields({ ...discarded, ...leaving }, app), ...next });
   };
 
   return (

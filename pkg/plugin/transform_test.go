@@ -897,6 +897,10 @@ func TestNoMatchNoticeText(t *testing.T) {
 			NominalQueryModel{Channel: "speed", AssetRid: "ri.nominal.asset.test", DataScopeName: "mavlink", TagFilters: filters, SplitByTags: split},
 			`No data for channel "speed" in data scope "mavlink" with the tag filters vehicle = a and split by site, unit. Check the filters, the split keys, the data scope and the time range.`,
 		},
+		{
+			NominalQueryModel{Channel: "speed", DatasetRid: "ri.catalog.main.dataset.abc", AdHocFilters: filters},
+			`No data for channel "speed" with the tag filters vehicle = a. Check the filters and the time range.`,
+		},
 	} {
 		if got, _ := noMatchNotice(tc.qm); got.Text != tc.want {
 			t.Errorf("got %q, want %q", got, tc.want)

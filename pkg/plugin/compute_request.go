@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
@@ -118,7 +119,7 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 		series := computeapi1.NewSeriesFromLog(logSeries)
 
 		pageRange, cursor := logPageRange(timeRange, qm)
-		pageStrategy := computeapi.NewPageStrategyFromPageInfo(logPageInfo(qm.ScrollNewer, cursor))
+		pageStrategy := computeapi.NewPageStrategyFromPageInfo(logPageInfo(qm.ScrollNewer, cursor, cmp.Or(qm.logPageSize, logPageSize)))
 		summarizationStrategy := computeapi.NewSummarizationStrategyFromPage(pageStrategy)
 		return computeapi1.SummarizeSeries{
 			Input:                 series,
@@ -234,7 +235,7 @@ func tagFilterPredicates(filters []TagFilter) []computeapi.TagPredicate {
 // a single child needs no wrapper.
 func logFilterOperator(qm NominalQueryModel) *computeapi.LogFilterOperator {
 	var children []computeapi.LogFilterOperator
-	for _, f := range qm.TagFilters {
+	for _, f := range qm.filterRows() {
 		// An empty character class matches nothing, so a `=` row with no values matches no line.
 		regex := `[^\s\S]`
 		switch {
@@ -338,10 +339,10 @@ func timestampFromTime(value time.Time) api.Timestamp {
 
 // logPageInfo pages a log query back from the end of its range, or forward from its start on a scroll
 // page that reads newer lines. A scroll page that continues from a line pages from that line.
-func logPageInfo(newer bool, cursor *logCursor) computeapi.PageInfo {
-	info := computeapi.PageInfo{PageSize: -logPageSize}
+func logPageInfo(newer bool, cursor *logCursor, size int) computeapi.PageInfo {
+	info := computeapi.PageInfo{PageSize: -size}
 	if newer {
-		info.PageSize = logPageSize
+		info.PageSize = size
 	}
 	if cursor != nil && cursor.serviceID != nil {
 		token := computeapi.NewPageTokenFromTimestampAndId(computeapi.TimestampAndId{Timestamp: timestampFromTime(cursor.at), Id: cursor.serviceID})

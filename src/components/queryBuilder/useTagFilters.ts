@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { DataFrameType, type DataFrame, type ScopedVars, type TimeRange } from '@grafana/data';
 import { getTemplateSrv } from '@grafana/runtime';
 import { HIDDEN_TAG_KEYS, type NominalQuery, type TagFilter } from '../../types';
-import { fetchTagKeys, fetchTagValues, type TagSearchSource, type TagSource } from '../../utils/api';
+import { fetchTags, type TagSearch, type TagSource } from '../../utils/api';
 import { interpolateTagFilters } from '../../utils/templateValues';
 import { addTagFilterQuery, changeSplitByQuery, changeTagFilterQuery, removeTagFilterQuery } from './queryMutations';
 import { notifyError } from './notifyError';
@@ -130,8 +130,8 @@ export function useTagFilters({
       if (!forKeys && (!valuesKey || valuesKey.includes('$'))) {
         return variables;
       }
-      const search: TagSearchSource = {
-        ...source,
+      const search: TagSearch = {
+        sources: [source],
         channel,
         // The row being edited does not narrow its own choices.
         tagFilters: interpolateTagFilters(
@@ -140,18 +140,19 @@ export function useTagFilters({
         ),
         from,
         to,
+        key: forKeys ? undefined : valuesKey,
       };
       // Each split key's count is its own picker, so counts run at once do not cancel each other.
       const picker = kind === 'splitValues' ? `${kind}-${splitKey}` : `${kind}-${row}`;
-      const listKey = JSON.stringify([datasourceUrl, forKeys ? undefined : valuesKey, search]);
+      const listKey = JSON.stringify([datasourceUrl, search]);
       const lists = listsRef.current;
       try {
         // Another picker may already hold the same list.
         let list = [...lists.values()].find((entry) => entry.listKey === listKey)?.list;
         if (!list) {
-          const fetched = forKeys
-            ? fetchTagKeys(datasourceUrl, search, `${backendRequestId}-${picker}`)
-            : fetchTagValues(datasourceUrl, search, valuesKey, `${backendRequestId}-${picker}`);
+          const fetched = fetchTags(datasourceUrl, search, `${backendRequestId}-${picker}`).then(
+            (found) => found.values
+          );
           fetched.catch(() => lists.forEach((entry, p) => entry.list === fetched && lists.delete(p)));
           list = fetched;
         }

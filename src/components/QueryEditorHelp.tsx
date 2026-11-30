@@ -104,6 +104,10 @@ export function QueryEditorHelp({ onClickExample }: QueryEditorHelpProps<Nominal
         <code className={styles.code}>{'channels(${asset}, ${datascope})'}</code>
         <br />
         <code className={styles.code}>{'channels(${dataset})'}</code>
+        <br />
+        <code className={styles.code}>{'tagKeys(${dataset})'}</code>
+        <br />
+        <code className={styles.code}>{'tagValues(${dataset}, <key>)'}</code>
         <p className={styles.text}>Or choose SQL mode in the variable editor to fill a variable from SQL.</p>
       </div>
 

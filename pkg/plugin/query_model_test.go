@@ -579,8 +579,8 @@ func TestNormalizeTagFilters(t *testing.T) {
 		{name: "equals without values kept", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=", nil}}, wantRows: []TagFilter{{"site", "=", nil}}},
 		{name: "not-equals without values dropped", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "!=", nil}, {"mode", "=", []string{"a"}}}, wantRows: []TagFilter{{"mode", "=", []string{"a"}}}},
 		{name: "values without key", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"", "=", []string{"a"}}}, wantErr: "no tag key"},
-		{name: "unsupported operator", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", ">=", []string{"a"}}}, wantErr: "Tag filter `site` uses `>=`, which is not supported. Use `=` with one or more values instead."},
-		{name: "regex on numeric", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=~", []string{"a.*"}}}, wantErr: "Tag filter `site` uses `=~`, which only log queries support. Use `=` with several values instead."},
+		{name: "unsupported operator", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", ">=", []string{"a"}}}, wantErr: "Tag filter `site` uses `>=`, which is not supported."},
+		{name: "regex on numeric", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=~", []string{"a.*"}}}, wantErr: "Tag filter `site` uses `=~`, which only log queries support."},
 		{name: "dollar sign in value", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}, wantRows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}},
 		{name: "unresolved variable in key", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"${key}", "=", []string{"a"}}}, wantErr: "Tag key `${key}` has no value."},
 		{name: "unresolved variable in split key", dataType: ChannelDataTypeString, split: []string{"site", "$key"}, wantErr: "No variable named `$key`."},
@@ -616,5 +616,41 @@ func TestNormalizeTagFilters(t *testing.T) {
 				t.Errorf("SplitByTags = %v, want %v", qm.SplitByTags, tt.wantKeys)
 			}
 		})
+	}
+}
+
+func TestAdHocFiltersNarrowTheDatasetExceptOnLogs(t *testing.T) {
+	own, adHoc := TagFilter{"site", "=", []string{"a"}}, TagFilter{"vehicle", "!=", []string{"b"}}
+	for _, tt := range []struct {
+		dataType string
+		want     []TagFilter
+	}{
+		{ChannelDataTypeNumeric, []TagFilter{own, adHoc}},
+		{ChannelDataTypeLog, nil},
+	} {
+		qm := NominalQueryModel{ChannelDataType: tt.dataType, TagFilters: []TagFilter{own}, AdHocFilters: []TagFilter{adHoc}}
+		if err := normalizeTagFilters(&qm); err != nil {
+			t.Fatalf("%s: %v", tt.dataType, err)
+		}
+		if got := qm.datasetTagFilters(); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: dataset rows %v, want %v", tt.dataType, got, tt.want)
+		}
+	}
+}
+
+// An alert rule made from a panel keeps the panel's variable names after an edit removes the RIDs they named.
+func TestPrepareQueryIgnoresTemplateSourcesForAlerts(t *testing.T) {
+	q := backend.DataQuery{
+		RefID:         "A",
+		JSON:          []byte(`{"assetRid":"ri.scout.main.asset.1","channel":"c","dataScopeName":"s","channelDataType":"numeric","templateSources":{"datasetRid":"$dataset"}}`),
+		MaxDataPoints: 100,
+	}
+	for _, fromAlert := range []bool{false, true} {
+		e := newTestQueryExecution(withCatalog(&Datasource{}), nil)
+		e.fromAlert = fromAlert
+		_, response := e.prepareQuery(context.Background(), q)
+		if failed := response != nil; failed == fromAlert {
+			t.Errorf("fromAlert=%v: response = %+v", fromAlert, response)
+		}
 	}
 }

@@ -171,23 +171,29 @@ func (m *mockDatasourceService) GetMatchingChannelsWithTags(ctx context.Context,
 var _ authapi.AuthenticationServiceV2Client = (*mockAuthService)(nil)
 var _ datasourceservice.DataSourceServiceClient = (*mockDatasourceService)(nil)
 
-// fakeTagSearchService answers each page request from keys or values and records the requests.
+// fakeTagSearchService answers each batch request from keys or values and records the requests.
+// Request ids are the sources' positions in the route's request, as strings.
 type fakeTagSearchService struct {
 	tagapi.TagSearchServiceClient
-	keys        func(tagapi.GetAvailableTagKeysRequest) tagapi.GetAvailableTagKeysResponse
-	values      func(tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse
-	keyRequests []tagapi.GetAvailableTagKeysRequest
-	valRequests []tagapi.GetAvailableTagValuesRequest
+	keys        func(tagapi.BatchGetAvailableTagKeysRequest) (tagapi.BatchGetAvailableTagKeysResponse, error)
+	values      func(tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error)
+	keyRequests []tagapi.BatchGetAvailableTagKeysRequest
+	valRequests []tagapi.BatchGetAvailableTagValuesRequest
+	mu          sync.Mutex
 }
 
-func (f *fakeTagSearchService) GetAvailableTagKeys(_ context.Context, _ bearertoken.Token, req tagapi.GetAvailableTagKeysRequest) (tagapi.GetAvailableTagKeysResponse, error) {
+func (f *fakeTagSearchService) BatchGetAvailableTagKeys(_ context.Context, _ bearertoken.Token, req tagapi.BatchGetAvailableTagKeysRequest) (tagapi.BatchGetAvailableTagKeysResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.keyRequests = append(f.keyRequests, req)
-	return f.keys(req), nil
+	return f.keys(req)
 }
 
-func (f *fakeTagSearchService) GetAvailableTagValues(_ context.Context, _ bearertoken.Token, req tagapi.GetAvailableTagValuesRequest) (tagapi.GetAvailableTagValuesResponse, error) {
+func (f *fakeTagSearchService) BatchGetAvailableTagValues(_ context.Context, _ bearertoken.Token, req tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.valRequests = append(f.valRequests, req)
-	return f.values(req), nil
+	return f.values(req)
 }
 
 func callResourceAndCapture(t *testing.T, ds *Datasource, req *backend.CallResourceRequest) *backend.CallResourceResponse {

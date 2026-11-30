@@ -8,19 +8,39 @@ import {
   FieldType,
   LoadingState,
   ScopedVars,
+  AdHocVariableFilter,
+  DataSourceGetTagKeysOptions,
+  DataSourceGetTagValuesOptions,
+  GetTagResponse,
   MetricFindValue,
+  TimeRange,
   createDataFrame,
+  DataSourceWithToggleableQueryFiltersSupport,
+  QueryFilterOptions,
+  ToggleFilterAction,
 } from '@grafana/data';
 import { map, Observable } from 'rxjs';
 import { DataSourceWithBackend, getDataSourceSrv, getTemplateSrv, getBackendSrv, config, type VariableInterpolation } from '@grafana/runtime';
 
-import { NominalQuery, NominalDataSourceOptions, DEFAULT_QUERY, QUERY_TYPE_SQL, QUERY_TYPE_EVENTS, annotationMode, isCompleteComputeQuery } from './types';
+import {
+  NominalQuery,
+  NominalDataSourceOptions,
+  DEFAULT_QUERY,
+  QUERY_TYPE_SQL,
+  QUERY_TYPE_EVENTS,
+  annotationMode,
+  isCompleteComputeQuery,
+  TagFilter,
+  HIDDEN_TAG_KEYS,
+  isRegexOperator,
+} from './types';
 import { sqlInterpolateVariable } from './utils/sqlInterpolation';
 import { NominalVariableSupport } from './variables';
 import { AnnotationEditor } from './components/AnnotationEditor';
 import resourceRoutes from './resourceRoutes.json';
-import { badRequestMessage, searchDatasets } from './utils/api';
-import { ridValueCount } from './utils/rid';
+import { badRequestMessage, fetchTags, searchDatasets, tagSearchRange, type TagSource } from './utils/api';
+import { ridType, ridValueCount } from './utils/rid';
+import { adhocRows } from './utils/adhocFilters';
 import { expandTemplateValues, interpolateRegex, interpolateTagFilters } from './utils/templateValues';
 
 const SIGN_IN_REDIRECT_KEY = 'nominal-sign-in-redirect';
@@ -69,6 +89,9 @@ interface QueryRun {
   before?: Edges;
   // Explore's last page of the query, which replay sends again.
   page?: DataFrame;
+  // Ad hoc filter args that no line in the run's first range has. Scroll pages read parts of that range,
+  // so they leave out the filters that need these args without checking again.
+  missingArgs?: string[];
 }
 interface Run {
   // The run's first range starts here; a scroll page that starts later reads newer lines.
@@ -86,6 +109,9 @@ interface PageQuery extends NominalQuery {
   scrollNewer?: boolean;
   // Set on every page that continues a run, including one that has no line to continue from.
   scrollPage?: boolean;
+  skipAdHocArgs?: string[];
+  // The dashboard's ad hoc filters, kept apart so a log query can leave out one whose arg no line has.
+  adHocFilters?: TagFilter[];
   // The RID text before interpolation, so backend errors can name the variable.
   templateSources?: { assetRid?: string; datasetRid?: string };
 }
@@ -94,6 +120,12 @@ const runs = new Map<string, Run>();
 // Dashboard Logs panels start a new run, and so a new entry, on every refresh that records a log page.
 const maxRuns = 200;
 
+// The ad hoc filter args that a log query's last first page found no line with, by data source and query
+// signature. The next refresh sends them so its first page leaves those filters out from the start. The
+// backend still checks each arg and runs the page again with the filter when lines have it.
+const missingArgHints = new Map<string, string[]>();
+const maxHints = 200;
+
 const isLog = (frame: DataFrame) => frame.meta?.type === DataFrameType.LogLines;
 const isOlder = (a: Edge, b: Edge) => a.ms < b.ms || (a.ms === b.ms && a.nanos < b.nanos);
 const widen = (a: Edges, b: Edges): Edges => ({
@@ -101,7 +133,7 @@ const widen = (a: Edges, b: Edges): Edges => ({
   newest: isOlder(a.newest, b.newest) ? b.newest : a.newest,
 });
 // A run's scroll pages repeat its query.
-const querySignature = (q: NominalQuery) =>
+const querySignature = (q: PageQuery) =>
   JSON.stringify([
     q.queryType,
     q.rawSql,
@@ -111,6 +143,7 @@ const querySignature = (q: NominalQuery) =>
     q.channel,
     q.channelDataType,
     q.tagFilters,
+    q.adHocFilters,
     q.logSearch,
     q.logSearch && q.logSearchMode,
   ]);
@@ -169,6 +202,7 @@ function recordPage(run: Run, target: PageQuery, query: string, frame: DataFrame
     edges: !q ? edges : side ? { ...q.edges, [side]: edges[side] } : widen(q.edges, edges),
     before: q?.edges,
     page,
+    missingArgs: q ? q.missingArgs : frame?.meta?.custom?.missingAdHocArgs,
   });
 }
 
@@ -271,10 +305,37 @@ function assertOneRid(fn: string, rid: string) {
   }
 }
 
-export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataSourceOptions> {
+const isExactRow = (r: TagFilter, key: string, op: TagFilter['operator'], value: string) =>
+  r.key === key && r.operator === op && r.values.length === 1 && r.values[0] === value;
+
+const canFilterKey = (query: NominalQuery, key: string) =>
+  query.queryType !== QUERY_TYPE_SQL && !HIDDEN_TAG_KEYS.includes(key);
+
+export class DataSource
+  extends DataSourceWithBackend<NominalQuery, NominalDataSourceOptions>
+  implements DataSourceWithToggleableQueryFiltersSupport<NominalQuery>
+{
   url: string;
   usesOAuth: boolean;
 
+  // Filtering for a row that is already there removes it, so a second click undoes the first, and filtering for a
+  // key replaces its other rows. Filtering out replaces an include of that value and keeps an exclusion that is
+  // already there, so repeated clicks leave the value excluded.
+  toggleQueryFilter(query: NominalQuery, { type, options: { key, value } }: ToggleFilterAction): NominalQuery {
+    if (!canFilterKey(query, key)) {
+      return query;
+    }
+    const operator: TagFilter['operator'] = type === 'FILTER_FOR' ? '=' : '!=';
+    const rows = query.tagFilters ?? [];
+    const present = rows.some((r) => isExactRow(r, key, operator, value));
+    const replacesKey = type === 'FILTER_FOR' && !present;
+    const kept = rows.filter((r) => (replacesKey ? r.key !== key : !isExactRow(r, key, '=', value)));
+    return { ...query, tagFilters: present ? kept : [...kept, { key, operator, values: [value] }] };
+  }
+
+  queryHasFilter(query: NominalQuery, { key, value }: QueryFilterOptions): boolean {
+    return canFilterKey(query, key) && (query.tagFilters ?? []).some((r) => isExactRow(r, key, '=', value));
+  }
 
   constructor(instanceSettings: DataSourceInstanceSettings<NominalDataSourceOptions>) {
     super(instanceSettings);
@@ -390,7 +451,8 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     const mixed = /^mixed-\d+-/;
     const ref = request.targets[0]?.datasource;
     const served = ref ? getDataSourceSrv().getInstanceSettings(ref, request.scopedVars) : undefined;
-    const key = `${(served?.rawRef ?? served)?.uid ?? this.uid}|${request.requestId.replace(mixed, '')}`;
+    const servedUid = (served?.rawRef ?? served)?.uid ?? this.uid;
+    const key = `${servedUid}|${request.requestId.replace(mixed, '')}`;
     const explore = request.app === CoreApp.Explore;
     // Explore keeps one requestId per pane for every run, so only its scroll pages, which Grafana marks,
     // continue a run.
@@ -413,7 +475,7 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       Object.entries(request.scopedVars ?? {}).filter(([name]) => !['__interval', '__interval_ms'].includes(name))
     );
     const signatures = new Map(
-      request.targets.map((t) => [t.refId, querySignature(this.applyTemplateVariables(t, stableVars))])
+      request.targets.map((t) => [t.refId, querySignature(this.applyTemplateVariables(t, stableVars, request.filters))])
     );
     const current: Run = {
       ...run,
@@ -422,13 +484,15 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     const targets = request.targets.map((target): PageQuery => {
       const q = current.queries.get(target.refId);
       if (run !== last || !q) {
-        return target;
+        const hint = missingArgHints.get(`${servedUid}|${signatures.get(target.refId)}`);
+        return hint ? { ...target, skipAdHocArgs: hint } : target;
       }
       return {
         ...target,
         scrollId: continuesFrom(current, q, newer, bound)?.id,
         scrollNewer: newer || undefined,
         scrollPage: true,
+        skipAdHocArgs: q.missingArgs,
       };
     });
     return super.query({ ...request, targets }).pipe(
@@ -436,6 +500,23 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
         const repeated = explore && scroll && run.bound === `${newer} ${bound}`;
         run.bound = `${newer} ${bound}`;
         const logs: DataFrame[] = response.data.filter(isLog);
+        targets
+          .filter((t) => !t.scrollPage)
+          .forEach((t) => {
+            const frame = logs.find((f) => f.refId === t.refId);
+            if (!frame) {
+              return;
+            }
+            const hintKey = `${servedUid}|${signatures.get(t.refId)}`;
+            const missing: string[] | undefined = frame.meta?.custom?.missingAdHocArgs;
+            missingArgHints.delete(hintKey);
+            if (missing?.length) {
+              missingArgHints.set(hintKey, missing);
+              if (missingArgHints.size > maxHints) {
+                missingArgHints.delete(missingArgHints.keys().next().value!);
+              }
+            }
+          });
         // Explore's page merge loses alignment when only some pages carry nanos.
         logs.forEach((frame) =>
           frame.fields.forEach((field) => {
@@ -492,11 +573,89 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     );
   }
 
+  getTagKeys(options?: DataSourceGetTagKeysOptions<NominalQuery>): Promise<GetTagResponse> {
+    return this.fetchAdHocOptions(options);
+  }
+
+  getTagValues(options: DataSourceGetTagValuesOptions<NominalQuery>): Promise<GetTagResponse> {
+    return this.fetchAdHocOptions(options, options.key);
+  }
+
+  // The union over the distinct compute sources of the dashboard's queries on this data source, narrowed by the
+  // other filters. Log channels have no tags and unresolved sources are skipped. When some sources cannot be
+  // searched the others still list, with a warning; when none can, the error is thrown.
+  private async fetchAdHocOptions(
+    options: DataSourceGetTagKeysOptions<NominalQuery> | undefined,
+    key?: string
+  ): Promise<GetTagResponse> {
+    const expand = (v?: string) =>
+      expandTemplateValues(v ?? '')
+        .map((value) => value.trim())
+        .filter(Boolean);
+    const sources = new Map<string, TagSource>();
+    for (const q of options?.queries ?? []) {
+      if (q.queryType === QUERY_TYPE_SQL || q.queryType === QUERY_TYPE_EVENTS || q.channelDataType === 'log') {
+        continue;
+      }
+      const datasetRids = expand(q.datasetRid);
+      const ids = datasetRids.length
+        ? datasetRids.map((datasetRid) => ({ datasetRid }))
+        : expand(q.assetRid).flatMap((assetRid) =>
+            expand(q.dataScopeName).map((dataScopeName) => ({ assetRid, dataScopeName }))
+          );
+      for (const id of ids) {
+        if (!Object.values(id).some((v) => v.includes('$'))) {
+          sources.set(JSON.stringify(id), id);
+        }
+      }
+    }
+    if (!sources.size) {
+      return { data: [] };
+    }
+    const { values, totalSources, failedSources, error } = await fetchTags(this.url, {
+      sources: [...sources.values()],
+      tagFilters: adhocRows(options?.filters),
+      ...tagSearchRange(options?.timeRange),
+      key,
+    });
+    const data = values.map((text) => ({ text }));
+    return failedSources
+      ? {
+          data,
+          error: { message: `Suggestions are missing from ${failedSources} of ${totalSources} sources: ${error}` },
+        }
+      : { data };
+  }
+
   getDefaultQuery(_: CoreApp): Partial<NominalQuery> {
     return DEFAULT_QUERY;
   }
 
-  applyTemplateVariables(query: NominalQuery, scopedVars: ScopedVars): PageQuery {
+  /** Grafana copies a panel's queries through this, for example into Explore, where the dashboard's ad hoc filters
+   *  do not reach. They become query rows, so the copy shows the panel's data and the filters can be edited. A row
+   *  the panel leaves out stays out of the copy: one its channel type cannot use, or one its last run left out of a
+   *  log query because no line had its arg. */
+  interpolateVariablesInQueries(
+    queries: NominalQuery[],
+    scopedVars: ScopedVars,
+    filters?: AdHocVariableFilter[]
+  ): NominalQuery[] {
+    return queries.map((query) => {
+      const applied = this.applyTemplateVariables(query, scopedVars, filters);
+      const { adHocFilters = [], ...rest } = applied;
+      const missing = missingArgHints.get(`${this.uid}|${querySignature(applied)}`) ?? [];
+      // Uses the query's saved channel type. The backend checks the channel's current type, which can differ.
+      const usable = (row: TagFilter) =>
+        ['=', '!='].includes(row.operator) ||
+        (isRegexOperator(row.operator) && (!query.channelDataType || query.channelDataType === 'log'));
+      const rows = adHocFilters.filter(
+        (row) => usable(row) && !(['=', '=~'].includes(row.operator) && missing.includes(row.key))
+      );
+      return rows.length ? { ...rest, tagFilters: [...(rest.tagFilters ?? []), ...rows] } : rest;
+    });
+  }
+
+  applyTemplateVariables(query: NominalQuery, scopedVars: ScopedVars, filters?: AdHocVariableFilter[]): PageQuery {
     if (query.queryType === QUERY_TYPE_SQL) {
       return {
         ...query,
@@ -517,6 +676,8 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       };
     }
 
+    const rows = interpolateTagFilters(query.tagFilters ?? [], scopedVars);
+    const adHoc = adhocRows(filters, scopedVars);
     const templated = (rid?: string) => (rid?.includes('$') ? rid : undefined);
     const templateSources: PageQuery['templateSources'] = {
       assetRid: templated(query.assetRid),
@@ -532,7 +693,8 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       // The RID text before interpolation, so backend errors can name the variable. Always assigned so a copied
       // query with interpolated RIDs drops it.
       templateSources: Object.values(templateSources).some(Boolean) ? templateSources : undefined,
-      tagFilters: query.tagFilters && interpolateTagFilters(query.tagFilters, scopedVars),
+      tagFilters: rows.length ? rows : undefined,
+      adHocFilters: adHoc.length ? adHoc : undefined,
       splitByTags: query.splitByTags
         ?.flatMap((key) => expandTemplateValues(key, scopedVars))
         .filter((key) => key.trim()),
@@ -563,10 +725,10 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
   /** Resolves catalog variable queries. The forms are listed under "Dashboards and template variables" in src/README.md. */
   async metricFindQuery(
     query: string,
-    options?: { scopedVars?: ScopedVars; requestId?: string }
+    options?: { scopedVars?: ScopedVars; requestId?: string; range?: TimeRange }
   ): Promise<MetricFindValue[]> {
     const trimmedQuery = (query || '').trim();
-    const { scopedVars = {}, requestId } = options ?? {};
+    const { scopedVars = {}, requestId, range } = options ?? {};
 
     const channelsMatch = trimmedQuery.match(/^channels\(([^)]*)\)$/i);
     if (channelsMatch) {
@@ -584,6 +746,11 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       const dataScopeName = dataScopeNameRaw ? getTemplateSrv().replace(dataScopeNameRaw, scopedVars) : '';
       const searchText = interpolateCatalogSearch(searchTextRaw, scopedVars);
       return searchText === undefined ? [] : this.fetchChannelVariables(assetRid, dataScopeName, searchText, requestId);
+    }
+
+    const tagMatch = trimmedQuery.match(/^(tagKeys|tagValues)\(([^)]*)\)$/i);
+    if (tagMatch) {
+      return this.fetchTagVariables(tagMatch[1], tagMatch[2], scopedVars, range, requestId);
     }
 
     // Handle datascopes query: datascopes(<assetRid>) or datascopes(${asset})
@@ -699,5 +866,45 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     assertOneRid('channels', assetRid);
 
     return this.postSearchVariable('channel', { assetRid, dataScopeName, searchText }, requestId);
+  }
+
+  // The source kind comes from the RID type: a dataset takes no data scope, an asset needs one. The key
+  // of tagValues is always the last argument, so a data scope name may contain commas.
+  private async fetchTagVariables(
+    fn: string,
+    rawArgs: string,
+    scopedVars: ScopedVars,
+    range: TimeRange | undefined,
+    requestId?: string
+  ): Promise<MetricFindValue[]> {
+    const wantValues = fn.toLowerCase() === 'tagvalues';
+    const [ridRaw, ...rest] = rawArgs.split(',');
+    const resolve = (text: string) => getTemplateSrv().replace(text.trim(), scopedVars);
+    const key = wantValues ? resolve(rest.pop() ?? '') : undefined;
+    const scope = resolve(rest.join(','));
+    const rid = resolve(ridRaw);
+    if (!rid || rid.includes('$') || key?.includes('$') || scope.includes('$') || (wantValues && !key)) {
+      return [];
+    }
+    assertOneRid(fn, rid);
+
+    const type = ridType(rid);
+    if (type === 'asset' && !rest.length) {
+      throw new Error(`${fn}() of an asset needs a data scope.`);
+    }
+    const ids =
+      type === 'dataset'
+        ? { datasetRid: rid }
+        : type === 'asset' && scope
+        ? { assetRid: rid, dataScopeName: scope }
+        : undefined;
+    if (!ids) {
+      return [];
+    }
+    const search = { sources: [ids], tagFilters: [], ...tagSearchRange(range), key };
+    const { values } = await fetchTags(this.url, search, requestId).catch((error) => {
+      throw variableQueryError(error, `tag ${wantValues ? 'values' : 'keys'}`);
+    });
+    return values.map((value) => ({ text: value, value }));
   }
 }

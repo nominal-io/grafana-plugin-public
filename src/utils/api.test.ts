@@ -3,8 +3,7 @@ import {
   DataScope,
   createBasicAsset,
   fetchAnyAssetByRid,
-  fetchTagKeys,
-  fetchTagValues,
+  fetchTags,
   getDataSourceRid,
   searchChannels,
   getSupportedScopeNames,
@@ -188,23 +187,23 @@ describe('searchChannels', () => {
 });
 
 describe('tag lists', () => {
-  const source = { datasetRid: 'ri.catalog.main.dataset.1', tagFilters: [], from: 1, to: 2 };
+  const source = { sources: [{ datasetRid: 'ri.catalog.main.dataset.1' }], tagFilters: [], from: 1, to: 2 };
 
   it('drops hidden keys from the key list only', async () => {
     post.mockResolvedValue({ values: ['ASSET_RID', 'rack1', '_nominal_ingest_rid'] });
 
-    expect(await fetchTagKeys(DATASOURCE_URL, source)).toEqual(['rack1']);
-    expect(await fetchTagValues(DATASOURCE_URL, source, 'rack')).toContain('ASSET_RID');
+    expect((await fetchTags(DATASOURCE_URL, source)).values).toEqual(['rack1']);
+    expect((await fetchTags(DATASOURCE_URL, { ...source, key: 'rack' })).values).toContain('ASSET_RID');
   });
 
   it('sorts keys and values naturally and passes the request through', async () => {
     post.mockResolvedValue({ values: ['rack10', 'rack2', 'Alpha', 'rack1'] });
 
-    const keys = await fetchTagKeys(DATASOURCE_URL, source, 'tag-keys-1');
-    const values = await fetchTagValues(DATASOURCE_URL, source, 'rack', 'tag-values-1');
+    const keys = await fetchTags(DATASOURCE_URL, source, 'tag-keys-1');
+    const values = await fetchTags(DATASOURCE_URL, { ...source, key: 'rack' }, 'tag-values-1');
 
-    expect(keys).toEqual(['Alpha', 'rack1', 'rack2', 'rack10']);
-    expect(values).toEqual(keys);
+    expect(keys.values).toEqual(['Alpha', 'rack1', 'rack2', 'rack10']);
+    expect(values.values).toEqual(keys.values);
     expect(post).toHaveBeenNthCalledWith(1, `${DATASOURCE_URL}/tag-keys`, source, { requestId: 'tag-keys-1' });
     expect(post).toHaveBeenNthCalledWith(
       2,

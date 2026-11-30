@@ -2,7 +2,7 @@
 import { renderHook } from '@testing-library/react';
 import { createDataFrame, dateTime, DataFrameType, FieldType, type TimeRange } from '@grafana/data';
 import type { NominalQuery, TagFilter } from '../../types';
-import { fetchTagKeys, fetchTagValues } from '../../utils/api';
+import { fetchTags } from '../../utils/api';
 import type { SourceMode } from './queryBuilderTypes';
 import { useNominalQueryBuilder } from './useNominalQueryBuilder';
 import { useTagFilters } from './useTagFilters';
@@ -23,12 +23,10 @@ jest.mock('@grafana/runtime', () => ({
 
 jest.mock('../../utils/api', () => ({
   ...jest.requireActual('../../utils/api'),
-  fetchTagKeys: jest.fn(),
-  fetchTagValues: jest.fn(),
+  fetchTags: jest.fn(),
 }));
 
-const mockFetchTagKeys = fetchTagKeys as jest.MockedFunction<typeof fetchTagKeys>;
-const mockFetchTagValues = fetchTagValues as jest.MockedFunction<typeof fetchTagValues>;
+const mockFetchTags = fetchTags as jest.MockedFunction<typeof fetchTags>;
 
 const range = { from: dateTime(1000), to: dateTime(2000), raw: { from: 'now-1h', to: 'now' } } as TimeRange;
 const assetSource = { assetRid: 'ri.asset.1', dataScopeName: 'scope' };
@@ -60,17 +58,18 @@ const setup = (props?: Props) => render(props).result.current;
 describe('useTagFilters', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockFetchTagKeys.mockResolvedValue(['stage', 'unit', 'zone']);
-    mockFetchTagValues.mockResolvedValue(['one', 'two']);
+    mockFetchTags.mockImplementation(async (_, search) => ({
+      values: search.key === undefined ? ['stage', 'unit', 'zone'] : ['one', 'two'],
+      totalSources: 1,
+    }));
   });
 
   it('asks for keys with the asset source, the other rows and the range', async () => {
     await setup().loadKeys('', 1);
-    expect(mockFetchTagKeys).toHaveBeenCalledWith(
+    expect(mockFetchTags).toHaveBeenCalledWith(
       '/api/x',
       {
-        assetRid: 'ri.asset.1',
-        dataScopeName: 'scope',
+        sources: [{ assetRid: 'ri.asset.1', dataScopeName: 'scope' }],
         channel: 'temp',
         tagFilters: [query.tagFilters![0]],
         from: 1000,
@@ -82,8 +81,7 @@ describe('useTagFilters', () => {
 
   it('asks for keys of a dataset source with the dataset RID only', async () => {
     await setup({ source: { datasetRid: 'ri.dataset.1' } }).loadKeys('', 0);
-    expect(mockFetchTagKeys.mock.calls[0][1]).toMatchObject({ datasetRid: 'ri.dataset.1' });
-    expect(mockFetchTagKeys.mock.calls[0][1]).not.toHaveProperty('assetRid');
+    expect(mockFetchTags.mock.calls[0][1].sources).toEqual([{ datasetRid: 'ri.dataset.1' }]);
   });
 
   it('hides keys other rows use, filters by the typed text and adds dashboard variables', async () => {
@@ -93,29 +91,31 @@ describe('useTagFilters', () => {
   });
 
   it('counts the values of a split key under the filters, and skips an unresolved variable key', async () => {
-    mockFetchTagValues.mockResolvedValue(Array.from({ length: 501 }, (_, i) => `v${i}`));
+    mockFetchTags.mockImplementation(async () => ({
+      values: Array.from({ length: 501 }, (_, i) => `v${i}`),
+      totalSources: 1,
+    }));
     const model = setup();
     expect(await model.countSplitValues('serial')).toBe(501);
-    expect(mockFetchTagValues).toHaveBeenCalledWith(
+    expect(mockFetchTags).toHaveBeenCalledWith(
       '/api/x',
-      expect.objectContaining({ tagFilters: [query.tagFilters![0]] }),
-      'serial',
+      expect.objectContaining({ key: 'serial', tagFilters: [query.tagFilters![0]] }),
       expect.any(String)
     );
 
-    mockFetchTagValues.mockClear();
+    mockFetchTags.mockClear();
     expect(await model.countSplitValues('$missing')).toBe(0);
-    expect(mockFetchTagValues).not.toHaveBeenCalled();
+    expect(mockFetchTags).not.toHaveBeenCalled();
   });
 
   it('counts several split keys at once without one lookup cancelling another', async () => {
     // Like Grafana, a request cancels the one in flight with the same request ID.
     const inFlight = new Map<string, () => void>();
-    mockFetchTagValues.mockImplementation((_url, _source, key, requestId = '') => {
+    mockFetchTags.mockImplementation((_url, search, requestId = '') => {
       inFlight.get(requestId)?.();
       return new Promise((resolve, reject) => {
         inFlight.set(requestId, () => reject(new Error('cancelled')));
-        setTimeout(() => resolve(key === 'a' ? ['1'] : ['1', '2']));
+        setTimeout(() => resolve({ values: search.key === 'a' ? ['1'] : ['1', '2'], totalSources: 1 }));
       });
     });
     const model = setup();
@@ -129,10 +129,9 @@ describe('useTagFilters', () => {
     rerender({ range: moved });
     expect(result.current.countSplitValues).toBe(before);
     await result.current.countSplitValues('serial');
-    expect(mockFetchTagValues).toHaveBeenCalledWith(
+    expect(mockFetchTags).toHaveBeenCalledWith(
       '/api/x',
       expect.objectContaining({ from: 3000, to: 4000 }),
-      'serial',
       expect.any(String)
     );
 
@@ -143,15 +142,14 @@ describe('useTagFilters', () => {
   it('offers a key a filter uses when choosing keys to split by, and sends no filters', async () => {
     const options = await setup().loadSplitKeys('');
     expect(options.map((o) => o.value)).toEqual(['stage', 'unit', 'zone', '$unit']);
-    expect(mockFetchTagKeys.mock.calls[0][1]).toMatchObject({ channel: 'temp', tagFilters: [] });
+    expect(mockFetchTags.mock.calls[0][1]).toMatchObject({ channel: 'temp', tagFilters: [] });
   });
 
   it('asks for the values of the row key', async () => {
     const options = await setup().loadValues('tw', 0);
-    expect(mockFetchTagValues).toHaveBeenCalledWith(
+    expect(mockFetchTags).toHaveBeenCalledWith(
       '/api/x',
-      expect.objectContaining({ channel: 'temp' }),
-      'stage',
+      expect.objectContaining({ channel: 'temp', key: 'stage' }),
       expect.any(String)
     );
     expect(options.map((o) => o.value)).toEqual(['two']);
@@ -160,19 +158,18 @@ describe('useTagFilters', () => {
   it('does not fetch values for a row without a key, or anything without a range, but still offers variables', async () => {
     expect((await setup().loadValues('', 5)).map((o) => o.value)).toEqual(['$unit']);
     expect((await setup({ range: undefined }).loadKeys('', 0)).map((o) => o.value)).toEqual(['$unit']);
-    expect(mockFetchTagValues).not.toHaveBeenCalled();
-    expect(mockFetchTagKeys).not.toHaveBeenCalled();
+    expect(mockFetchTags).not.toHaveBeenCalled();
   });
 
   it('alerts once and still offers variables when the lookup fails', async () => {
-    mockFetchTagKeys.mockRejectedValue(new Error('boom'));
+    mockFetchTags.mockRejectedValue(new Error('boom'));
     expect((await setup().loadKeys('', 0)).map((o) => o.value)).toEqual(['$unit']);
     expect(publish).toHaveBeenCalledTimes(1);
   });
 
   it('does not alert when a lookup fails after the source changed', async () => {
     let reject: (e: Error) => void = () => {};
-    mockFetchTagKeys.mockReturnValue(new Promise((_, r) => (reject = r)));
+    mockFetchTags.mockReturnValue(new Promise((_, r) => (reject = r)));
     const { result, rerender } = render();
     const pending = result.current.loadKeys('', 0);
     rerender({ source: { assetRid: 'ri.asset.2' } });
@@ -187,7 +184,7 @@ describe('useTagFilters', () => {
       { key: 'unit', operator: '=' as const, values: [] },
     ];
     await setup({ rows: filters }).loadKeys('', 1);
-    expect(mockFetchTagKeys.mock.calls[0][1].tagFilters).toEqual([{ key: 'stage', operator: '=', values: ['a', 'b'] }]);
+    expect(mockFetchTags.mock.calls[0][1].tagFilters).toEqual([{ key: 'stage', operator: '=', values: ['a', 'b'] }]);
   });
 
   it('keeps values with a dollar sign and fetches no values for an unresolved key', async () => {
@@ -199,9 +196,9 @@ describe('useTagFilters', () => {
     ];
     const model = setup({ rows: filters });
     await model.loadKeys('', 3);
-    expect(mockFetchTagKeys.mock.calls[0][1].tagFilters).toEqual([filters[0], filters[1], filters[2]]);
+    expect(mockFetchTags.mock.calls[0][1].tagFilters).toEqual([filters[0], filters[1], filters[2]]);
     expect(await model.loadValues('', 1)).toEqual([{ value: '$unit', description: 'Dashboard variable' }]);
-    expect(mockFetchTagValues).not.toHaveBeenCalled();
+    expect(mockFetchTags).toHaveBeenCalledTimes(1);
   });
 
   it('narrows values by the other rows of the same key', async () => {
@@ -210,7 +207,7 @@ describe('useTagFilters', () => {
       { key: 'stage', operator: '!=' as const, values: ['a'] },
     ];
     await setup({ rows: filters }).loadValues('', 0);
-    expect(mockFetchTagValues.mock.calls[0][1].tagFilters).toEqual([filters[1]]);
+    expect(mockFetchTags.mock.calls[0][1].tagFilters).toEqual([filters[1]]);
   });
 
   it('fetches a picker list once while typing and again when the source changes', async () => {
@@ -221,11 +218,11 @@ describe('useTagFilters', () => {
         ['one', 'two'].filter((v) => v.includes(text))
       );
     }
-    expect(mockFetchTagValues).toHaveBeenCalledTimes(1);
+    expect(mockFetchTags).toHaveBeenCalledTimes(1);
 
     rerender({ source: { assetRid: 'ri.asset.2' } });
     await result.current.loadValues('', 0);
-    expect(mockFetchTagValues).toHaveBeenCalledTimes(2);
+    expect(mockFetchTags).toHaveBeenCalledTimes(2);
   });
 
   it("does not refetch when the row's own values change, but does when its key changes", async () => {
@@ -234,11 +231,11 @@ describe('useTagFilters', () => {
     await result.current.loadValues('', 0);
     rerender(withRow('stage', ['one']));
     await result.current.loadValues('', 0);
-    expect(mockFetchTagValues).toHaveBeenCalledTimes(1);
+    expect(mockFetchTags).toHaveBeenCalledTimes(1);
 
     rerender(withRow('unit', ['one']));
     await result.current.loadValues('', 0);
-    expect(mockFetchTagValues).toHaveBeenCalledTimes(2);
+    expect(mockFetchTags).toHaveBeenCalledTimes(2);
   });
 
   it("replaces a picker's list when its search changes and refetches the old one", async () => {
@@ -248,7 +245,7 @@ describe('useTagFilters', () => {
     await result.current.loadValues('', 0);
     rerender({ source: assetSource });
     await result.current.loadValues('', 0);
-    expect(mockFetchTagValues).toHaveBeenCalledTimes(3);
+    expect(mockFetchTags).toHaveBeenCalledTimes(3);
   });
 
   it('shares one key list between pickers that send the same search', async () => {
@@ -256,12 +253,12 @@ describe('useTagFilters', () => {
     const { result, rerender } = render({ rows: unused });
     await result.current.loadSplitKeys('');
     await result.current.loadKeys('', 0);
-    expect(mockFetchTagKeys).toHaveBeenCalledTimes(1);
+    expect(mockFetchTags).toHaveBeenCalledTimes(1);
 
     const picked = [{ key: 'stage', operator: '=' as const, values: [] }];
     rerender({ rows: picked });
     await result.current.loadKeys('', 0);
-    expect(mockFetchTagKeys).toHaveBeenCalledTimes(1);
+    expect(mockFetchTags).toHaveBeenCalledTimes(1);
   });
 
   it('filters the shared key list by what each picker has taken', async () => {
@@ -272,7 +269,7 @@ describe('useTagFilters', () => {
     const model = setup({ rows });
     const split = await model.loadSplitKeys('');
     const second = await model.loadKeys('', 1);
-    expect(mockFetchTagKeys).toHaveBeenCalledTimes(1);
+    expect(mockFetchTags).toHaveBeenCalledTimes(1);
     expect(split.map((o) => o.value)).toContain('stage');
     expect(second.map((o) => o.value)).not.toContain('stage');
   });
@@ -280,7 +277,7 @@ describe('useTagFilters', () => {
   it('returns only variables without fetching when the source is unresolved', async () => {
     const options = await setup({ source: undefined }).loadKeys('', 0);
     expect(options.map((o) => o.value)).toEqual(['$unit']);
-    expect(mockFetchTagKeys).not.toHaveBeenCalled();
+    expect(mockFetchTags).not.toHaveBeenCalled();
   });
 
   const renderBuilder = (saved: Partial<NominalQuery>, mode: SourceMode = 'asset') =>
@@ -301,13 +298,13 @@ describe('useTagFilters', () => {
     [
       'searches with the resolved source and channel when the query holds variables',
       '$chan',
-      [expect.objectContaining({ assetRid: 'ri.asset.9', dataScopeName: 'scope', channel: 'rpm' })],
+      [expect.objectContaining({ sources: [{ assetRid: 'ri.asset.9', dataScopeName: 'scope' }], channel: 'rpm' })],
     ],
     ['does not search while the channel variable is unresolved', '$gone', []],
   ])('%s', async (_, channel, sources) => {
     const { result } = renderBuilder({ channel });
     await result.current.tagFilters.loadKeys('', 0);
-    expect(mockFetchTagKeys.mock.calls.map(([, source]) => source)).toEqual(sources);
+    expect(mockFetchTags.mock.calls.map(([, source]) => source)).toEqual(sources);
   });
 
   it.each([
@@ -315,9 +312,9 @@ describe('useTagFilters', () => {
     ['dataset', { datasetRid: 'ri.dataset.2' }],
   ] as const)('keeps the %s loaders until the source changes', (mode, edit) => {
     const { result, rerender } = renderBuilder({ datasetRid: 'ri.dataset.1', channel: 'temp' }, mode);
-    const { loadKeys, loadValues } = result.current.tagFilters;
+    const { loadKeys, loadValues, loadSplitKeys } = result.current.tagFilters;
     rerender({});
-    expect(result.current.tagFilters).toMatchObject({ loadKeys, loadValues });
+    expect(result.current.tagFilters).toMatchObject({ loadKeys, loadValues, loadSplitKeys });
     rerender(edit);
     expect(result.current.tagFilters.loadKeys).not.toBe(loadKeys);
   });
@@ -351,8 +348,7 @@ describe('useTagFilters', () => {
       expect((await model.loadKeys('', 0)).map((o) => o.value)).toEqual(['site', 'tier', '$unit']);
       expect((await model.loadValues('', 0)).map((o) => o.value)).toEqual(['north', 'south', '$unit']);
       expect((await model.loadValues('so', 0)).map((o) => o.value)).toEqual(['south']);
-      expect(mockFetchTagKeys).not.toHaveBeenCalled();
-      expect(mockFetchTagValues).not.toHaveBeenCalled();
+      expect(mockFetchTags).not.toHaveBeenCalled();
     });
 
     it('keeps values from earlier frames until the channel changes', async () => {

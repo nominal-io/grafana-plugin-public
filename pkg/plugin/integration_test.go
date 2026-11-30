@@ -336,6 +336,29 @@ func testLiveNominalLogs(t *testing.T, settings backend.DataSourceInstanceSettin
 		readLogs(tc.name, filtered, base.Add(time.Minute), tc.want)
 	}
 
+	// Only "third" has a rack arg. An ad hoc filter on an arg no line has is left out with a notice,
+	// and one on an arg some lines have applies as usual.
+	for _, tc := range []struct {
+		name    string
+		filter  TagFilter
+		want    []string
+		missing []string
+	}{
+		{name: "missing arg", filter: TagFilter{Key: "vehicle", Operator: tagOpIn, Values: []string{"v1"}}, want: []string{"third", "second", "first"}, missing: []string{"vehicle"}},
+		{name: "present arg", filter: TagFilter{Key: "rack", Operator: tagOpIn, Values: []string{"r1"}}, want: []string{"third"}},
+	} {
+		adHoc := logQuery(nil)
+		adHoc.AdHocFilters = []TagFilter{tc.filter}
+		frame := readLogs("ad hoc "+tc.name, adHoc, base.Add(time.Minute), tc.want)
+		var missing []string
+		if custom, ok := frame.Meta.Custom.(map[string]any); ok {
+			missing, _ = custom["missingAdHocArgs"].([]string)
+		}
+		if !slices.Equal(missing, tc.missing) || (len(frame.Meta.Notices) > 0) != (len(tc.missing) > 0) {
+			t.Errorf("ad hoc %s: missing args %v and notices %v, want missing %v", tc.name, missing, frame.Meta.Notices, tc.missing)
+		}
+	}
+
 	// With host = h1 the first page is "third", "first". Scrolling on from "third" ends the range at
 	// its time, so the page holds only "first": "second" is in range but has another host.
 	filtered := logQuery(hostFilter("="))
@@ -655,7 +678,7 @@ func TestLiveNominalTagFilters(t *testing.T) {
 	// searchTagRoute calls a tag route until its values include every wanted one, since a new
 	// dataset's tags may not be searchable yet.
 	searchTagRoute := func(t *testing.T, path string, body map[string]any, want []string) []string {
-		body["datasetRid"], body["channel"] = dataset.Rid.String(), "speed"
+		body["sources"], body["channel"] = []map[string]string{{"datasetRid": dataset.Rid.String()}}, "speed"
 		body["from"], body["to"] = from.UnixMilli(), to.UnixMilli()
 		for {
 			resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: path, Method: http.MethodPost, Body: mustMarshal(body)})

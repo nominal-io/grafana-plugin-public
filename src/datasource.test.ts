@@ -10,6 +10,7 @@ import {
   dateTime,
   FieldType,
   LoadingState,
+  TimeRange,
   toDataFrame,
 } from '@grafana/data';
 import { config, getTemplateSrv, getBackendSrv, type VariableInterpolation } from '@grafana/runtime';
@@ -90,6 +91,79 @@ function createDataSource(): DataSource {
   } as DataSourceInstanceSettings<NominalDataSourceOptions>;
   return new DataSource(settings);
 }
+
+describe('Explore click-to-filter', () => {
+  const ds = createDataSource();
+  const row = (key: string, operator: '=' | '!=' | '=~', values: string[]) => ({ key, operator, values });
+  const toggle = (type: 'FILTER_FOR' | 'FILTER_OUT', tagFilters: NominalQuery['tagFilters']) =>
+    ds.toggleQueryFilter({ refId: 'A', tagFilters }, { type, options: { key: 'rack', value: 'r1' } }).tagFilters;
+  const other = row('zone', '=', ['z']);
+
+  it.each([
+    ['adds a for row', 'FILTER_FOR', undefined, [row('rack', '=', ['r1'])]],
+    ['adds an out row beside other keys', 'FILTER_OUT', [other], [other, row('rack', '!=', ['r1'])]],
+    ['flips out to for', 'FILTER_FOR', [row('rack', '!=', ['r1']), other], [other, row('rack', '=', ['r1'])]],
+    ['flips for to out', 'FILTER_OUT', [row('rack', '=', ['r1'])], [row('rack', '!=', ['r1'])]],
+    ['removes an identical for row', 'FILTER_FOR', [row('rack', '=', ['r1']), other], [other]],
+    [
+      'keeps an identical out row',
+      'FILTER_OUT',
+      [row('rack', '!=', ['r1']), other],
+      [row('rack', '!=', ['r1']), other],
+    ],
+    [
+      'removes only the identical for row',
+      'FILTER_FOR',
+      [row('rack', '=', ['r1']), row('rack', '!=', ['r2'])],
+      [row('rack', '!=', ['r2'])],
+    ],
+    [
+      'replaces a multi-value row when filtering for',
+      'FILTER_FOR',
+      [row('rack', '=', ['r1', 'r2'])],
+      [row('rack', '=', ['r1'])],
+    ],
+    [
+      'accumulates exclusions',
+      'FILTER_OUT',
+      [row('rack', '!=', ['r2'])],
+      [row('rack', '!=', ['r2']), row('rack', '!=', ['r1'])],
+    ],
+    [
+      'keeps a multi-value row when filtering out',
+      'FILTER_OUT',
+      [row('rack', '=', ['r1', 'r2'])],
+      [row('rack', '=', ['r1', 'r2']), row('rack', '!=', ['r1'])],
+    ],
+    [
+      'keeps a regex row when filtering out',
+      'FILTER_OUT',
+      [row('rack', '=~', ['r.*'])],
+      [row('rack', '=~', ['r.*']), row('rack', '!=', ['r1'])],
+    ],
+  ] as const)('%s', (_name, type, before, after) => {
+    expect(toggle(type, before as NominalQuery['tagFilters'])).toEqual(after);
+  });
+
+  it.each([
+    ['a SQL query', { queryType: 'sql' as const }, 'rack'],
+    ['a hidden key', {}, 'nominal.channel'],
+    ['the aggregation label', {}, 'nominal.aggregation'],
+  ])('leaves %s unchanged', (_name, extra, key) => {
+    const query: NominalQuery = { refId: 'A', ...extra, tagFilters: [other] };
+    expect(ds.toggleQueryFilter(query, { type: 'FILTER_FOR', options: { key, value: 'v' } })).toBe(query);
+    expect(ds.queryHasFilter({ ...query, tagFilters: [row(key, '=', ['v'])] }, { key, value: 'v' })).toBe(false);
+  });
+
+  it('reports only an exact equals row as active', () => {
+    const has = (tagFilters: NominalQuery['tagFilters']) =>
+      ds.queryHasFilter({ refId: 'A', tagFilters }, { key: 'rack', value: 'r1' });
+    expect(has([row('rack', '=', ['r1'])])).toBe(true);
+    expect(has([row('rack', '!=', ['r1'])])).toBe(false);
+    expect(has([row('rack', '=', ['r1', 'r2'])])).toBe(false);
+    expect(has(undefined)).toBe(false);
+  });
+});
 
 describe('signed-out OAuth queries', () => {
   const assign = jest.spyOn(DataSource.prototype, 'navigate').mockImplementation(() => {});
@@ -279,9 +353,9 @@ describe('tag filter variables', () => {
     ['a variable with no values', filters('k', '$none', 'x'), filters('k', 'x')],
     ['an empty value', filters('k', ''), filters('k', '')],
     ['plain values', filters('k', 'a', 'b'), filters('k', 'a', 'b')],
-    ['a row without values', filters('k'), []],
-    ['= on a variable set to All', filters('k', '$__all'), []],
-    ['= on a braced variable set to All', filters('k', '${__all:raw}'), []],
+    ['a row without values', filters('k'), undefined],
+    ['= on a variable set to All', filters('k', '$__all'), undefined],
+    ['= on a braced variable set to All', filters('k', '${__all:raw}'), undefined],
     ['!= on a variable set to All', notEqual('k', '$__all'), notEqual('k', 'a', 'b', 'c')],
     ['All next to another value', filters('k', '$__all', 'x'), filters('k', 'a', 'b', 'c', 'x')],
     [
@@ -300,7 +374,7 @@ describe('tag filter variables', () => {
         { key: 'k', operator: '=~' as const, values: ['$none'] },
         { key: 'k', operator: '!~' as const, values: ['$none'] },
       ],
-      [],
+      undefined,
     ],
     ['a key variable with no value', filters('$blank', 'x'), filters('$blank', 'x')],
   ])('resolves %s', (_, tagFilters, want) => {
@@ -316,6 +390,176 @@ describe('tag filter variables', () => {
       { env: { text: 'prod', value: 'prod' } }
     );
     expect(result.tagFilters).toEqual(filters('k', 'prod'));
+  });
+});
+
+const DATASET = 'ri.catalog.main.dataset.1';
+const ASSET = 'ri.scout.main.asset.1';
+const tagRange: TimeRange = { from: dateTime(1000), to: dateTime(2000), raw: { from: 'now-1h', to: 'now' } };
+const adhoc = (operator: string, value: string, values?: string[]) => ({ key: 'k', operator, value, values });
+
+describe('ad hoc filters', () => {
+  const row = (operator: string, ...values: string[]) => ({ key: 'k', operator, values });
+
+  it.each([
+    ['=', adhoc('=', 'a'), [row('=', 'a')]],
+    ['!=', adhoc('!=', 'a'), [row('!=', 'a')]],
+    ['=|', adhoc('=|', 'a', ['a', 'b']), [row('=', 'a', 'b')]],
+    ['!=|', adhoc('!=|', 'a', ['a', 'b']), [row('!=', 'a', 'b')]],
+    ['=~', adhoc('=~', 'a.*'), [row('=~', 'a.*')]],
+    ['<', adhoc('<', '5'), [row('<', '5')]],
+    ['=~ .*', adhoc('=~', '.*'), undefined],
+    ['=| with All', adhoc('=|', '$__all', ['$__all']), undefined],
+    ['=| with All and a value', adhoc('=|', 'a', ['a', '$__all']), undefined],
+    ['!=| with All and a value', adhoc('!=|', 'a', ['a', '$__all']), [row('!=', 'a')]],
+    ['!=| with only All', adhoc('!=|', '$__all', ['$__all']), undefined],
+    ['the log channel label', { ...adhoc('=', 'a'), key: 'nominal.channel' }, undefined],
+    ['the aggregation label', { ...adhoc('=', 'MEAN'), key: 'nominal.aggregation' }, undefined],
+    ['another hidden key', { ...adhoc('=', 'a'), key: 'ASSET_RID' }, [{ ...row('=', 'a'), key: 'ASSET_RID' }]],
+    ['a variable that resolves to a match-all regex', adhoc('=~', '$pattern'), undefined],
+    ['a key variable that resolves to the log channel label', { ...adhoc('=', 'a'), key: '$key' }, undefined],
+  ])('handles %s', (_, filter, want) => {
+    const vars = { pattern: { value: '.*' }, key: { value: 'nominal.channel' } };
+    const result = createDataSource().applyTemplateVariables({ refId: 'A' }, vars, [filter]);
+    expect(result.adHocFilters).toEqual(want);
+  });
+
+  it('sends ad hoc rows apart from the query rows, including one with the same key', () => {
+    const result = createDataSource().applyTemplateVariables({ refId: 'A', tagFilters: [row('=', 'a') as any] }, {}, [
+      adhoc('!=', 'b'),
+    ]);
+    expect(result.tagFilters).toEqual([row('=', 'a')]);
+    expect(result.adHocFilters).toEqual([row('!=', 'b')]);
+  });
+
+  it('keeps a copied query filtered when it runs without the ad hoc filters, as in Explore', () => {
+    const ds = createDataSource();
+    const [copy] = ds.interpolateVariablesInQueries([{ refId: 'A', tagFilters: [row('=', 'a') as any] }], {}, [
+      adhoc('!=', 'b'),
+    ]);
+    const result = ds.applyTemplateVariables(copy, {});
+    expect(result.tagFilters).toEqual([row('=', 'a'), row('!=', 'b')]);
+    expect(result.adHocFilters).toBeUndefined();
+  });
+
+  it.each([
+    ['a numeric query', 'numeric', [row('!=', 'b')]],
+    ['a log query', 'log', [row('!=', 'b'), row('=~', 'a.*')]],
+    ['a query of unknown type', undefined, [row('!=', 'b'), row('=~', 'a.*')]],
+  ])('copies into %s only the ad hoc rows its channel type can use', (_, channelDataType, want) => {
+    const filters = [adhoc('!=', 'b'), adhoc('=~', 'a.*'), adhoc('<', '5')];
+    const [copy] = createDataSource().interpolateVariablesInQueries([{ refId: 'A', channelDataType }], {}, filters);
+    expect(copy.tagFilters).toEqual(want);
+  });
+});
+
+describe('tag search without a time range', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('searches the last 30 days for ad hoc keys and a tagKeys() variable query', async () => {
+    mockBackendSrv.post.mockResolvedValue({ values: [] });
+    const now = Date.UTC(2026, 10, 30);
+    jest.useFakeTimers().setSystemTime(now);
+    const ds = createDataSource();
+    await ds.getTagKeys({ filters: [], queries: [{ refId: 'A', datasetRid: DATASET, channel: 'c' }] });
+    await ds.metricFindQuery(`tagKeys(${DATASET})`);
+    const from = now - 30 * 24 * 60 * 60 * 1000;
+    expect(mockBackendSrv.post.mock.calls.map(([, body]) => [body.from, body.to])).toEqual([
+      [from, now],
+      [from, now],
+    ]);
+  });
+});
+
+describe('ad hoc filter discovery', () => {
+  const datasetQuery = { refId: 'A', datasetRid: DATASET, channel: 'c' };
+  const assetQuery = { refId: 'B', assetRid: ASSET, dataScopeName: 'engine', channel: 'c' };
+  let ds: DataSource;
+
+  beforeEach(() => {
+    ds = createDataSource();
+    mockBackendSrv.post.mockResolvedValue({ values: ['b', 'a10', 'a2'], totalSources: 2 });
+  });
+
+  it('posts every distinct source once and lists the sorted values', async () => {
+    const keys = await ds.getTagKeys({
+      filters: [],
+      timeRange: tagRange,
+      queries: [datasetQuery, assetQuery, { ...datasetQuery, refId: 'C' }],
+    });
+    expect(keys).toEqual({ data: ['a2', 'a10', 'b'].map((text) => ({ text })) });
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(1);
+    expect(mockBackendSrv.post.mock.calls[0][1].sources).toEqual([
+      { datasetRid: DATASET },
+      { assetRid: ASSET, dataScopeName: 'engine' },
+    ]);
+  });
+
+  it('lists values of the requested key', async () => {
+    const values = await ds.getTagValues({ key: 'rack', filters: [], timeRange: tagRange, queries: [assetQuery] });
+    expect(values).toEqual({ data: [{ text: 'a2' }, { text: 'a10' }, { text: 'b' }] });
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      expect.stringContaining('/tag-values'),
+      expect.objectContaining({
+        sources: [{ assetRid: ASSET, dataScopeName: 'engine' }],
+        key: 'rack',
+        from: 1000,
+        to: 2000,
+      }),
+      expect.anything()
+    );
+  });
+
+  it('lists what it found with a warning when some sources fail', async () => {
+    mockBackendSrv.post.mockResolvedValue({ values: ['x'], totalSources: 2, failedSources: 1, error: 'forbidden' });
+    await expect(ds.getTagKeys({ filters: [], queries: [datasetQuery, assetQuery] })).resolves.toEqual({
+      data: [{ text: 'x' }],
+      error: { message: 'Suggestions are missing from 1 of 2 sources: forbidden' },
+    });
+  });
+
+  it('throws when every source fails', async () => {
+    mockBackendSrv.post.mockRejectedValue(new Error('forbidden'));
+    await expect(ds.getTagKeys({ filters: [], queries: [datasetQuery, assetQuery] })).rejects.toThrow('forbidden');
+  });
+
+  it('posts one source per asset and data scope of multi-value variables', async () => {
+    mockVariables({ asset: [ASSET, 'ri.scout.main.asset.2'], scope: ['engine,north', 'aft'] });
+    await ds.getTagKeys({ filters: [], queries: [{ ...assetQuery, assetRid: '$asset', dataScopeName: '$scope' }] });
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(1);
+    expect(mockBackendSrv.post.mock.calls[0][1].sources).toEqual([
+      { assetRid: ASSET, dataScopeName: 'engine,north' },
+      { assetRid: ASSET, dataScopeName: 'aft' },
+      { assetRid: 'ri.scout.main.asset.2', dataScopeName: 'engine,north' },
+      { assetRid: 'ri.scout.main.asset.2', dataScopeName: 'aft' },
+    ]);
+  });
+
+  it.each([
+    ['no queries', undefined],
+    [
+      'only log, SQL and unresolved queries',
+      [
+        { ...datasetQuery, channelDataType: 'log' },
+        { refId: 'D', queryType: 'sql', datasetRid: DATASET },
+        { refId: 'E', datasetRid: '$missing' },
+        { refId: 'F', assetRid: ASSET },
+      ],
+    ],
+  ])('returns nothing and calls no route for %s', async (_, queries) => {
+    await expect(ds.getTagKeys({ filters: [], queries: queries as NominalQuery[] | undefined })).resolves.toEqual({
+      data: [],
+    });
+    expect(mockBackendSrv.post).not.toHaveBeenCalled();
+  });
+
+  it('narrows by the other filters', async () => {
+    await ds.getTagKeys({ filters: [adhoc('=|', 'a', ['a', 'b'])], queries: [datasetQuery] });
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ tagFilters: [{ key: 'k', operator: '=', values: ['a', 'b'] }] }),
+      expect.anything()
+    );
   });
 });
 
@@ -376,7 +620,7 @@ describe('template sources', () => {
     [{ queryType: 'sql', rawSql: 'SELECT 1', assetRid: '$asset' }, undefined],
     [{ assetRid: 'ri.scout.main.asset.1', templateSources: { assetRid: '$asset' } } as Partial<NominalQuery>, undefined],
   ])('names the variable behind %j', (query, want) => {
-    const copy = createDataSource().applyTemplateVariables({ refId: 'A', ...query }, {});
+    const [copy] = createDataSource().interpolateVariablesInQueries([{ refId: 'A', ...query }], {});
     expect((copy as { templateSources?: object }).templateSources).toEqual(want);
   });
 });
@@ -657,6 +901,73 @@ describe('metricFindQuery unresolved variable short-circuits', () => {
   });
 });
 
+describe('metricFindQuery tag variables', () => {
+  let ds: DataSource;
+
+  beforeEach(() => {
+    ds = createDataSource();
+    mockBackendSrv.post.mockResolvedValue({ values: ['b', 'a'] });
+  });
+
+  it.each([
+    [`tagKeys(${DATASET})`, '/tag-keys', { sources: [{ datasetRid: DATASET }] }],
+    [`tagKeys(${ASSET}, engine)`, '/tag-keys', { sources: [{ assetRid: ASSET, dataScopeName: 'engine' }] }],
+    [`TagKeys(${ASSET}, engine,north)`, '/tag-keys', { sources: [{ assetRid: ASSET, dataScopeName: 'engine,north' }] }],
+    [`tagValues(${DATASET}, system_id)`, '/tag-values', { sources: [{ datasetRid: DATASET }], key: 'system_id' }],
+    [
+      `tagValues(${ASSET}, engine, system_id)`,
+      '/tag-values',
+      { sources: [{ assetRid: ASSET, dataScopeName: 'engine' }], key: 'system_id' },
+    ],
+    ['tagValues($ds, $key)', '/tag-values', { sources: [{ datasetRid: DATASET }], key: 'system_id' }],
+  ])('query %j posts to %s with the right source', async (query, path, expected) => {
+    mockVariables({ ds: DATASET, key: 'system_id' });
+    await expect(ds.metricFindQuery(query, { range: tagRange })).resolves.toEqual([
+      { text: 'a', value: 'a' },
+      { text: 'b', value: 'b' },
+    ]);
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      expect.stringContaining(path),
+      expect.objectContaining({ ...expected, tagFilters: [], from: 1000, to: 2000 }),
+      expect.anything()
+    );
+  });
+
+  it.each([
+    ['an unresolved source', 'tagKeys($missing)'],
+    ['an unresolved key', `tagValues(${DATASET}, $missing)`],
+    ['an unresolved scope', `tagKeys(${ASSET}, $missing)`],
+    ['an empty scope', `tagKeys(${ASSET}, )`],
+    ['a missing key', `tagValues(${DATASET})`],
+    ['text that is not a RID', 'tagKeys(abc)'],
+  ])('returns no options without a request for %s', async (_name, query) => {
+    await expect(ds.metricFindQuery(query, { range: tagRange })).resolves.toEqual([]);
+    expect(mockBackendSrv.post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['tagKeys', `tagKeys(${ASSET})`],
+    ['tagValues', `tagValues(${ASSET}, system_id)`],
+  ])('throws for %s of an asset with no data scope', async (_fn, query) => {
+    await expect(ds.metricFindQuery(query, { range: tagRange })).rejects.toThrow('of an asset needs a data scope');
+    expect(mockBackendSrv.post).not.toHaveBeenCalled();
+  });
+
+  it.each(['tagKeys', 'tagValues'])('rejects a multi-value source in %s', async (fn) => {
+    mockVariables({ ds: `${DATASET},${DATASET}` });
+    await expect(ds.metricFindQuery(`${fn}($ds, k)`, { range: tagRange })).rejects.toThrow(
+      `${fn}() needs one asset or dataset`
+    );
+  });
+
+  it('throws a user-safe error when the request fails', async () => {
+    mockBackendSrv.post.mockRejectedValue(new Error('secret backend detail'));
+    await expect(ds.metricFindQuery(`tagKeys(${DATASET})`, { range: tagRange })).rejects.toThrow(
+      'Unable to load Nominal tag keys for the variable query.'
+    );
+  });
+});
+
 describe('validateMetricFindResponse', () => {
   let ds: DataSource;
 
@@ -821,6 +1132,46 @@ describe('query', () => {
       const { scrollId, scrollNewer } = await scroll(...args);
       return { scrollId, scrollNewer };
     };
+    it('sends the ad hoc args the last first page found missing on the next refresh', async () => {
+      const ds = createDataSource();
+      const first = toDataFrame({ ...page, meta: { ...page.meta, custom: { missingAdHocArgs: ['vehicle'] } } });
+      const refresh = (requestId: string, data: DataFrame[]) =>
+        scroll(ds, { requestId, targets: [computeTarget('A')], range: range(0, 5000) }, data);
+      await refresh('SQR1', [first]);
+      await refresh('SQR2', [page]);
+      expect(mockBackendQuery.mock.calls.at(-1)[0].targets[0].skipAdHocArgs).toEqual(['vehicle']);
+      await refresh('SQR3', [page]);
+      expect(mockBackendQuery.mock.calls.at(-1)[0].targets[0].skipAdHocArgs).toBeUndefined();
+    });
+
+    it('leaves out of an Explore copy the ad hoc rows the panel left out', async () => {
+      const ds = createDataSource();
+      const engine = (operator: string, value: string) => ({ ...adhoc(operator, value), key: 'engine' });
+      const filters = [engine('=', 'left'), engine('!=', 'right'), adhoc('=', 'a')];
+      const copy = () => ds.interpolateVariablesInQueries([computeTarget('A') as NominalQuery], {}, filters)[0];
+      const run = (requestId: string, data: DataFrame[]) =>
+        scroll(ds, { requestId, targets: [computeTarget('A')], range: range(0, 5000), filters }, data);
+      const applied = [
+        { key: 'engine', operator: '!=', values: ['right'] },
+        { key: 'k', operator: '=', values: ['a'] },
+      ];
+      await run('SQR1', [toDataFrame({ ...page, meta: { ...page.meta, custom: { missingAdHocArgs: ['engine'] } } })]);
+      expect(copy().tagFilters).toEqual(applied);
+      expect(copy()).not.toHaveProperty('adHocFilters');
+      // A later run found lines with the arg, so the panel applies the row and the copy keeps it.
+      await run('SQR2', [page]);
+      expect(copy().tagFilters).toEqual([{ key: 'engine', operator: '=', values: ['left'] }, ...applied]);
+    });
+
+    it('sends the ad hoc args its first page found missing on later pages', async () => {
+      const ds = createDataSource();
+      const first = toDataFrame({ ...page, meta: { ...page.meta, custom: { missingAdHocArgs: ['vehicle'] } } });
+      await scroll(ds, { targets: [computeTarget('A')], range: range(0, 5000) }, [first]);
+      await scroll(ds, { targets: [computeTarget('A')], range: range(0, 2000) }, [olderPage]);
+      expect(mockBackendQuery.mock.calls.at(-1)[0].targets[0].skipAdHocArgs).toEqual(['vehicle']);
+      expect(mockBackendQuery.mock.calls.at(-2)[0].targets[0].skipAdHocArgs).toBeUndefined();
+    });
+
     const none = { scrollId: undefined, scrollNewer: undefined };
     const older = (scrollId: string) => ({ scrollId, scrollNewer: undefined });
     const newer = (scrollId?: string) => ({ scrollId, scrollNewer: true });
@@ -932,6 +1283,10 @@ describe('query', () => {
         ],
         ['a variable in the query', (v) => withVar(v, { targets: [templated] })],
         ['the log search', (v) => ({ targets: [{ ...computeTarget('A'), logSearch: v }] })],
+        [
+          'an ad hoc filter',
+          (v) => ({ targets: [computeTarget('A')], filters: [{ key: 'site', operator: '=', value: v }] }),
+        ],
       ];
 
       it.each(changes)('starts a new run when %s changes between scroll pages', async (_, request) => {

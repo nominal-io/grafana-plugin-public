@@ -309,10 +309,52 @@ func TestBatchQueryNoticesCappedMaxDataPoints(t *testing.T) {
 	}
 }
 
-func TestContradictoryTagFiltersAreNoDataWithoutARequest(t *testing.T) {
-	row := func(key, op string, values ...string) TagFilter {
-		return TagFilter{Key: key, Operator: op, Values: values}
+func row(key, op string, values ...string) TagFilter {
+	return TagFilter{Key: key, Operator: op, Values: values}
+}
+
+// batchSizes returns the number of subrequests in each batch call the mock received.
+func batchSizes(mock *mockComputeService) []int {
+	var sizes []int
+	for _, req := range mock.batchRequests {
+		sizes = append(sizes, len(req.Requests))
 	}
+	return sizes
+}
+
+// argCheckService answers every log request with two lines that have a host arg, or with no lines
+// when the request names one of missing.
+func argCheckService(missing ...string) *mockComputeService {
+	lines := createMockPagedLogResult([]string{"a", "b"}, []map[string]string{{"host": "h1"}, {"host": "h1"}}, nil)
+	empty := createMockPagedLogResult(nil, nil, nil)
+	return &mockComputeService{batchComputeFunc: func(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
+		results := make([]computeapi.ComputeWithUnitsResult, len(req.Requests))
+		for i, r := range req.Requests {
+			body := string(mustMarshal(r))
+			results[i] = lines
+			if slices.ContainsFunc(missing, func(arg string) bool { return strings.Contains(body, `"literal":"`+arg+`"`) }) {
+				results[i] = empty
+			}
+		}
+		return computeapi.BatchComputeWithUnitsResponse{Results: results}, nil
+	}}
+}
+
+// leftOutArgs returns a frame's notice texts and the args it reports missing.
+func leftOutArgs(frame *data.Frame) (notices, missing []string) {
+	if frame.Meta == nil {
+		return nil, nil
+	}
+	for _, n := range frame.Meta.Notices {
+		notices = append(notices, n.Text)
+	}
+	if custom, ok := frame.Meta.Custom.(map[string]any); ok {
+		missing, _ = custom["missingAdHocArgs"].([]string)
+	}
+	return notices, missing
+}
+
+func TestContradictoryTagFiltersAreNoDataWithoutARequest(t *testing.T) {
 	tests := []struct {
 		name      string
 		filters   []TagFilter
@@ -1681,5 +1723,178 @@ func TestQueryDataFiltersToRangeOnlyForAlerts(t *testing.T) {
 				t.Errorf("request has a time range filter: %v, want %v", got, fromAlert)
 			}
 		})
+	}
+}
+
+func TestLogQueriesLeaveOutAdHocFiltersWithoutTheirArg(t *testing.T) {
+	const vehicleNotice = "Ad hoc filter vehicle = a is not applied here: no log line in the time range has the arg vehicle."
+	tests := []struct {
+		name        string
+		query       NominalQueryModel
+		wantBatches []int // subrequests in each batch call
+		wantRows    int
+		wantNotice  string
+		wantMissing []string
+	}{
+		{"an ad hoc arg no line has", NominalQueryModel{AdHocFilters: []TagFilter{row("host", "=", "h1"), row("vehicle", "=", "a")}},
+			[]int{3, 1}, 2, vehicleNotice, []string{"vehicle"}},
+		{"an ad hoc regex on an arg no line has", NominalQueryModel{AdHocFilters: []TagFilter{row("vehicle", "=~", "a.*")}},
+			[]int{2, 1}, 2, "Ad hoc filter vehicle =~ a.* is not applied here: no log line in the time range has the arg vehicle.", []string{"vehicle"}},
+		{"ad hoc filters on args the lines have", NominalQueryModel{AdHocFilters: []TagFilter{row("host", "=", "h1")}},
+			[]int{2}, 2, "", nil},
+		{"an ad hoc != on an arg no line has", NominalQueryModel{AdHocFilters: []TagFilter{row("vehicle", "!=", "a")}},
+			[]int{1}, 0, "", nil},
+		{"a query row on an arg no line has", NominalQueryModel{TagFilters: []TagFilter{row("vehicle", "=", "a")}},
+			[]int{1}, 0, "", nil},
+		{"a scroll page leaves out the args its run found missing", NominalQueryModel{ScrollPage: true, SkipAdHocArgs: []string{"vehicle"},
+			AdHocFilters: []TagFilter{row("host", "=", "h1"), row("vehicle", "=", "a")}}, []int{1}, 2, "", nil},
+		{"a scroll page does not check args", NominalQueryModel{ScrollPage: true, AdHocFilters: []TagFilter{row("vehicle", "=", "a")}},
+			[]int{1}, 0, "", nil},
+		{"a first page with a remembered missing arg runs once", NominalQueryModel{SkipAdHocArgs: []string{"vehicle"},
+			AdHocFilters: []TagFilter{row("host", "=", "h1"), row("vehicle", "=", "a")}}, []int{3}, 2, vehicleNotice, []string{"vehicle"}},
+		{"a remembered arg that lines now have runs again with its filter", NominalQueryModel{SkipAdHocArgs: []string{"host"},
+			AdHocFilters: []TagFilter{row("host", "=", "h1")}}, []int{2, 1}, 2, "", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := argCheckService("vehicle")
+			ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mock})
+			qm := tt.query
+			qm.DatasetRid, qm.Channel, qm.ChannelDataType = "ri.catalog.main.dataset.abc", "logs", ChannelDataTypeLog
+			timeRange := backend.TimeRange{From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)}
+			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{{RefID: "A", JSON: mustMarshal(qm), TimeRange: timeRange}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := resp.Responses["A"]
+			if r.Error != nil || len(r.Frames) != 1 {
+				t.Fatalf("response = %+v", r)
+			}
+			if batches := batchSizes(mock); !slices.Equal(batches, tt.wantBatches) || r.Frames[0].Rows() != tt.wantRows {
+				t.Errorf("batches = %v, rows = %d; want %v, %d", batches, r.Frames[0].Rows(), tt.wantBatches, tt.wantRows)
+			}
+			notices, missing := leftOutArgs(r.Frames[0])
+			if tt.wantNotice != "" && !slices.Contains(notices, tt.wantNotice) {
+				t.Errorf("notices = %q, want %q", notices, tt.wantNotice)
+			}
+			if !slices.Equal(missing, tt.wantMissing) {
+				t.Errorf("missing args = %v, want %v", missing, tt.wantMissing)
+			}
+			last := string(mustMarshal(mock.batchRequests[len(mock.batchRequests)-1].Requests[0]))
+			for _, f := range qm.AdHocFilters {
+				if f.Key == "host" && !strings.Contains(last, `"literal":"host"`) {
+					t.Errorf("the page lost the host filter: %s", last)
+				}
+			}
+			if tt.wantMissing != nil || tt.query.SkipAdHocArgs != nil {
+				if strings.Contains(last, `"literal":"vehicle"`) {
+					t.Errorf("the page still filters by vehicle: %s", last)
+				}
+			}
+		})
+	}
+}
+
+// Ad hoc filters reach every panel, so a row the panel's channel type cannot use is left out with a
+// notice, while the same row in the query itself is an error.
+func TestAdHocFiltersTheChannelCannotUseAreLeftOut(t *testing.T) {
+	tests := []struct {
+		name         string
+		query        NominalQueryModel
+		wantNotice   string
+		wantSeverity data.NoticeSeverity
+		wantErr      string
+	}{
+		{"an ad hoc regex on a numeric query", NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, AdHocFilters: []TagFilter{row("level", "=~", "err")}},
+			"Ad hoc filter `level =~ err` is not applied. Tag filter `level` uses `=~`, which only log queries support.", data.NoticeSeverityInfo, ""},
+		{"an ad hoc comparison on a log query", NominalQueryModel{ChannelDataType: ChannelDataTypeLog, AdHocFilters: []TagFilter{row("level", ">", "1")}},
+			"Ad hoc filter `level > 1` is not applied. Tag filter `level` uses `>`, which is not supported.", data.NoticeSeverityWarning, ""},
+		{"an ad hoc regex that does not compile on a log query", NominalQueryModel{ChannelDataType: ChannelDataTypeLog, AdHocFilters: []TagFilter{row("level", "=~", "(")}},
+			"Ad hoc filter `level =~ (` is not applied. Tag filter `level` regex does not compile: error parsing regexp: missing closing ): `(`.", data.NoticeSeverityWarning, ""},
+		{"a log scroll page repeats no notice", NominalQueryModel{ChannelDataType: ChannelDataTypeLog, ScrollPage: true, AdHocFilters: []TagFilter{row("level", ">", "1")}},
+			"", 0, ""},
+		{"a query's own regex on a numeric query", NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, TagFilters: []TagFilter{row("level", "=~", "err")}},
+			"", 0, "Tag filter `level` uses `=~`, which only log queries support."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := argCheckService()
+			if tt.query.ChannelDataType != ChannelDataTypeLog {
+				mock = &mockComputeService{batchComputeFunc: func(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
+					return makeBatchComputeWithUnitsResponse(len(req.Requests)), nil
+				}}
+			}
+			ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mock})
+			qm := tt.query
+			qm.DatasetRid, qm.Channel = "ri.catalog.main.dataset.abc", "speed"
+			timeRange := backend.TimeRange{From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)}
+			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{{RefID: "A", JSON: mustMarshal(qm), TimeRange: timeRange, MaxDataPoints: 100}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := resp.Responses["A"]
+			if tt.wantErr != "" {
+				if r.Error == nil || !strings.Contains(r.Error.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want containing %q", r.Error, tt.wantErr)
+				}
+				return
+			}
+			if r.Error != nil || len(r.Frames) == 0 {
+				t.Fatalf("response = %+v", r)
+			}
+			var want []data.Notice
+			if tt.wantNotice != "" {
+				want = []data.Notice{{Severity: tt.wantSeverity, Text: tt.wantNotice}}
+			}
+			var got []data.Notice
+			if r.Frames[0].Meta != nil {
+				got = r.Frames[0].Meta.Notices
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("notices = %+v, want %+v", got, want)
+			}
+			if len(mock.batchRequests) != 1 || strings.Contains(string(mustMarshal(mock.batchRequests[0])), `"literal":"level"`) {
+				t.Errorf("want one request without the level filter, got %d: %s", len(mock.batchRequests), mustMarshal(mock.batchRequests))
+			}
+		})
+	}
+}
+
+// Two log queries share a batch, and the second one's RefID looks like the first one's probes. Each
+// query must get its own page, notices and missing args.
+func TestLogQueriesInOneBatchKeepTheirOwnArgChecks(t *testing.T) {
+	mock := argCheckService("vehicle", "rack")
+	ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mock})
+	timeRange := backend.TimeRange{From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)}
+	query := func(refID string, filters ...TagFilter) backend.DataQuery {
+		qm := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.abc", Channel: "logs", ChannelDataType: ChannelDataTypeLog, AdHocFilters: filters}
+		return backend.DataQuery{RefID: refID, JSON: mustMarshal(qm), TimeRange: timeRange}
+	}
+	resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{
+		query("A", row("vehicle", "=", "a"), row("rack", "=~", "r.*")),
+		query("A/0", row("host", "=", "h1")),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		refID       string
+		wantNotices []string
+		wantMissing []string
+	}{
+		{"A", []string{"Ad hoc filters vehicle = a; rack =~ r.* are not applied here: no log line in the time range has the args vehicle, rack."}, []string{"vehicle", "rack"}},
+		{"A/0", nil, nil},
+	} {
+		r := resp.Responses[tc.refID]
+		if r.Error != nil || len(r.Frames) != 1 || r.Frames[0].Rows() != 2 {
+			t.Fatalf("%s: response = %+v", tc.refID, r)
+		}
+		if notices, missing := leftOutArgs(r.Frames[0]); !slices.Equal(notices, tc.wantNotices) || !slices.Equal(missing, tc.wantMissing) {
+			t.Errorf("%s: notices %q and missing %v, want %q and %v", tc.refID, notices, missing, tc.wantNotices, tc.wantMissing)
+		}
+	}
+	// Two pages and three arg checks, then A again without the filters whose args no line has.
+	if batches, want := batchSizes(mock), []int{5, 1}; !slices.Equal(batches, want) {
+		t.Errorf("batches = %v, want %v", batches, want)
 	}
 }

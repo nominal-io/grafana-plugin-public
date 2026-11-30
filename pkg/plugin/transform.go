@@ -262,21 +262,25 @@ func labelPairs(labels data.Labels) string {
 
 // tagFilterRows formats the filter rows of a query for a notice.
 func tagFilterRows(qm NominalQueryModel) string {
-	rows := make([]string, len(qm.TagFilters))
-	for i, f := range qm.TagFilters {
-		rows[i] = fmt.Sprintf("%s %s %s", f.Key, f.Operator, cmp.Or(strings.Join(f.Values, ", "), "(no values)"))
+	rows := make([]string, len(qm.filterRows()))
+	for i, f := range qm.filterRows() {
+		rows[i] = formatTagFilter(f)
 	}
 	return strings.Join(rows, "; ")
+}
+
+func formatTagFilter(f TagFilter) string {
+	return fmt.Sprintf("%s %s %s", f.Key, f.Operator, cmp.Or(strings.Join(f.Values, ", "), "(no values)"))
 }
 
 // emptyLogNotice explains an empty first page of a filtered log query. A continuing page with no
 // lines only means the end of the data, so it gets none.
 func emptyLogNotice(qm NominalQueryModel, lines int) string {
-	if lines > 0 || qm.ScrollPage || (len(qm.TagFilters) == 0 && qm.LogSearch == "") {
+	if lines > 0 || qm.ScrollPage || (len(qm.filterRows()) == 0 && qm.LogSearch == "") {
 		return ""
 	}
 	text := "No log lines match"
-	if len(qm.TagFilters) > 0 {
+	if len(qm.filterRows()) > 0 {
 		text += " the filters " + tagFilterRows(qm)
 		if qm.LogSearch != "" {
 			text += " and"
