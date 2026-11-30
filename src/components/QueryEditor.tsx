@@ -26,6 +26,7 @@ import type { SourceMode } from './queryBuilder/queryBuilderTypes';
 import { toAggregationComboboxOptions, toChannelOption } from './queryBuilder/queryBuilderOptions';
 import { SqlQueryEditor } from './SqlQueryEditor';
 import { TagSection } from './TagFilterRows';
+import { LogSearch } from './LogSearch';
 import { NominalSignIn } from './NominalSignIn';
 
 type Props = QueryEditorProps<DataSource, NominalQuery, NominalDataSourceOptions>;
@@ -190,6 +191,7 @@ function BuilderQueryEditor({
     timeZone,
     scopedVars: data?.request?.scopedVars,
     range: timeRange,
+    series: data?.series,
   });
 
   const aggregationOptions = React.useMemo(
@@ -296,8 +298,11 @@ function BuilderQueryEditor({
             </Stack>
           )}
 
-          {source.complete && query?.channel && aggregation.aggregationState.kind !== 'log' && (
+          {source.complete && query?.channel && (
             <TagSection filters={query.tagFilters ?? []} model={tagFilters} />
+          )}
+          {source.complete && query?.channel && tagFilters.isLog && (
+            <LogSearch query={query} onChange={onChangeIfChanged} />
           )}
         </Stack>
 
@@ -328,6 +333,8 @@ const FIELD_API = {
   channelDataType: QUERY_TYPE_COMPUTE,
   aggregations: QUERY_TYPE_COMPUTE,
   tagFilters: QUERY_TYPE_COMPUTE,
+  logSearch: QUERY_TYPE_COMPUTE,
+  logSearchMode: QUERY_TYPE_COMPUTE,
   templateVariables: QUERY_TYPE_COMPUTE,
   queryText: QUERY_TYPE_COMPUTE,
   constant: QUERY_TYPE_COMPUTE,

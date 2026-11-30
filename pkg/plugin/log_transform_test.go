@@ -199,6 +199,47 @@ func TestLogLabelEncoderZeroValue(t *testing.T) {
 	}
 }
 
+func TestEmptyLogNotice(t *testing.T) {
+	ds := withCatalog(&Datasource{})
+	rows := []TagFilter{{Key: "host", Operator: "=", Values: []string{"a", "b"}}}
+	for _, tc := range []struct {
+		name     string
+		qm       NominalQueryModel
+		messages []string
+		want     string
+	}{
+		{"filters and search", NominalQueryModel{TagFilters: rows, LogSearch: "boom"}, nil,
+			"No log lines match the filters host = a, b and the search boom. Check the filters, the search and the time range."},
+		{"filters only", NominalQueryModel{TagFilters: rows}, nil,
+			"No log lines match the filters host = a, b. Check the filters, the search and the time range."},
+		{"search only", NominalQueryModel{LogSearch: "boom"}, nil,
+			"No log lines match the search boom. Check the filters, the search and the time range."},
+		{"no filters", NominalQueryModel{}, nil, ""},
+		{"lines returned", NominalQueryModel{TagFilters: rows}, []string{"x"}, ""},
+		{"scroll page", NominalQueryModel{TagFilters: rows, ScrollPage: true, ScrollID: "1704067200000000000"}, nil, ""},
+		{"continuing page without a line", NominalQueryModel{TagFilters: rows, ScrollPage: true}, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.qm.Channel, tc.qm.AssetRid, tc.qm.ChannelDataType = "app.logs", "ri.nominal.asset.test", "log"
+			args := make([]map[string]string, len(tc.messages))
+			resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockPagedLogResult(tc.messages, args, nil), tc.qm)
+			if len(resp.Frames) != 1 {
+				t.Fatalf("got %d frames", len(resp.Frames))
+			}
+			var got string
+			if n := resp.Frames[0].Meta.Notices; len(n) > 0 {
+				if n[0].Severity != data.NoticeSeverityWarning {
+					t.Errorf("severity = %v", n[0].Severity)
+				}
+				got = n[0].Text
+			}
+			if got != tc.want {
+				t.Errorf("notice = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLogPagedTransformation(t *testing.T) {
 	ds := withCatalog(&Datasource{})
 

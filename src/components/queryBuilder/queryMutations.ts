@@ -3,6 +3,7 @@ import {
   DEFAULT_AGGREGATIONS,
   isDatasetQuery,
   QUERY_TYPE_COMPUTE,
+  type LogSearchMode,
   type NominalQuery,
   type TagFilter,
 } from '../../types';
@@ -25,6 +26,16 @@ export function changeSelectedDataScopeQuery(query: NominalQuery, dataScopeName:
   };
 }
 
+// Tag filters and the log search mean different things on log and other channels.
+function clearedWhenKindChanges(query: NominalQuery, newType: string): NominalQuery {
+  const oldType = query.channelDataType;
+  if (!oldType || !newType || (oldType === 'log') === (newType === 'log')) {
+    return query;
+  }
+  const { tagFilters: _f, logSearch: _l, logSearchMode: _m, ...rest } = query;
+  return rest;
+}
+
 export function changeSelectedChannelQuery(
   query: NominalQuery,
   {
@@ -36,7 +47,7 @@ export function changeSelectedChannelQuery(
   }
 ): NominalQuery {
   return {
-    ...query,
+    ...clearedWhenKindChanges(query, dataType),
     channel,
     channelDataType: dataType,
     // A dataset query has no data scope; do not add an empty one.
@@ -46,7 +57,7 @@ export function changeSelectedChannelQuery(
 }
 
 export function inferChannelDataTypeQuery(query: NominalQuery, channelDataType: string): NominalQuery {
-  return { ...query, channelDataType };
+  return { ...clearedWhenKindChanges(query, channelDataType), channelDataType };
 }
 
 export function changeAggregationsQuery(query: NominalQuery, aggregations: string[]): NominalQuery {
@@ -91,4 +102,12 @@ export function changeTagFilterQuery(query: NominalQuery, index: number, patch: 
       return { ...filter, ...patch, ...(keyChanged && { values: [] }) };
     })
   );
+}
+
+export function changeLogSearchQuery(
+  query: NominalQuery,
+  patch: { logSearch?: string; logSearchMode?: LogSearchMode }
+): NominalQuery {
+  const { logSearch, ...rest } = { ...query, ...patch };
+  return logSearch ? { ...rest, logSearch } : rest;
 }

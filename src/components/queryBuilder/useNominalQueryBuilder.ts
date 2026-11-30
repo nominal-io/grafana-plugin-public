@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react';
-import type { ScopedVars, TimeRange } from '@grafana/data';
+import type { DataFrame, ScopedVars, TimeRange } from '@grafana/data';
 import { getTemplateSrv } from '@grafana/runtime';
 import { isCompleteComputeQuery, type NominalQuery } from '../../types';
 import type { SourceMode } from './queryBuilderTypes';
@@ -21,6 +21,7 @@ interface UseNominalQueryBuilderArgs {
   timeZone?: string;
   scopedVars?: ScopedVars;
   range?: TimeRange;
+  series?: DataFrame[];
 }
 
 export function useNominalQueryBuilder({
@@ -32,6 +33,7 @@ export function useNominalQueryBuilder({
   timeZone,
   scopedVars,
   range,
+  series,
 }: UseNominalQueryBuilderArgs) {
   // Whether the user has edited the source or channel, so loading a saved query does not rewrite it.
   // Set by the asset, dataset and channel commands; read by the asset and channel hooks.
@@ -100,6 +102,8 @@ export function useNominalQueryBuilder({
     datasourceUrl,
     range,
     scopedVars,
+    series,
+    isLog: channel.channelDataType === 'log',
     source: queryResolution.channel.isResolved ? tagSource : undefined,
     channel: queryResolution.channel.resolved,
   });

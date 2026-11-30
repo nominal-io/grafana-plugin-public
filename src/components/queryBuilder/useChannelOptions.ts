@@ -58,6 +58,8 @@ export function useChannelOptions({
   const typeRidsKeyRef = useRef<string>(undefined);
   // A type inferred without editing the query, for the source and channel in `key`.
   const [inferredType, setInferredType] = useState<{ key: string; dataType: string }>();
+  const inferredTypeRef = useRef(inferredType);
+  inferredTypeRef.current = inferredType;
   const typeKey = JSON.stringify([ridsKey, channelResolution.resolved]);
 
   const channelResolutionSnapshot = useResolutionSnapshot(channelResolution);
@@ -126,12 +128,11 @@ export function useChannelOptions({
         }
         typeRidsKeyRef.current = ridsKey;
         const dataType = channels.find((ch) => ch.name === channelResolution.resolved)?.dataType;
-        if (!dataType) {
-          return;
-        }
-        setInferredType({ key: typeKey, dataType });
-        if (persist && dataType !== queryRef.current?.channelDataType) {
-          onChangeRef.current(inferChannelDataTypeQuery(queryRef.current, dataType));
+        // The filters were written for the type shown last, which an earlier lookup may have inferred without saving.
+        const shown = inferredTypeRef.current?.dataType ?? queryRef.current?.channelDataType;
+        setInferredType(dataType ? { key: typeKey, dataType } : undefined);
+        if (dataType && persist && (dataType !== queryRef.current?.channelDataType || dataType !== shown)) {
+          onChangeRef.current(inferChannelDataTypeQuery({ ...queryRef.current, channelDataType: shown }, dataType));
         }
       })
       .catch(() => undefined);
@@ -145,23 +146,27 @@ export function useChannelOptions({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channelResolution.resolved, channelResolution.isResolved, channelResolution.hasTemplate, ridsKey, datasourceUrl]);
 
+  const channelDataType = inferredType?.key === typeKey ? inferredType.dataType : query.channelDataType;
+
   const selectChannel = useCallback(
     (selection: ChannelOption) => {
       markInteracted();
-      typeRidsKeyRef.current = ridsKey;
-      // NOTE: channelDataType is captured at selection time from the dropdown option.
-      // If channel is later overridden by a template variable that resolves to a
-      // different channel, the stored channelDataType may be stale. The backend will
-      // fall back to numeric for an unknown type, but mismatches can cause query errors.
-      // Mitigation: the backend error message hints the user to re-select the channel.
+      // A channel without a known type keeps the shown one until the effect above infers it, so that
+      // inference can tell a switch between log and other types and clear filters that no longer apply.
+      // The shown type can be one a template channel inferred without saving.
+      typeRidsKeyRef.current = selection?.dataType ? ridsKey : undefined;
+      setInferredType(undefined);
       onChange(
-        changeSelectedChannelQuery(query, {
-          channel: selection?.value || '',
-          dataType: selection?.dataType || '',
-        })
+        changeSelectedChannelQuery(
+          { ...query, channelDataType },
+          {
+            channel: selection?.value || '',
+            dataType: selection?.dataType || channelDataType || '',
+          }
+        )
       );
     },
-    [markInteracted, onChange, query, ridsKey]
+    [channelDataType, markInteracted, onChange, query, ridsKey]
   );
 
   useEffect(() => {
@@ -172,7 +177,6 @@ export function useChannelOptions({
     };
   }, []);
 
-  const channelDataType = inferredType?.key === typeKey ? inferredType.dataType : query.channelDataType;
   const channelSelectValue = useMemo(
     () => getChannelSelectValue({ channel: channelResolutionSnapshot, channelDataType }),
     [channelResolutionSnapshot, channelDataType]

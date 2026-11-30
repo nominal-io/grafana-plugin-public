@@ -369,7 +369,7 @@ func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 		{"dataset with a not-in row", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
 			filtered(savedDataset, tagSet("notIn", "site", "a"))), "ri.catalog.main.dataset.test",
 			[]TagFilter{{"site", "!=", []string{"a"}}}},
-		{"log ignores tag rows", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), "",
+		{"log with tag rows leaves the dataset unfiltered", "events", ChannelDataTypeLog, nil, []string{"input", "log", "filter", "input"}, selectTags("selectLogs", "events", assetDataset), "",
 			[]TagFilter{{"site", "=", []string{"a"}}}},
 	}
 
@@ -388,6 +388,47 @@ func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 			if !reflect.DeepEqual(node, jsonValue(t, json.RawMessage(tt.want))) {
 				got, _ := json.Marshal(node)
 				t.Errorf("series node mismatch\n got: %s\nwant: %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLogFilterOperator(t *testing.T) {
+	arg := func(key, regex string) string {
+		raw, _ := json.Marshal(regex)
+		return `{"type":"arg","arg":{"key":{"type":"literal","literal":"` + key + `"},"operator":{"regex":` + string(raw) + `}}}`
+	}
+	not := func(op string) string { return `{"type":"not","not":` + op + `}` }
+	token := `{"type":"exactMatchCaseInsensitiveFilter","exactMatchCaseInsensitiveFilter":{"token":"boom"}}`
+	regexSearch := `{"type":"regexFilter","regexFilter":{"regex":"(?i)boo+m"}}`
+	site := func(op string, values ...string) TagFilter { return TagFilter{"site", op, values} }
+
+	tests := []struct {
+		name       string
+		rows       []TagFilter
+		search     string
+		mode       string
+		wantFilter string
+	}{
+		{"nothing to filter", nil, "", "", "null"},
+		{"mode without search", nil, "", "regex", "null"},
+		{"in", []TagFilter{site("=", "a", "b")}, "", "", arg("site", `^(?:a|b)$`)},
+		{"not in", []TagFilter{site("!=", "a")}, "", "", not(arg("site", `^(?:a)$`))},
+		{"in with no values matches nothing", []TagFilter{site("=")}, "", "", arg("site", `[^\s\S]`)},
+		{"regex", []TagFilter{site("=~", "a.*")}, "", "", arg("site", `a.*`)},
+		{"not regex", []TagFilter{site("!~", "a.*")}, "", "", not(arg("site", `a.*`))},
+		{"in escapes metacharacters", []TagFilter{site("=", "a.b", "c|d", "(e")}, "", "", arg("site", `^(?:a\.b|c\|d|\(e)$`)},
+		{"contains search", nil, "boom", "", token},
+		{"contains is the default for unknown modes", nil, "boom", "other", token},
+		{"regex search", nil, "(?i)boo+m", "regex", regexSearch},
+		{"rows and search", []TagFilter{site("=", "a"), site("!~", "b")}, "boom", "contains",
+			`{"type":"and","and":[` + arg("site", `^(?:a)$`) + `,` + not(arg("site", `b`)) + `,` + token + `]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := jsonValue(t, logFilterOperator(NominalQueryModel{TagFilters: tt.rows, LogSearch: tt.search, LogSearchMode: tt.mode}))
+			if !reflect.DeepEqual(got, jsonValue(t, json.RawMessage(tt.wantFilter))) {
+				t.Errorf("operator mismatch\n got: %v\nwant: %s", got, tt.wantFilter)
 			}
 		})
 	}

@@ -33,6 +33,12 @@ const mockGetChannelSelectValue = getChannelSelectValue as jest.MockedFunction<t
 
 const DATASET_A = 'ri.scout.main.dataset.a';
 const DATASET_B = 'ri.scout.main.dataset.b';
+// Filters that only apply to log channels.
+const LOG_FILTERS: Partial<NominalQuery> = {
+  tagFilters: [{ key: 'host', operator: '=~', values: ['h.*'] }],
+  logSearch: 'boom',
+};
+const expectNoLogFilters = (q: NominalQuery) => expect([q.tagFilters, q.logSearch]).toEqual([undefined, undefined]);
 
 function makeQuery(overrides: Partial<NominalQuery> = {}): NominalQuery {
   return { refId: 'A', dataScopeName: 'default', ...overrides } as NominalQuery;
@@ -156,6 +162,86 @@ describe('useChannelOptions', () => {
 
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ channel: 'manual.channel', channelDataType: '' }));
   });
+
+  it('keeps filters after selecting $channel', () => {
+    const onChange = jest.fn();
+    const { result } = renderHook(() =>
+      useChannelOptions(args({ query: makeQuery({ channelDataType: 'log', ...LOG_FILTERS }), onChange }))
+    );
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    act(() => {
+      result.current.selectChannel({ label: '$channel', value: '$channel' });
+    });
+    expect(onChange.mock.calls[0][0]).toMatchObject({ channel: '$channel', channelDataType: 'log', ...LOG_FILTERS });
+  });
+
+  it('infers a typed custom channel after a log channel and clears the log filters', async () => {
+    mockSearchChannels.mockResolvedValue([{ name: 'cpu', dataSource: 'ds', description: '', dataType: 'numeric' }]);
+    const onChange = jest.fn();
+    const logQuery = makeQuery({ channel: 'app.logs', channelDataType: 'log', ...LOG_FILTERS });
+    const { result, rerender } = renderHook(
+      (q: NominalQuery) => useChannelOptions(args({ query: q, onChange, hasUserInteracted: true })),
+      { initialProps: logQuery }
+    );
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {});
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    act(() => {
+      result.current.selectChannel({ label: 'cpu', value: 'cpu' });
+    });
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      rerender(onChange.mock.calls[0][0]);
+    });
+    const inferred = onChange.mock.calls.at(-1)[0];
+    expect(inferred).toMatchObject({ channel: 'cpu', channelDataType: 'numeric' });
+    expectNoLogFilters(inferred);
+  });
+
+  it('clears log filters when a $channel shown as log switches to a numeric channel', async () => {
+    mockSearchChannels.mockResolvedValue([{ name: 'app.logs', dataSource: 'ds', description: '', dataType: 'log' }]);
+    const onChange = jest.fn();
+    const query = makeQuery({ channel: '$channel', channelDataType: 'numeric', ...LOG_FILTERS });
+    const channelResolution = { raw: '$channel', resolved: 'app.logs', hasTemplate: true, isResolved: true };
+    const { result } = renderHook(() => useChannelOptions(args({ query, onChange, channelResolution })));
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {});
+    expect(result.current.channelDataType).toBe('log');
+    expect(onChange).not.toHaveBeenCalled();
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    act(() => {
+      result.current.selectChannel({ label: 'cpu', value: 'cpu', dataType: 'numeric' });
+    });
+    const selected = onChange.mock.calls.at(-1)[0];
+    expect(selected).toMatchObject({ channel: 'cpu', channelDataType: 'numeric' });
+    expectNoLogFilters(selected);
+  });
+
+  it.each([
+    { typeOnB: 'numeric', keepsFilters: false },
+    { typeOnB: 'log', keepsFilters: true },
+  ])(
+    'keeps filters only while a $channel shown as log is still log in the next source: $typeOnB',
+    async ({ typeOnB, keepsFilters }) => {
+      mockSearchChannels.mockImplementation(async (_url, rids) => [
+        { name: 'app.x', dataSource: 'ds', description: '', dataType: rids[0] === DATASET_A ? 'log' : typeOnB },
+      ]);
+      const onChange = jest.fn();
+      const query = makeQuery({ channel: '$channel', channelDataType: 'numeric', ...LOG_FILTERS });
+      const channelResolution = { raw: '$channel', resolved: 'app.x', hasTemplate: true, isResolved: true };
+      const { rerender } = renderHook(
+        (next: Record<string, unknown>) => useChannelOptions(args({ query, onChange, channelResolution, ...next })),
+        { initialProps: {} }
+      );
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
+      await act(async () => {});
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
+      await act(async () => rerender({ dataSourceRids: [DATASET_B], hasUserInteracted: true }));
+      const written = onChange.mock.calls.at(-1)[0];
+      expect(written.channelDataType).toBe(typeOnB);
+      expect(written.tagFilters).toEqual(keepsFilters ? query.tagFilters : undefined);
+    }
+  );
 
   it('offers the template channel when the source has no data source RIDs', async () => {
     mockSearchChannels.mockResolvedValue([]);

@@ -330,7 +330,7 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 		DatasetRid:    body.DatasetRid,
 		// Rows still being edited (no values yet) or that a query would reject do not narrow the lists.
 		TagFilters: slices.DeleteFunc(slices.Clone(body.TagFilters), func(row TagFilter) bool {
-			return len(row.Values) == 0 || tagFilterError(row) != nil
+			return len(row.Values) == 0 || tagFilterError(row, false) != nil
 		}),
 	}
 	// Rows that can match no series have no keys or values to list.

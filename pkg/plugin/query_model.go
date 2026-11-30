@@ -39,6 +39,11 @@ type NominalQueryModel struct {
 	// TagFilters narrow the series to those whose tags match every row.
 	TagFilters []TagFilter `json:"tagFilters,omitempty"`
 
+	// LogSearch keeps the log lines whose message matches. LogSearchMode is "contains"
+	// (the default, case-insensitive) or "regex". Log channels only.
+	LogSearch     string `json:"logSearch,omitempty"`
+	LogSearchMode string `json:"logSearchMode,omitempty"`
+
 	// Query parameters
 	QueryType string `json:"queryType"`
 
@@ -53,6 +58,8 @@ type NominalQueryModel struct {
 	// ScrollNewer marks a page that reads newer lines.
 	ScrollID    string `json:"scrollId,omitempty"`
 	ScrollNewer bool   `json:"scrollNewer,omitempty"`
+	// ScrollPage marks every page that continues a run, with or without a line to continue from.
+	ScrollPage bool `json:"scrollPage,omitempty"`
 
 	// ChannelUnit is runtime-only; populated by inferChannelMetadata at QueryData time.
 	// json:"-" prevents inferred values from persisting into saved dashboards.
@@ -88,12 +95,20 @@ type TagFilter struct {
 }
 
 const (
-	tagOpIn    = "="
-	tagOpNotIn = "!="
+	tagOpIn       = "="
+	tagOpNotIn    = "!="
+	tagOpRegex    = "=~"
+	tagOpNotRegex = "!~"
+
+	logSearchRegex = "regex"
 )
 
-// datasetTagFilters returns the rows that narrow a dataset. Log channels ignore tag
-// filters, so they have none.
+func (row TagFilter) isRegex() bool {
+	return row.Operator == tagOpRegex || row.Operator == tagOpNotRegex
+}
+
+// datasetTagFilters returns the rows that narrow a dataset. Log channels filter
+// their log lines by tag instead, so they have none.
 func (qm NominalQueryModel) datasetTagFilters() []TagFilter {
 	if qm.ChannelDataType == ChannelDataTypeLog {
 		return nil
@@ -233,7 +248,14 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 		return preparedQuery{}, &response
 	}
 
+	savedType := qm.ChannelDataType
 	e.inferChannelMetadata(ctx, &qm)
+	// A dataset variable can switch the source to one where the channel is not a log.
+	if savedType == ChannelDataTypeLog && qm.ChannelDataType != ChannelDataTypeLog &&
+		(qm.LogSearch != "" || slices.ContainsFunc(qm.TagFilters, TagFilter.isRegex)) {
+		response := backend.ErrDataResponse(backend.StatusBadRequest, fmt.Sprintf("Channel `%s` is %s in this source, but the query's filters were written for a log channel.", qm.Channel, qm.ChannelDataType))
+		return preparedQuery{}, &response
+	}
 	if prepErr := normalizeAggregations(&qm); prepErr != nil {
 		return preparedQuery{}, prepErr
 	}
@@ -286,20 +308,24 @@ func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
 	return nil
 }
 
-// normalizeTagFilters drops rows that cannot narrow the result, and rejects rows with values but
-// no key and rows the channel type cannot use. A `=` row with no values, for example from a
-// variable with no options, is kept so it matches nothing. It runs after channel inference so
-// the rules see the inferred type.
+// normalizeTagFilters drops rows that cannot narrow the result, rejects rows with values but no
+// key and rows the channel type cannot use, and checks that a log search regex compiles. A `=`
+// row with no values, for example from a variable with no options, is kept so it matches
+// nothing, while `!=`, `=~` and `!~` rows with no values are dropped. It runs after channel
+// inference so the rules see the inferred type.
 func normalizeTagFilters(qm *NominalQueryModel) error {
-	if qm.ChannelDataType == ChannelDataTypeLog {
-		return nil
+	isLog := qm.ChannelDataType == ChannelDataTypeLog
+	if isLog && qm.LogSearchMode == logSearchRegex && qm.LogSearch != "" {
+		if _, err := regexp.Compile(qm.LogSearch); err != nil {
+			return fmt.Errorf("Log search regex does not compile: %v.", err) //nolint:staticcheck // user-facing message
+		}
 	}
 	rows := make([]TagFilter, 0, len(qm.TagFilters))
 	for _, row := range qm.TagFilters {
-		if len(row.Values) == 0 && (row.Key == "" || row.Operator == tagOpNotIn) {
+		if len(row.Values) == 0 && (row.Key == "" || row.Operator == tagOpNotIn || row.isRegex()) {
 			continue
 		}
-		if err := tagFilterError(row); err != nil {
+		if err := tagFilterError(row, isLog); err != nil {
 			return err
 		}
 		rows = append(rows, row)
@@ -337,16 +363,26 @@ func contradictoryTagFilters(rows []TagFilter) bool {
 	return false
 }
 
-func tagFilterError(row TagFilter) error {
+func tagFilterError(row TagFilter, isLog bool) error {
+	isRegex := row.isRegex()
 	switch {
 	case row.Key == "":
 		return errors.New("A tag filter has values but no tag key.") //nolint:staticcheck // user-facing message
-	case row.Operator != tagOpIn && row.Operator != tagOpNotIn:
+	case row.Operator != tagOpIn && row.Operator != tagOpNotIn && !isRegex:
 		return fmt.Errorf("Tag filter `%s` uses `%s`, which is not supported. Use `=` with one or more values instead.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
+	case !isLog && isRegex:
+		return fmt.Errorf("Tag filter `%s` uses `%s`, which only log queries support. Use `=` with several values instead.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
+	case isRegex && len(row.Values) != 1:
+		return fmt.Errorf("Tag filter `%s` with `%s` takes one pattern.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
 	}
 	// Only the key is checked. A value such as `$GPGGA` can be literal text.
 	if templateVariable.MatchString(row.Key) {
 		return fmt.Errorf("Tag key `%s` has no value.", row.Key) //nolint:staticcheck // user-facing message
+	}
+	if isRegex {
+		if _, err := regexp.Compile(row.Values[0]); err != nil {
+			return fmt.Errorf("Tag filter `%s` regex does not compile: %v.", row.Key, err) //nolint:staticcheck // user-facing message
+		}
 	}
 	return nil
 }

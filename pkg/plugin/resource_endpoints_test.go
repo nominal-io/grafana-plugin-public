@@ -1051,6 +1051,7 @@ func TestHandleTagSearchRequest(t *testing.T) {
 		{Key: "", Operator: tagOpIn, Values: []string{"x"}},
 		{Key: "unit", Operator: tagOpIn},
 		{Key: "unit", Operator: ">=", Values: []string{"u"}},
+		{Key: "unit", Operator: tagOpRegex, Values: []string{"u.*"}},
 		{Key: "${unit}", Operator: tagOpIn, Values: []string{"u"}},
 	}
 	rows := append([]TagFilter{complete}, leftOut...)

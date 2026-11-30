@@ -221,7 +221,7 @@ describe('Aggregation widget', () => {
     expect(logsInput).toBeInTheDocument();
     const aggSection = getAggregationSection();
     expect(within(aggSection).queryByRole('combobox')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Add tag filter' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Args' })).toBeInTheDocument();
   });
 
   it('empty aggregations falls back to MEAN', async () => {

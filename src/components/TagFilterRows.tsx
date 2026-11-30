@@ -2,10 +2,13 @@ import React from 'react';
 import { css } from '@emotion/css';
 import type { GrafanaTheme2 } from '@grafana/data';
 import { Combobox, Icon, IconButton, InlineLabel, MultiCombobox, Stack, useStyles2 } from '@grafana/ui';
-import { usedTagFilters, type TagFilter, type TagFilterOperator } from '../types';
+import { isRegexOperator, usedTagFilters, type TagFilter, type TagFilterOperator } from '../types';
+import { CommitInput } from './CommitInput';
 import type { TagFilterModel } from './queryBuilder/useTagFilters';
 
 const OPERATOR_OPTIONS = (['=', '!='] as const).map((value) => ({ value }));
+// Log channels also filter by regex pattern, which takes one value.
+const LOG_OPERATOR_OPTIONS = [...OPERATOR_OPTIONS, ...(['=~', '!~'] as const).map((value) => ({ value }))];
 
 // The single comboboxes take their accessible name from a label element, not from aria-label. MultiCombobox uses its placeholder.
 const HiddenLabel = ({ id, children }: { id: string; children: string }) => (
@@ -25,47 +28,68 @@ function TagFilterRow({
   model: TagFilterModel;
   children?: React.ReactNode;
 }) {
-  const { loadKeys, loadValues, changeRow, removeRow } = model;
+  const { isLog, loadKeys, loadValues, changeRow, removeRow } = model;
   const id = React.useId();
+  const label = isLog ? 'Arg' : 'Tag';
   const keyOptions = React.useCallback((searchText: string) => loadKeys(searchText, row), [loadKeys, row]);
   const valueOptions = React.useCallback((searchText: string) => loadValues(searchText, row), [loadValues, row]);
 
   return (
     <Stack gap={1} direction="row" wrap alignItems="center" data-testid="tag-filter-row">
-      <HiddenLabel id={`${id}-key`}>Tag key</HiddenLabel>
+      <HiddenLabel id={`${id}-key`}>{`${label} key`}</HiddenLabel>
       <Combobox
         aria-labelledby={`${id}-key`}
         value={filter.key || null}
         options={keyOptions}
         onChange={(selection) => changeRow(row, { key: selection.value })}
-        placeholder="Tag key"
+        placeholder={`${label} key`}
         width="auto"
         minWidth={20}
         maxWidth={60}
         createCustomValue
         isClearable={false}
       />
-      <HiddenLabel id={`${id}-operator`}>Tag operator</HiddenLabel>
+      <HiddenLabel id={`${id}-operator`}>{`${label} operator`}</HiddenLabel>
       <Combobox
         aria-labelledby={`${id}-operator`}
         value={filter.operator}
-        options={OPERATOR_OPTIONS}
-        onChange={(selection) => changeRow(row, { operator: selection.value as TagFilterOperator })}
+        options={isLog ? LOG_OPERATOR_OPTIONS : OPERATOR_OPTIONS}
+        onChange={(selection) => {
+          const operator = selection.value as TagFilterOperator;
+          // A regex takes one pattern, and a pattern is not a value of the other operators.
+          const values = isRegexOperator(operator)
+            ? filter.values.slice(0, 1)
+            : isRegexOperator(filter.operator)
+            ? []
+            : undefined;
+          changeRow(row, { operator, ...(values && { values }) });
+        }}
         width={8}
         isClearable={false}
       />
-      <MultiCombobox
-        value={filter.values}
-        options={valueOptions}
-        onChange={(selected) => changeRow(row, { values: selected.map((s) => s.value) })}
-        placeholder="Tag values"
-        disabled={!filter.key}
-        width="auto"
-        minWidth={30}
-        maxWidth={100}
-        createCustomValue
-      />
-      <IconButton name="times" tooltip="Remove tag filter" onClick={() => removeRow(row)} />
+      {isRegexOperator(filter.operator) ? (
+        <CommitInput
+          value={filter.values[0] ?? ''}
+          onCommit={(pattern) => changeRow(row, { values: pattern ? [pattern] : [] })}
+          placeholder="Regex pattern"
+          aria-label={`${label} value pattern`}
+          disabled={!filter.key}
+          width={30}
+        />
+      ) : (
+        <MultiCombobox
+          value={filter.values}
+          options={valueOptions}
+          onChange={(selected) => changeRow(row, { values: selected.map((s) => s.value) })}
+          placeholder={`${label} values`}
+          disabled={!filter.key}
+          width="auto"
+          minWidth={30}
+          maxWidth={100}
+          createCustomValue
+        />
+      )}
+      <IconButton name="times" tooltip={`Remove ${label.toLowerCase()} filter`} onClick={() => removeRow(row)} />
       {children}
     </Stack>
   );
@@ -83,7 +107,9 @@ const LABEL_WIDTH = 15;
 
 function TagFilterRows({ filters, model }: { filters: TagFilter[]; model: TagFilterModel }) {
   const styles = useStyles2(getStyles);
-  const addButton = <IconButton name="plus" tooltip="Add tag filter" onClick={model.addRow} />;
+  const addButton = (
+    <IconButton name="plus" tooltip={model.isLog ? 'Add arg filter' : 'Add tag filter'} onClick={model.addRow} />
+  );
   return (
     <Stack gap={1} direction="column" data-testid="tag-filter-rows">
       {filters.length === 0 ? (
@@ -119,7 +145,7 @@ export function TagSection({ filters, model }: { filters: TagFilter[]; model: Ta
           onClick={() => setOpen(true)}
         >
           <Icon name="angle-right" />
-          Tags
+          {model.isLog ? 'Args' : 'Tags'}
         </InlineLabel>
         <span className={summary ? styles.summary : styles.hint}>{summary || 'Filter by'}</span>
       </Stack>
@@ -131,7 +157,7 @@ export function TagSection({ filters, model }: { filters: TagFilter[]; model: Ta
         as={ToggleButton}
         width={LABEL_WIDTH}
         className={styles.toggle}
-        tooltip="Keep series whose tags match every row"
+        tooltip={model.isLog ? 'Keep log lines whose args match every row' : 'Keep series whose tags match every row'}
         aria-expanded
         onClick={() => setOpen(false)}
       >

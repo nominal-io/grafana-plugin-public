@@ -2,7 +2,9 @@ package plugin
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
@@ -109,6 +111,9 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 			Input:   computeapi1.NewLogSeriesFromSelectLogs(selectSeries),
 			TagKeys: noTagKeys,
 		})
+		if operator := logFilterOperator(qm); operator != nil {
+			logSeries = computeapi1.NewLogSeriesFromFilter(computeapi1.LogFilterSeries{Input: logSeries, Operator: *operator})
+		}
 		series := computeapi1.NewSeriesFromLog(logSeries)
 
 		pageRange, cursor := logPageRange(timeRange, qm)
@@ -217,6 +222,50 @@ func tagFilterPredicates(filters []TagFilter) []computeapi.TagPredicate {
 		}
 	}
 	return predicates
+}
+
+// logFilterOperator ANDs the tag rows and the message search into one operator, or
+// returns nil when there is nothing to filter. The server rejects an empty and, and
+// a single child needs no wrapper.
+func logFilterOperator(qm NominalQueryModel) *computeapi.LogFilterOperator {
+	var children []computeapi.LogFilterOperator
+	for _, f := range qm.TagFilters {
+		// An empty character class matches nothing, so a `=` row with no values matches no line.
+		regex := `[^\s\S]`
+		switch {
+		case f.Operator == tagOpRegex || f.Operator == tagOpNotRegex:
+			regex = f.Values[0]
+		case len(f.Values) > 0:
+			quoted := make([]string, len(f.Values))
+			for i, v := range f.Values {
+				quoted[i] = regexp.QuoteMeta(v)
+			}
+			regex = "^(?:" + strings.Join(quoted, "|") + ")$"
+		}
+		child := computeapi.NewLogFilterOperatorFromArg(computeapi.LogArgFilterOperator{
+			Key:      computeapi.NewStringConstantFromLiteral(f.Key),
+			Operator: computeapi.LogRegexFilterOperator{Regex: regex},
+		})
+		if f.Operator == tagOpNotIn || f.Operator == tagOpNotRegex {
+			child = computeapi.NewLogFilterOperatorFromNot(child)
+		}
+		children = append(children, child)
+	}
+	if qm.LogSearch != "" {
+		if qm.LogSearchMode == logSearchRegex {
+			children = append(children, computeapi.NewLogFilterOperatorFromRegexFilter(computeapi.LogRegexFilterOperator{Regex: qm.LogSearch}))
+		} else {
+			children = append(children, computeapi.NewLogFilterOperatorFromExactMatchCaseInsensitiveFilter(computeapi.LogExactMatchCaseInsensitiveFilter{Token: qm.LogSearch}))
+		}
+	}
+	switch len(children) {
+	case 0:
+		return nil
+	case 1:
+		return &children[0]
+	}
+	and := computeapi.NewLogFilterOperatorFromAnd(children)
+	return &and
 }
 
 // andAll right-folds predicates into nested binary TagAnd nodes.

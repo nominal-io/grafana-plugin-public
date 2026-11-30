@@ -1,6 +1,6 @@
 // eslint-disable-next-line @typescript-eslint/no-deprecated
 import { renderHook } from '@testing-library/react';
-import { dateTime, type TimeRange } from '@grafana/data';
+import { createDataFrame, dateTime, DataFrameType, FieldType, type TimeRange } from '@grafana/data';
 import type { NominalQuery, TagFilter } from '../../types';
 import { fetchTagKeys, fetchTagValues } from '../../utils/api';
 import type { SourceMode } from './queryBuilderTypes';
@@ -265,5 +265,64 @@ describe('useTagFilters', () => {
     expect(result.current.tagFilters).toMatchObject({ loadKeys, loadValues });
     rerender(edit);
     expect(result.current.tagFilters.loadKeys).not.toBe(loadKeys);
+  });
+
+  describe('on a log channel', () => {
+    const logFrame = (refId: string, labels: object[]) =>
+      createDataFrame({
+        refId,
+        meta: { type: DataFrameType.LogLines },
+        fields: [{ name: 'labels', type: FieldType.other, values: labels }],
+      });
+    const series = [
+      logFrame('A', [{ site: 'old' }]),
+      logFrame('B', [{ site: 'other' }]),
+      logFrame('A', [
+        { site: 'north', tier: 'web', 'nominal.channel': 'c', ASSET_RID: 'r' },
+        { site: 'south' },
+        { site: 'north' },
+      ]),
+    ];
+    it('suggests keys and values from the last frame of the query without calling the tag routes', async () => {
+      const model = setup({
+        rows: [
+          { key: 'site', operator: '=~', values: [] },
+          { key: 'x', operator: '=', values: [] },
+        ],
+        isLog: true,
+        series,
+      });
+      expect((await model.loadKeys('', 1)).map((o) => o.value)).toEqual(['tier', '$unit']);
+      expect((await model.loadKeys('', 0)).map((o) => o.value)).toEqual(['site', 'tier', '$unit']);
+      expect((await model.loadValues('', 0)).map((o) => o.value)).toEqual(['north', 'south', '$unit']);
+      expect((await model.loadValues('so', 0)).map((o) => o.value)).toEqual(['south']);
+      expect(mockFetchTagKeys).not.toHaveBeenCalled();
+      expect(mockFetchTagValues).not.toHaveBeenCalled();
+    });
+
+    it('keeps values from earlier frames until the channel changes', async () => {
+      const log = { rows: [{ key: 'site', operator: '=' as const, values: ['north'] }], isLog: true };
+      const { result, rerender } = render({ ...log, series });
+      const values = async () => (await result.current.loadValues('', 0)).map((o) => o.value);
+      rerender({ ...log, series: [logFrame('A', [{ site: 'north' }])] });
+      expect(await values()).toEqual(['north', 'south', '$unit']);
+
+      rerender({ ...log, series: [logFrame('A', [{ site: 'east' }])], channel: 'other' });
+      expect(await values()).toEqual(['east', '$unit']);
+    });
+
+    it('keeps at most 10000 values per key, dropping the oldest not in the last frame', async () => {
+      const log = { rows: [{ key: 'id', operator: '=' as const, values: [] }], isLog: true };
+      const ids = (n: number) => Array.from({ length: 1000 }, (_, i) => ({ id: `${n}-${i}` }));
+      const page = (n: number) => [logFrame('A', [{ id: 'steady' }, ...ids(n)])];
+      const { result, rerender } = render({ ...log, series: page(0) });
+      for (let n = 1; n <= 10; n++) {
+        rerender({ ...log, series: page(n) });
+      }
+      const values = (await result.current.loadValues('', 0)).map((o) => o.value);
+      expect(values).toHaveLength(10001);
+      expect(values).not.toContain('0-999');
+      expect(values).toEqual(expect.arrayContaining(['steady', '1-1', '10-999']));
+    });
   });
 });
