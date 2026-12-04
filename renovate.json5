@@ -59,14 +59,15 @@
       rangeStrategy: "bump"
     },
     {
-      // Group other Go dependency updates. nominal-api-protos-go and
-      // conjure-go-runtime keep their own PRs.
+      // Group other Go dependency updates. nominal-api-protos-go,
+      // conjure-go-runtime and grafana-plugin-sdk-go keep their own PRs.
       matchManagers: ["gomod"],
       matchUpdateTypes: ["minor", "patch", "digest"],
       matchPackageNames: [
         "!github.com/nominal-io/nominal-api-go",
         "!github.com/nominal-io/nominal-api-protos-go",
-        "!github.com/palantir/conjure-go-runtime/v2"
+        "!github.com/palantir/conjure-go-runtime/v2",
+        "!github.com/grafana/grafana-plugin-sdk-go"
       ],
       groupName: "go dependencies (non-major)",
       groupSlug: "go-non-major"
