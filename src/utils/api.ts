@@ -183,11 +183,15 @@ export interface Dataset {
  */
 export const searchDatasets = async (
   datasourceUrl: string,
-  searchText: string
+  searchText: string,
+  maxResults?: number,
+  requestId?: string
 ): Promise<{ datasets: Dataset[]; truncated: boolean; partial: boolean }> => {
-  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.datasets}`, {
-    searchText: searchText || '',
-  });
+  const response = await getBackendSrv().post(
+    `${datasourceUrl}/${resourceRoutes.datasets}`,
+    { searchText: searchText || '', maxResults },
+    { requestId }
+  );
   return response ?? { datasets: [], truncated: false, partial: false };
 };
 

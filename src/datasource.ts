@@ -19,6 +19,8 @@ import { sqlInterpolateVariable } from './utils/sqlInterpolation';
 import { NominalVariableSupport } from './variables';
 import { AnnotationEditor } from './components/AnnotationEditor';
 import resourceRoutes from './resourceRoutes.json';
+import { badRequestMessage, searchDatasets } from './utils/api';
+import { ridValueCount } from './utils/rid';
 
 const SIGN_IN_REDIRECT_KEY = 'nominal-sign-in-redirect';
 
@@ -250,6 +252,13 @@ function withTemplateSources(query: NominalQuery): PageQuery {
   const assetRid = source(query.assetRid);
   const datasetRid = source(query.datasetRid);
   return assetRid || datasetRid ? { ...query, templateSources: { assetRid, datasetRid } } : query;
+}
+
+function assertOneRid(fn: string, rid: string) {
+  const count = ridValueCount(rid);
+  if (count > 1) {
+    throw new Error(`${fn}() needs one asset or dataset, but its variable has ${count} values.`);
+  }
 }
 
 export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataSourceOptions> {
@@ -519,18 +528,20 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
    * Supports query types:
    * - "assets", "assets()", or empty: Returns all assets with text=title, value=rid
    * - "assets(<search>)" or "assets:<search>": Returns assets matching search text
+   * - "datasets", "datasets()", "datasets(<search>)" or "datasets:<search>": Returns datasets; the text is the name, with the RID added when names collide, and the value is the RID
    * - "channels(<assetRid>)": Returns all channels for a specific asset
    * - "channels(<assetRid>, <dataScopeName>)": Returns channels filtered to a specific datascope
    * - "channels(<assetRid>, <dataScopeName>, $__searchFilter)": Returns channels matching the typed search text
    * - "channels(<assetRid>, $__searchFilter)": Searches channels across all datascopes
+   * - "channels(<datasetRid>)": Returns all channels for a specific dataset
    * - "datascopes(<assetRid>)": Returns datascopes for a specific asset
+   * - "datascopes(<datasetRid>)": Returns an empty list
    */
   async metricFindQuery(
     query: string,
     options?: { scopedVars?: ScopedVars; requestId?: string }
   ): Promise<MetricFindValue[]> {
     const trimmedQuery = (query || '').trim();
-    const lowerQuery = trimmedQuery.toLowerCase();
     const { scopedVars = {}, requestId } = options ?? {};
 
     const channelsMatch = trimmedQuery.match(/^channels\(([^)]*)\)$/i);
@@ -560,21 +571,17 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       return this.fetchDatascopeVariables(assetRid);
     }
 
-    // Handle assets query: assets, assets(), assets(<search>), assets:<search>, or empty
-    let rawAssetSearch = trimmedQuery.match(/^assets\(([^)]*)\)$/i)?.[1];
-    if (!lowerQuery || lowerQuery === 'assets') {
-      rawAssetSearch = '';
-    } else if (lowerQuery.startsWith('assets:')) {
-      rawAssetSearch = trimmedQuery.slice(7);
-    }
-    // Not an assets query either: unknown query types have no options.
-    if (rawAssetSearch === undefined) {
+    // assets, assets(), assets(<search>), assets:<search>, or empty; the same for datasets.
+    const catalogMatch = trimmedQuery.match(/^(assets|datasets)(?:\(([^)]*)\)|:(.*))?$/i);
+    if (trimmedQuery && !catalogMatch) {
       return [];
     }
-
-    const searchText = interpolateCatalogSearch(rawAssetSearch.trim(), scopedVars);
-    return searchText === undefined
-      ? []
+    const searchText = interpolateCatalogSearch((catalogMatch?.[2] ?? catalogMatch?.[3] ?? '').trim(), scopedVars);
+    if (searchText === undefined) {
+      return [];
+    }
+    return catalogMatch?.[1].toLowerCase() === 'datasets'
+      ? this.fetchDatasetVariables(searchText, requestId)
       : this.postSearchVariable('asset', { searchText, maxResults: 500 }, requestId);
   }
 
@@ -613,11 +620,34 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     return this.validateMetricFindResponse(response, entity);
   }
 
+  private async fetchDatasetVariables(searchText: string, requestId?: string): Promise<MetricFindValue[]> {
+    let result: Awaited<ReturnType<typeof searchDatasets>>;
+    try {
+      result = await searchDatasets(this.url, searchText, 500, requestId);
+    } catch (error) {
+      throw isCancelled(error)
+        ? error
+        : new Error(badRequestMessage(error, 'Unable to load Nominal datasets for the variable query.'));
+    }
+    // A list cut short by a failed page can drop the saved value, so fail and let Grafana keep it.
+    if (result.partial) {
+      throw new Error('Unable to load all Nominal datasets for the variable query.');
+    }
+    const counts = new Map<string, number>();
+    result.datasets.forEach(({ name }) => counts.set(name, (counts.get(name) ?? 0) + 1));
+    // Dropdown options show only their text, so datasets that share a name also show their RID.
+    return result.datasets.map(({ name, rid }) => ({
+      text: counts.get(name)! > 1 ? `${name} (${rid})` : name,
+      value: rid,
+    }));
+  }
+
   private async fetchDatascopeVariables(assetRid: string): Promise<MetricFindValue[]> {
     // If asset RID contains unresolved variable, return empty
     if (!assetRid || assetRid.includes('$')) {
       return [];
     }
+    assertOneRid('datascopes', assetRid);
 
     let response: unknown;
     try {
@@ -647,6 +677,7 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     if (dataScopeName && dataScopeName.includes('$')) {
       return [];
     }
+    assertOneRid('channels', assetRid);
 
     return this.postSearchVariable('channel', { assetRid, dataScopeName, searchText }, requestId);
   }
