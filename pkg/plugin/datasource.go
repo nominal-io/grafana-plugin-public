@@ -232,6 +232,11 @@ func (d *Datasource) QueryData(ctx context.Context, req *backend.QueryDataReques
 
 	execution := newNominalQueryExecution(d, config)
 	execution.fromAlert = req.Headers[backend.FromAlertHeaderName] == "true"
+	var version string
+	if ua := req.PluginContext.UserAgent; ua != nil {
+		version = ua.GrafanaVersion()
+	}
+	execution.nulls = nullabilityFor(version, execution.fromAlert || req.GetHTTPHeader(fromExpressionHeader) == "true")
 	return execution.Execute(ctx, req.Queries), nil
 }
 

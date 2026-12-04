@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/useragent"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/nominal-io/nominal-api-go/api/rids"
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
@@ -953,12 +954,8 @@ func TestBatchQueryWithExtraResultsIgnoresExtras(t *testing.T) {
 		if len(response.Frames) != 1 {
 			t.Fatalf("expected 1 frame for %s, got %d", q.RefID, len(response.Frames))
 		}
-		v, ok := response.Frames[0].Fields[1].At(0).(*float64)
-		if !ok || v == nil {
+		if v := response.Frames[0].Fields[1].At(0); v != expectedFirst[q.RefID] {
 			t.Fatalf("expected %s first value %v, got %v", q.RefID, expectedFirst[q.RefID], v)
-		}
-		if *v != expectedFirst[q.RefID] {
-			t.Fatalf("expected %s first value %v, got %v", q.RefID, expectedFirst[q.RefID], *v)
 		}
 	}
 }
@@ -1350,6 +1347,12 @@ func TestBatchQueryOmitsMissingNumericBuckets(t *testing.T) {
 			t.Errorf("mean timestamp %d = %d, want %d", i, got, want)
 		}
 	}
+	if mean.Fields[1].Type() != data.FieldTypeNullableFloat64 {
+		t.Errorf("mean value type = %s, want nullable float64 for a series with NaN", mean.Fields[1].Type())
+	}
+	if count.Fields[1].Type() != data.FieldTypeFloat64 {
+		t.Errorf("count value type = %s, want float64 once missing buckets are dropped", count.Fields[1].Type())
+	}
 	if got := mean.Fields[1].At(0).(*float64); got == nil || *got != 99 {
 		t.Errorf("mean first value = %v, want 99", got)
 	}
@@ -1359,7 +1362,7 @@ func TestBatchQueryOmitsMissingNumericBuckets(t *testing.T) {
 	if count.Name != "temp (count)" || count.Rows() != 3 {
 		t.Fatalf("count: got %q with %d rows, want all three rows", count.Name, count.Rows())
 	}
-	if got := count.Fields[1].At(1).(*float64); got == nil || *got != 0 {
+	if got := count.Fields[1].At(1).(float64); got != 0 {
 		t.Errorf("count middle value = %v, want zero", got)
 	}
 	if got := count.Fields[0].At(1).(time.Time).UnixNano(); got != timestamps[1] {
@@ -1601,6 +1604,58 @@ func TestQueryDataFiltersToRangeOnlyForAlerts(t *testing.T) {
 			}
 			if got := strings.Contains(string(mustMarshal(mockService.lastBatchRequest)), `"timeRangeFilter"`); got != fromAlert {
 				t.Errorf("request has a time range filter: %v, want %v", got, fromAlert)
+			}
+		})
+	}
+}
+
+func TestQueryDataNullabilityFollowsGrafanaRequest(t *testing.T) {
+	from := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	timestamps := []int64{from.Add(time.Second).UnixNano(), from.Add(2 * time.Second).UnixNano()}
+	result := computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(computeapi.ArrowPlot{ArrowBinary: createTestArrowBucketedNumeric(timestamps, []float64{1, 2}, nil)})
+	mockService := &mockComputeService{}
+	mockService.batchComputeResponse.Results = []computeapi.ComputeWithUnitsResult{{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(result)}}
+	ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mockService})
+	qm := NominalQueryModel{AssetRid: "ri.nominal.asset.1", Channel: "temp", DataScopeName: "ds1", ChannelDataType: ChannelDataTypeNumeric}
+	query := backend.DataQuery{RefID: "A", JSON: mustMarshal(qm), TimeRange: backend.TimeRange{From: from, To: from.Add(time.Minute)}, MaxDataPoints: 10000}
+
+	for _, tc := range []struct {
+		name         string
+		version      string
+		fromAlert    bool
+		fromExpr     bool
+		wantNullable bool
+	}{
+		{"dashboard", "12.4.15", false, false, false},
+		{"alerting", "12.4.15", true, false, true},
+		{"expression", "12.4.15", false, true, true},
+		{"expression on a 13.4 build", "13.4.0-43210257101", false, true, true},
+		{"alerting on 13.4", "13.4.0", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newQueryRequest([]backend.DataQuery{query})
+			ua, err := useragent.New(tc.version, "linux", "amd64")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.PluginContext.UserAgent = ua
+			req.Headers = map[string]string{}
+			if tc.fromAlert {
+				req.Headers[backend.FromAlertHeaderName] = "true"
+			}
+			if tc.fromExpr {
+				req.SetHTTPHeader(fromExpressionHeader, "true")
+			}
+			resp, err := ds.QueryData(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := resp.Responses["A"]
+			if a.Error != nil || len(a.Frames) != 1 {
+				t.Fatalf("got %d frames and error %v, want 1 frame", len(a.Frames), a.Error)
+			}
+			if got := a.Frames[0].Fields[1].Nullable(); got != tc.wantNullable {
+				t.Errorf("value field nullable = %v, want %v", got, tc.wantNullable)
 			}
 		})
 	}
