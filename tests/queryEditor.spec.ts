@@ -46,6 +46,12 @@ async function getQueryEditorRow(panelEditPage: any, page: any) {
     return builtInRow;
   }
 
+  // Grafana 13.4 stacks query editors as regions named after the query.
+  const stackedRow = page.getByRole('region', { name: /^query A,/ });
+  if (await stackedRow.isVisible().catch(() => false)) {
+    return stackedRow;
+  }
+
   return page
     .locator('div')
     .filter({ has: page.getByRole('button', { name: /^A$/ }) })
