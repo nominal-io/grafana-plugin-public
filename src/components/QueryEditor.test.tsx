@@ -5,10 +5,15 @@ import { CoreApp, dateTime, makeTimeRange, type TimeRange } from '@grafana/data'
 import { QueryEditor } from './QueryEditor';
 import { NominalQuery } from '../types';
 import { DataSource } from '../datasource';
+import { formatRunLabel } from '../utils/api';
 
 const DATASOURCE_URL = '/api/datasources/uid/test/resources';
 const ASSET_RID = 'ri.scout.main.asset.abc123';
 const LOG_DS_RID = 'ri.logset.main.log-set.xyz';
+const ASSET_B_RID = 'ri.scout.main.asset.bbb';
+const RUN_ONE_RID = 'ri.scout.main.run.one';
+const RUN_TWO_RID = 'ri.scout.main.run.two';
+const RUN_OTHER_RID = 'ri.scout.main.run.other';
 
 const ASSET = {
   rid: ASSET_RID,
@@ -25,6 +30,7 @@ const ASSET = {
 // Component tests install a URL-routing implementation in their describe block.
 const post = jest.fn();
 const publish = jest.fn();
+const partial = jest.fn();
 const mockComboboxProps = jest.fn();
 const mockMultiComboboxProps = jest.fn();
 const lastAggregationProps = () =>
@@ -121,8 +127,12 @@ jest.mock('@grafana/runtime', () => ({
   DataSourceWithBackend: class {},
   getBackendSrv: jest.fn(() => ({ post })),
   getAppEvents: jest.fn(() => ({ publish })),
+  locationService: { partial: (...args: unknown[]) => partial(...args) },
   getTemplateSrv: jest.fn(() => ({
-    getVariables: () => [{ name: 'dsvar', label: 'Dataset var' }],
+    getVariables: () => [
+      { name: 'dsvar', label: 'Dataset var' },
+      { name: 'allruns', current: { value: ['$__all'] } },
+    ],
     replace: (v: string, scopedVars?: Record<string, { value: string }>) => {
       const scoped = scopedVars?.[v.replace(/^\$/, '')];
       if (scoped) {
@@ -133,6 +143,9 @@ jest.mock('@grafana/runtime', () => ({
       }
       if (v === '$asset') {
         return ASSET_RID;
+      }
+      if (v === '$run') {
+        return RUN_ONE_RID;
       }
       if (v === '$scope') {
         return 'default';
@@ -651,7 +664,7 @@ describe('channel data type inference effect', () => {
     expect(dataScopeInput).toHaveAttribute('data-id', 'nominal-query-data-scope-picker');
     expect(assetInput).toHaveAttribute('data-create-custom-value', 'true');
     expect(dataScopeInput).toHaveAttribute('data-create-custom-value', 'true');
-    expect(assetInput).toHaveAttribute('data-clearable', 'false');
+    expect(assetInput).toHaveAttribute('data-clearable', 'true');
     expect(dataScopeInput).toHaveAttribute('data-clearable', 'false');
   });
 
@@ -1055,6 +1068,9 @@ describe('dataset source', () => {
       if (url.endsWith('/channels')) {
         return { channels: [{ name: 'temp', dataType: channelTypeByRid[body.dataSourceRids[0]] ?? 'numeric' }] };
       }
+      if (url.endsWith('/runs') || url.endsWith('/runs-by-rid')) {
+        return [{ rid: RUN_ONE_RID, title: 'Run One', runNumber: 1, startMs: 0, assetRids: [ASSET_RID] }];
+      }
       return {};
     });
   });
@@ -1086,7 +1102,7 @@ describe('dataset source', () => {
     fireEvent.click(screen.getByRole('radio', { name: 'Dataset' }));
     expect(screen.getByTestId('dataset-combobox')).toBeInTheDocument();
     expect(screen.queryByTestId('channel-combobox')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('radio', { name: 'Asset' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Asset | Run' }));
     await settleEffects();
     expect(screen.getByTestId('asset-combobox')).toHaveValue('Test Asset');
     expect(onChange).not.toHaveBeenCalled();
@@ -1112,7 +1128,7 @@ describe('dataset source', () => {
     expect(lastWrite(onChange)).not.toHaveProperty('dataScopeName');
 
     // Back on Asset, the asset's only data scope is filled in.
-    fireEvent.click(screen.getByRole('radio', { name: 'Asset' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Asset | Run' }));
     await settleEffects();
     expect(lastWrite(onChange)).toMatchObject({ assetRid: ASSET_RID, dataScopeName: 'default' });
   });
@@ -1143,7 +1159,7 @@ describe('dataset source', () => {
 
     const writes = onChange.mock.calls.length;
     const channelRequests = requestsTo('channels').length;
-    fireEvent.click(screen.getByRole('radio', { name: 'Asset' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Asset | Run' }));
     await settleEffects();
     expect(onChange).toHaveBeenCalledTimes(writes);
     expect(requestsTo('channels')).toHaveLength(channelRequests);
@@ -1166,16 +1182,17 @@ describe('dataset source', () => {
     // Explore loading another query from history while the editor stays mounted.
     rerender(editor({ ...assetQuery, assetRid: 'ri.scout.main.asset.other' }));
     await settleEffects();
-    expect(screen.getByRole('radio', { name: 'Asset' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Asset | Run' })).toBeChecked();
     expect(screen.getByTestId('asset-combobox')).toBeInTheDocument();
     rerender(editor(assetQuery));
     await settleEffects();
-    expect(screen.getByRole('radio', { name: 'Asset' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Asset | Run' })).toBeChecked();
   });
 
   it.each([
     ['a dataset on an asset query', assetQuery, 'Dataset', 'dataset', DATASET_A, ['assetRid', 'dataScopeName']],
-    ['an asset on a dataset query', datasetQuery, 'Asset', 'asset', ASSET_RID, ['datasetRid']],
+    ['an asset on a dataset query', datasetQuery, 'Asset | Run', 'asset', ASSET_RID, ['datasetRid']],
+    ['a run on a dataset query', datasetQuery, 'Asset | Run', 'run', RUN_ONE_RID, ['datasetRid']],
   ] as const)(
     'clears the other source in the alert rule editor when picking %s',
     async (_, initial, radio, field, rid, cleared) => {
@@ -1187,12 +1204,13 @@ describe('dataset source', () => {
       for (const key of cleared) {
         expect(current[key]).toBeUndefined();
       }
+      expect(screen.getByRole('radio', { name: radio })).toBeChecked();
     }
   );
 
   // An alert rule made from a panel holds the panel's variable names next to the RIDs they resolved to.
   it.each([
-    ['an asset on a $dataset query', { ...datasetQuery, templateSources: { datasetRid: '$dataset' } }, 'Asset', 'asset', ASSET_RID],
+    ['an asset on a $dataset query', { ...datasetQuery, templateSources: { datasetRid: '$dataset' } }, 'Asset | Run', 'asset', ASSET_RID],
     ['a dataset on an $asset query', { ...assetQuery, templateSources: { assetRid: '$asset' } }, 'Dataset', 'dataset', DATASET_A],
   ] as const)('drops the panel variable names in the alert rule editor when picking %s', async (_, initial, radio, field, rid) => {
     render(<Host initial={initial as NominalQuery} app={CoreApp.UnifiedAlerting} merge />);
@@ -1204,7 +1222,7 @@ describe('dataset source', () => {
 
   it('opens an asset query in Asset mode, even with an empty datasetRid', async () => {
     await renderEditor({ ...assetQuery, datasetRid: '' });
-    expect(screen.getByRole('radio', { name: 'Asset' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Asset | Run' })).toBeChecked();
     expect(screen.getByTestId('asset-combobox')).toHaveValue('Test Asset');
     expect(screen.getByTestId('data-scope-combobox')).toBeInTheDocument();
     expect(screen.queryByTestId('dataset-combobox')).not.toBeInTheDocument();
@@ -1244,7 +1262,7 @@ describe('dataset source', () => {
   );
 
   it.each([
-    ['dataset', datasetQuery, ASSET_RID, 'Not a dataset RID', DATASET_B, 'Asset'],
+    ['dataset', datasetQuery, ASSET_RID, 'Not a dataset RID', DATASET_B, 'Asset | Run'],
     ['asset', assetQuery, DATASET_A, 'Not an asset RID', ASSET_RID, 'Dataset'],
   ] as const)(
     'keeps the %s for a typed RID of the other type until a valid pick or a source switch',
@@ -1263,7 +1281,7 @@ describe('dataset source', () => {
       // eslint-disable-next-line @typescript-eslint/no-deprecated
       act(() => screen.getByRole('radio', { name: otherSource }).click());
       // eslint-disable-next-line @typescript-eslint/no-deprecated
-      act(() => screen.getByRole('radio', { name: field === 'dataset' ? 'Dataset' : 'Asset' }).click());
+      act(() => screen.getByRole('radio', { name: field === 'dataset' ? 'Dataset' : 'Asset | Run' }).click());
       expect(screen.queryByText(message)).not.toBeInTheDocument();
     }
   );
@@ -1433,8 +1451,9 @@ describe('dataset source', () => {
   });
 
   it.each([
-    ['dataset', 'Asset'],
+    ['dataset', 'Asset | Run'],
     ['asset', 'Dataset'],
+    ['run', 'Dataset'],
   ])('does not alert for a %s search that fails after a switch to %s', async (picker, other) => {
     await renderEditor(picker === 'dataset' ? datasetQuery : assetQuery);
     let rejectSearch!: (error: Error) => void;
@@ -1526,5 +1545,333 @@ describe('dataset source', () => {
     await renderEditor({ ...assetQuery, dataScopeName: '$scope' });
     await loadOptions('channel-combobox', '');
     expect(requestsTo('channels').at(-1)![1]).toMatchObject({ dataSourceRids: [DATASET_B] });
+  });
+});
+
+describe('run field', () => {
+  const ASSET_B = { ...ASSET, rid: ASSET_B_RID, title: 'Asset B' };
+  const startMs = Date.UTC(2026, 10, 3, 14, 2);
+  const run = (rid: string, title: string, assetRids: string[], endMs?: number) => ({
+    rid,
+    title,
+    runNumber: 1,
+    startMs,
+    endMs,
+    assetRids,
+  });
+  const RUNS = [
+    run(RUN_ONE_RID, 'Run One', [ASSET_RID]),
+    run(RUN_TWO_RID, 'Run Two', [ASSET_RID, ASSET_B_RID], startMs + 60000),
+    run(RUN_OTHER_RID, 'Run Other', [ASSET_B_RID]),
+  ];
+  const base = { refId: 'A', queryType: 'compute' } as const;
+  const clear = async (testId: string) => {
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    act(() => latestComboboxProps(testId)!.onChange(null));
+    await settleEffects();
+  };
+
+  beforeEach(() => {
+    post.mockImplementation(async (url: string, body: any) => {
+      if (url.endsWith('/assets-by-rid')) {
+        return Object.fromEntries([ASSET, ASSET_B].filter((a) => body.includes(a.rid)).map((a) => [a.rid, a]));
+      }
+      if (url.endsWith('/search-assets')) {
+        return { results: [ASSET, ASSET_B] };
+      }
+      if (url.endsWith('/runs-by-rid')) {
+        return RUNS.filter((r) => body.rids.includes(r.rid));
+      }
+      if (url.endsWith('/runs')) {
+        return RUNS.filter((r) => !body.assetRids || body.assetRids.some((rid: string) => r.assetRids.includes(rid)));
+      }
+      return { channels: [{ name: 'temp', dataType: 'numeric' }] };
+    });
+  });
+
+  it('narrows the Run menu to the asset and saves both RIDs, whichever is picked first', async () => {
+    const onChange = await renderEditor({ ...base, assetRid: ASSET_RID });
+    const options = (await loadOptions('run-combobox', '')) as Array<{ value: string }>;
+    expect(options.map((o) => o.value)).toEqual([RUN_ONE_RID, RUN_TWO_RID]);
+    expect(requestsTo('runs').at(-1)![1]).toMatchObject({ assetRids: [ASSET_RID] });
+    await pickOption('run-combobox', RUN_ONE_RID);
+    expect(lastWrite(onChange)).toMatchObject({ assetRid: ASSET_RID, runRid: RUN_ONE_RID });
+  });
+
+  it('reads a run alone from its only asset, saving that asset only when it is picked', async () => {
+    const onChange = await renderEditor({ ...base, runRid: RUN_ONE_RID });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByTestId('asset-combobox')).toHaveValue('');
+    expect(screen.getByTestId('asset-combobox')).toHaveAttribute('placeholder', 'From run: Test Asset');
+    expect(screen.getByTestId('data-scope-combobox')).toBeInTheDocument();
+
+    await pickOption('data-scope-combobox', 'default');
+    expect(lastWrite(onChange)).toMatchObject({ runRid: RUN_ONE_RID, dataScopeName: 'default' });
+    expect(lastWrite(onChange)).not.toHaveProperty('assetRid');
+
+    await pickOption('asset-combobox', ASSET_RID);
+    expect(lastWrite(onChange)).toMatchObject({ runRid: RUN_ONE_RID, assetRid: ASSET_RID, dataScopeName: 'default' });
+  });
+
+  it.each([
+    ['clearing the run', async () => clear('run-combobox')],
+    ['switching to a multi-asset run', async () => pickOption('run-combobox', RUN_TWO_RID)],
+  ])('drops the asset the run implied after %s', async (_, change) => {
+    render(<Host initial={{ ...base, runRid: RUN_ONE_RID }} />);
+    await settleEffects();
+    expect(screen.getByText('Data Scopes:')).toBeInTheDocument();
+    await change();
+    expect(screen.queryByText('Data Scopes:')).not.toBeInTheDocument();
+  });
+
+  it('fills the data scope for a run alone picked from an empty query, still without the asset', async () => {
+    const onChange = await renderEditor(base);
+    await pickOption('run-combobox', RUN_ONE_RID);
+    expect(lastWrite(onChange)).toMatchObject({ runRid: RUN_ONE_RID, dataScopeName: 'default' });
+    expect(lastWrite(onChange)).not.toHaveProperty('assetRid');
+  });
+
+  it('asks for one of the assets of a multi-asset run, listing them first, then saves both RIDs', async () => {
+    const onChange = await renderEditor({ ...base, runRid: RUN_TWO_RID });
+    expect(screen.getByText('This run has 2 assets. Pick one.')).toBeInTheDocument();
+    expect(screen.queryByTestId('data-scope-combobox')).not.toBeInTheDocument();
+    const options = (await loadOptions('asset-combobox', '')) as Array<{ value: string; group: string }>;
+    expect(options.map((o) => [o.group, o.value])).toEqual([
+      ['In this run', ASSET_RID],
+      ['In this run', ASSET_B_RID],
+    ]);
+    await pickOption('asset-combobox', ASSET_B_RID);
+    expect(lastWrite(onChange)).toMatchObject({ assetRid: ASSET_B_RID, runRid: RUN_TWO_RID });
+    expect(screen.queryByText('This run has 2 assets. Pick one.')).not.toBeInTheDocument();
+  });
+
+  it("lists a run's assets again after the first request fails for a reason that can pass", async () => {
+    const respond = post.getMockImplementation()!;
+    let failed = false;
+    post.mockImplementation(async (url: string, body: any) => {
+      if (url.endsWith('/assets-by-rid') && !failed) {
+        failed = true;
+        throw { status: 502 };
+      }
+      return respond(url, body);
+    });
+    await renderEditor({ ...base, runRid: RUN_TWO_RID });
+    await loadOptions('asset-combobox', '');
+    const options = (await loadOptions('asset-combobox', '')) as Array<{ group: string }>;
+    expect(options.map((o) => o.group)).toContain('In this run');
+  });
+
+  it('flags an asset that is not in the run and keeps both values', async () => {
+    const onChange = await renderEditor({ ...base, assetRid: ASSET_RID, runRid: RUN_OTHER_RID });
+    expect(screen.getByText('Not a run of the selected asset')).toBeInTheDocument();
+    expect(screen.getByTestId('asset-combobox')).toHaveValue('Test Asset');
+    expect((screen.getByTestId('run-combobox') as HTMLInputElement).value).toMatch(/^Run Other/);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['asset', 'asset-combobox', 'assetRid', 'runRid'],
+    ['run', 'run-combobox', 'runRid', 'assetRid'],
+  ])('clearing the %s removes only its key', async (_, testId, cleared, kept) => {
+    const onChange = await renderEditor({
+      ...base,
+      assetRid: ASSET_RID,
+      runRid: RUN_ONE_RID,
+      dataScopeName: 'default',
+    });
+    await clear(testId);
+    expect(lastWrite(onChange)).not.toHaveProperty(cleared);
+    expect(lastWrite(onChange)).toHaveProperty(kept);
+  });
+
+  it('drops the panel variable names in the alert rule editor when clearing the run', async () => {
+    const initial = {
+      ...base,
+      assetRid: ASSET_RID,
+      runRid: RUN_ONE_RID,
+      dataScopeName: 'default',
+      templateSources: { assetRid: '$asset', runRid: '$run' },
+    } as NominalQuery;
+    render(<Host initial={initial} app={CoreApp.UnifiedAlerting} merge />);
+    await settleEffects();
+    await clear('run-combobox');
+    expect(current.runRid).toBeUndefined();
+    expect((current as { templateSources?: object }).templateSources).toBeUndefined();
+  });
+
+  it('shows a run variable with its run and reports a run that is not found', async () => {
+    await renderEditor({ ...base, runRid: '$run' });
+    expect((screen.getByTestId('run-combobox') as HTMLInputElement).value).toMatch(/^\$run \u2192 Run One/);
+    mockReplaceOverrides['$run'] = 'ri.scout.main.run.missing';
+    await renderEditor({ ...base, runRid: '$run' });
+    expect(screen.getByText('Run not found')).toBeInTheDocument();
+  });
+
+  it('runs the query when the run changes on a complete asset query', async () => {
+    const onRunQuery = jest.fn();
+    const complete = {
+      ...base,
+      assetRid: ASSET_RID,
+      dataScopeName: 'default',
+      channel: 'temp',
+      channelDataType: 'numeric',
+    };
+    render(<Host initial={complete} onRunQuery={onRunQuery} />);
+    await settleEffects();
+    onRunQuery.mockClear();
+    await pickOption('run-combobox', RUN_ONE_RID);
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not rewrite the query when a run variable changes', async () => {
+    const onChange = jest.fn();
+    const query = { ...base, runRid: '$run', dataScopeName: 'default' };
+    const { rerender } = render(editor(query, { onChange }));
+    await settleEffects();
+    mockReplaceOverrides['$run'] = RUN_OTHER_RID;
+    rerender(editor(query, { onChange }));
+    await settleEffects();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('reports a typed value that is not a run RID and keeps the run', async () => {
+    const onChange = await renderEditor({ ...base, runRid: RUN_ONE_RID });
+    onChange.mockClear();
+    await pickOption('run-combobox', ASSET_RID);
+    expect(screen.getByText('Not a run RID')).toBeInTheDocument();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('labels a run variable set to All', async () => {
+    mockReplaceOverrides['$allruns'] = `${RUN_ONE_RID},${RUN_TWO_RID}`;
+    await renderEditor({ ...base, assetRid: ASSET_RID, runRid: '$allruns' });
+    expect(screen.getByTestId('run-combobox')).toHaveValue('$allruns \u2192 All runs');
+  });
+
+  it.each([
+    ['an unexplained failure', new Error('down'), 'Unable to load the run. Pick it again to retry.'],
+    ['a rejected request', { status: 400, data: { error: 'Run lookup rejected' } }, 'Run lookup rejected'],
+  ])('retries a lookup that failed with %s when the run is picked again', async (_, failure, message) => {
+    const route = post.getMockImplementation()!;
+    let lookups = 0;
+    post.mockImplementation(async (url: string, body: any) => {
+      if (url.endsWith('/runs-by-rid') && lookups++ === 0) {
+        throw failure;
+      }
+      return route(url, body);
+    });
+    await renderEditor({ ...base, runRid: RUN_ONE_RID });
+    expect(screen.getByText(message)).toBeInTheDocument();
+    await pickOption('run-combobox', RUN_ONE_RID);
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    expect((screen.getByTestId('run-combobox') as HTMLInputElement).value).toMatch(/^Run One/);
+  });
+
+  it.each([
+    [CoreApp.Dashboard, true],
+    [CoreApp.PanelEditor, true],
+    [CoreApp.Explore, false],
+  ])('shows Snap to run in %s: %s', async (app, shown) => {
+    render(editor({ ...base, runRid: RUN_ONE_RID }, { app }));
+    await settleEffects();
+    expect(!!screen.queryByRole('button', { name: 'Snap to run' })).toBe(shown);
+  });
+
+  it.each([
+    ['neither', {}, true, 'Search runs or paste a RID...'],
+    ['an asset', { assetRid: ASSET_RID }, false, 'Any run'],
+    ['an asset variable', { assetRid: '$asset' }, false, 'Any run'],
+    ['a run', { runRid: RUN_ONE_RID }, false, 'Search runs or paste a RID...'],
+    ['both', { assetRid: ASSET_RID, runRid: RUN_ONE_RID }, false, 'Any run'],
+  ])('with %s picked, shows the source hint: %s', async (_, picked, hint, runPlaceholder) => {
+    await renderEditor({ ...base, ...picked });
+    expect(!!screen.queryByText('Pick an asset, a run, or both.')).toBe(hint);
+    expect(latestComboboxProps('run-combobox')!.placeholder).toBe(runPlaceholder);
+  });
+
+  it("searches tags in the run's part of the asset", async () => {
+    const route = post.getMockImplementation()!;
+    post.mockImplementation(async (url: string, body: any) =>
+      url.endsWith('/tag-keys') ? { values: [] } : route(url, body)
+    );
+    const range = makeTimeRange(dateTime(startMs), dateTime(startMs + 60000));
+    await renderEditor(
+      {
+        ...base,
+        assetRid: ASSET_RID,
+        runRid: '$run',
+        dataScopeName: 'default',
+        channel: 'temp',
+        channelDataType: 'numeric',
+        tagFilters: [{ key: '', operator: '=', values: [] }],
+      },
+      range
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Tags/ }));
+    const keyPicker = mockComboboxProps.mock.calls.filter(([props]) => props.placeholder === 'Tag key').at(-1)![0];
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      await keyPicker.options('');
+    });
+    expect(requestsTo('tag-keys').at(-1)![1].sources).toEqual([
+      { assetRid: ASSET_RID, dataScopeName: 'default', runRid: RUN_ONE_RID },
+    ]);
+  });
+
+  it('reads the one asset of a multi-value asset that is in the run', async () => {
+    mockReplaceOverrides['$asset'] = `{${ASSET_B_RID},${ASSET_RID}}`;
+    const route = post.getMockImplementation()!;
+    post.mockImplementation(async (url: string, body: any) =>
+      url.endsWith('/tag-keys') ? { values: [] } : route(url, body)
+    );
+    const range = makeTimeRange(dateTime(startMs), dateTime(startMs + 60000));
+    await renderEditor(
+      {
+        ...base,
+        assetRid: '$asset',
+        runRid: RUN_ONE_RID,
+        dataScopeName: 'default',
+        channel: 'temp',
+        channelDataType: 'numeric',
+        tagFilters: [{ key: '', operator: '=', values: [] }],
+      },
+      range
+    );
+    expect(screen.queryByText('Has 2 values. Pick one.')).not.toBeInTheDocument();
+    expect(screen.getByTestId('asset-combobox')).toHaveValue('$asset \u2192 Test Asset');
+    await loadOptions('channel-combobox', '');
+    expect(requestsTo('channels').at(-1)![1]).toMatchObject({ dataSourceRids: [LOG_DS_RID] });
+    fireEvent.click(screen.getByRole('button', { name: /Tags/ }));
+    const keyPicker = mockComboboxProps.mock.calls.filter(([props]) => props.placeholder === 'Tag key').at(-1)![0];
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      await keyPicker.options('');
+    });
+    expect(requestsTo('tag-keys').at(-1)![1].sources).toEqual([
+      { assetRid: ASSET_RID, dataScopeName: 'default', runRid: RUN_ONE_RID },
+    ]);
+  });
+
+  it.each([
+    ['several assets', `{${ASSET_RID},ri.scout.main.asset.ccc,${ASSET_B_RID}}`, 'Has 2 values in this run. Pick one.'],
+    [
+      'no asset',
+      '{ri.scout.main.asset.ccc,ri.scout.main.asset.ddd}',
+      `Asset $asset, currently {ri.scout.main.asset.ccc,ri.scout.main.asset.ddd}, is not part of run ${formatRunLabel(
+        RUNS[1]
+      )}.`,
+    ],
+  ])('flags a multi-value asset with %s in a run of two assets', async (_, assets, message) => {
+    mockReplaceOverrides['$asset'] = assets;
+    await renderEditor({ ...base, assetRid: '$asset', runRid: RUN_TWO_RID });
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByTestId('data-scope-combobox')).not.toBeInTheDocument();
+  });
+
+  it('snaps the dashboard to the run window, to now for an open run', async () => {
+    render(editor({ ...base, runRid: RUN_ONE_RID }, { app: CoreApp.Dashboard }));
+    await settleEffects();
+    fireEvent.click(screen.getByRole('button', { name: 'Snap to run' }));
+    expect(partial).toHaveBeenCalledWith({ from: startMs, to: 'now' });
   });
 });

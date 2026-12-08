@@ -21,6 +21,8 @@ export interface NominalQuery extends DataQuery {
   // A query reads from a dataset or an asset, not both. A dataset has no data scope.
   datasetRid?: string;
   assetRid?: string;
+  // Narrows assetRid to one run's window. Alone, it names a run that has one asset.
+  runRid?: string;
   channel?: string;
   dataScopeName?: string;
   channelDataType?: string;
@@ -59,7 +61,10 @@ export interface NominalQuery extends DataQuery {
 export const isDatasetQuery = (q?: Partial<NominalQuery>) => Boolean(q?.datasetRid?.trim());
 
 export const isCompleteComputeQuery = (q?: Partial<NominalQuery>) =>
-  Boolean(q?.channel?.trim() && (isDatasetQuery(q) || (q?.assetRid?.trim() && q?.dataScopeName?.trim())));
+  Boolean(
+    q?.channel?.trim() &&
+      (isDatasetQuery(q) || ((q?.assetRid?.trim() || q?.runRid?.trim()) && q?.dataScopeName?.trim()))
+  );
 
 export const isRegexOperator = (operator: TagFilterOperator) => operator === '=~' || operator === '!~';
 

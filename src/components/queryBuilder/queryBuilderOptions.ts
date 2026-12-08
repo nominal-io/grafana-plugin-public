@@ -6,7 +6,7 @@ import { templateDisplayLabel, type TemplateValueResolution } from './templateRe
 import type { AggregationOption, AssetOption, ChannelOption, DataScopeOption, PickerOption } from './queryBuilderTypes';
 
 /** Inline error for a resolved field value that is not a single RID of the expected type. */
-export function resolvedRidError(resolved: string, expected: 'asset' | 'dataset'): string | undefined {
+export function resolvedRidError(resolved: string, expected: 'asset' | 'dataset' | 'run'): string | undefined {
   const value = resolved.trim();
   if (!value || ridType(value) === expected) {
     return undefined;
@@ -15,7 +15,7 @@ export function resolvedRidError(resolved: string, expected: 'asset' | 'dataset'
   if (count > 1) {
     return `Has ${count} values. Pick one.`;
   }
-  return expected === 'asset' ? 'Not an asset RID' : 'Not a dataset RID';
+  return `Not ${expected === 'asset' ? 'an' : 'a'} ${expected} RID`;
 }
 
 export const NUMERIC_AGG_OPTIONS = [
@@ -34,7 +34,7 @@ export const NUMERIC_AGG_OPTIONS = [
   { label: 'Last', value: AggregationType.LastPoint, group: 'Bucket aggregations' },
 ];
 
-function assetToOption(asset: Asset): AssetOption {
+export function assetToOption(asset: Asset): AssetOption {
   return {
     label: asset.title,
     value: asset.rid,

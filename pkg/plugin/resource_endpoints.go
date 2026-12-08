@@ -303,6 +303,7 @@ type tagSearchSource struct {
 	AssetRid      string `json:"assetRid"`
 	DataScopeName string `json:"dataScopeName"`
 	DatasetRid    string `json:"datasetRid"`
+	RunRid        string `json:"runRid"`
 }
 
 // tagSearchRequest lists the sources to search with one shared channel, filter set and range.
@@ -343,8 +344,8 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 	}
 	empty := tagSearchResponse{Values: []string{}}
 	sources := slices.DeleteFunc(slices.Clone(body.Sources), func(s tagSearchSource) bool {
-		hasSource := s.DatasetRid != "" || (s.AssetRid != "" && s.DataScopeName != "")
-		return !hasSource || hasUnresolvedTemplateVariable(s.AssetRid, s.DataScopeName, s.DatasetRid)
+		hasSource := s.DatasetRid != "" || ((s.AssetRid != "" || s.RunRid != "") && s.DataScopeName != "")
+		return !hasSource || hasUnresolvedTemplateVariable(s.AssetRid, s.DataScopeName, s.DatasetRid, s.RunRid)
 	})
 	if len(sources) == 0 || hasUnresolvedTemplateVariable(body.Channel, body.Key) {
 		return jsonMarshalResponse(sender, http.StatusOK, empty)
@@ -372,7 +373,7 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 	ids := make([]string, 0, len(sources))
 	scopes := make(map[string]computeapi1.Dataset, len(sources))
 	for i, s := range sources {
-		qm := NominalQueryModel{AssetRid: s.AssetRid, DataScopeName: s.DataScopeName, DatasetRid: s.DatasetRid, TagFilters: tagFilters}
+		qm := NominalQueryModel{AssetRid: s.AssetRid, DataScopeName: s.DataScopeName, DatasetRid: s.DatasetRid, RunRid: s.RunRid, TagFilters: tagFilters}
 		// A source whose rows can match no series has no keys or values to list.
 		if qm.tagFiltersContradict() {
 			continue

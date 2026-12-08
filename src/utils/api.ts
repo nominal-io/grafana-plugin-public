@@ -106,17 +106,19 @@ export const createBasicAsset = (rid: string, title: string): Asset => ({
   properties: {},
 });
 
+/** Fetches assets by exact RID, in the order asked. Unknown RIDs are skipped. */
+export const fetchAssetsByRid = async (datasourceUrl: string, rids: string[]): Promise<Asset[]> => {
+  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.assetsByRid}`, rids);
+  return rids.flatMap((rid) => response?.[rid] ?? []);
+};
+
 /** Fetches a single asset by its exact RID, including assets without supported data scopes. */
 export const fetchAnyAssetByRid = async (datasourceUrl: string, rid: string): Promise<Asset | null> => {
   if (!rid || !rid.startsWith('ri.')) {
     return null;
   }
 
-  const response = await getBackendSrv().post(
-    `${datasourceUrl}/${resourceRoutes.assetsByRid}`,
-    [rid]
-  );
-  return response?.[rid] ?? null;
+  return (await fetchAssetsByRid(datasourceUrl, [rid]))[0] ?? null;
 };
 
 /** Searches all assets, including those without supported data scopes. */
@@ -231,6 +233,7 @@ export const formatRunLabel = ({ title, startMs }: RunItem, timeZone?: string): 
 /** Names a source like a query does. */
 export interface TagSource {
   assetRid?: string;
+  runRid?: string;
   dataScopeName?: string;
   datasetRid?: string;
 }

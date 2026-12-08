@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,13 +16,16 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/data/sqlutil"
 	rids "github.com/nominal-io/nominal-api-go/scout/rids/api"
 	"github.com/palantir/pkg/rid"
+	"google.golang.org/grpc/status"
 )
 
 // NominalQueryModel represents a query to the Nominal API
 type NominalQueryModel struct {
-	// A query reads from a dataset or an asset, not both.
+	// A query reads from a dataset, or from an asset or a run, not both. A run narrows its asset to
+	// the run's window; a run alone stands for the asset it has.
 	DatasetRid      string `json:"datasetRid"`
 	AssetRid        string `json:"assetRid"`
+	RunRid          string `json:"runRid,omitempty"`
 	Channel         string `json:"channel"`
 	DataScopeName   string `json:"dataScopeName"`
 	ChannelDataType string `json:"channelDataType"`
@@ -81,6 +85,9 @@ type NominalQueryModel struct {
 	// Range is runtime-only: the query's time range.
 	Range backend.TimeRange `json:"-"`
 
+	// Run is runtime-only: the run RunRid names, set by resolveRun. It is shared with the run cache.
+	Run *runItem `json:"-"`
+
 	// logPageSize is runtime-only: the lines a log page holds when not the default.
 	logPageSize int
 	// skippedAdHoc is runtime-only: a notice for each ad hoc row the query cannot use.
@@ -134,6 +141,7 @@ func (qm NominalQueryModel) datasetTagFilters() []TagFilter {
 type templateSources struct {
 	DatasetRid string `json:"datasetRid,omitempty"`
 	AssetRid   string `json:"assetRid,omitempty"`
+	RunRid     string `json:"runRid,omitempty"`
 }
 
 // templateVariable matches a variable reference that interpolation left in place.
@@ -148,6 +156,24 @@ var ridPrefix = regexp.MustCompile(`ri\\?\.[a-z][a-z0-9-]*\\?\.(?:[a-z0-9][a-z0-
 func ridHasType(value, ridType string) bool {
 	parsed, err := rid.ParseRID(value)
 	return err == nil && parsed.Type == ridType
+}
+
+// multiValueRids splits a multi-value variable's text, in the default `{a,b}` or the regex
+// `(a|b)` format, into its RIDs. It returns nil unless every value is a RID of ridType.
+func multiValueRids(value, ridType string) []string {
+	var values []string
+	switch {
+	case strings.HasPrefix(value, "{") && strings.HasSuffix(value, "}"):
+		values = strings.Split(value[1:len(value)-1], ",")
+	case strings.HasPrefix(value, "(") && strings.HasSuffix(value, ")"):
+		values = strings.Split(strings.ReplaceAll(value[1:len(value)-1], `\.`, "."), "|")
+	}
+	for _, v := range values {
+		if !ridHasType(v, ridType) {
+			return nil
+		}
+	}
+	return values
 }
 
 // unresolvedVariableError names a variable that interpolation left in value.
@@ -268,6 +294,12 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 		return preparedQuery{}, &response
 	}
 
+	if qm.RunRid != "" {
+		if response := e.resolveRun(ctx, &qm); response != nil {
+			return preparedQuery{}, response
+		}
+	}
+
 	savedType := qm.ChannelDataType
 	e.inferChannelMetadata(ctx, &qm)
 	// A dataset variable can switch the source to one where the channel is not a log.
@@ -285,11 +317,30 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 	}
 
 	if qm.hasComputeSource() {
+		missed := false
+		if qm.Run != nil {
+			if qm.ChannelDataType == ChannelDataTypeLog {
+				// A scroll page reads from its line, which can lie outside Grafana's range.
+				q.TimeRange, _ = logPageRange(q.TimeRange, qm)
+			}
+			clipped := qm.Run.clip(q.TimeRange)
+			from, to := clipped.From.UnixMilli(), clipped.To.UnixMilli()
+			missed = from > to
+			// The server reads only the run's points, so an overlap too short to bucket is sent as the
+			// whole range: a range that touches the run, or a run shorter than a millisecond.
+			if from < to {
+				q.TimeRange = clipped
+			}
+		}
 		// Rows that contradict each other match no series, so they get the no-data notice
 		// here instead of a request.
 		if qm.tagFiltersContradict() {
 			response := noMatchResponse(qm)
 			noteSkippedAdHoc(response, qm)
+			return preparedQuery{}, &response
+		}
+		if missed {
+			response := runMissResponse(qm)
 			return preparedQuery{}, &response
 		}
 		qm.Points = resolvePointBudget(qm.ChannelDataType, q.MaxDataPoints)
@@ -298,6 +349,52 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 	}
 
 	return preparedQuery{Query: q, Model: qm, Kind: preparedQueryLegacy}, nil
+}
+
+// resolveRun fetches the query's run and checks it against the asset. A run alone takes the asset
+// of a single-asset run, in memory only.
+func (e *NominalQueryExecution) resolveRun(ctx context.Context, qm *NominalQueryModel) *backend.DataResponse {
+	fail := func(status backend.Status, msg string) *backend.DataResponse {
+		response := backend.ErrDataResponse(status, msg)
+		return &response
+	}
+	run, err := e.datasource.fetchRun(ctx, e.config, qm.RunRid)
+	if err != nil {
+		logErrorWithConjureFields("Failed to fetch run", err, "runRid", qm.RunRid)
+		return fail(grafanaStatus(status.Code(err)), "Failed to load run: "+status.Convert(err).Message())
+	}
+	if run == nil {
+		return fail(backend.StatusBadRequest, fmt.Sprintf("Run `%s` not found.", cmp.Or(qm.TemplateSources.RunRid, qm.RunRid)))
+	}
+	candidates := run.AssetRids
+	if assets := multiValueRids(qm.AssetRid, "asset"); assets != nil {
+		candidates = assets
+	} else if qm.AssetRid != "" {
+		candidates = []string{qm.AssetRid}
+	}
+	inRun := slices.DeleteFunc(slices.Clone(candidates), func(a string) bool { return !slices.Contains(run.AssetRids, a) })
+	switch {
+	case len(inRun) == 1:
+		qm.AssetRid = inRun[0]
+	case len(inRun) == 0 && qm.AssetRid != "":
+		asset := "`" + qm.AssetRid + "`"
+		if raw := qm.TemplateSources.AssetRid; raw != "" {
+			asset = fmt.Sprintf("`%s`, currently %s,", raw, asset)
+		}
+		return fail(backend.StatusBadRequest, fmt.Sprintf("Asset %s is not part of run %s.", asset, run.label()))
+	case len(inRun) == 0:
+		return fail(backend.StatusBadRequest, fmt.Sprintf("Run %s has no assets.", run.label()))
+	case qm.AssetRid != "":
+		field := "Asset"
+		if raw := qm.TemplateSources.AssetRid; raw != "" {
+			field += " `" + raw + "`"
+		}
+		return fail(backend.StatusBadRequest, fmt.Sprintf("%s has %d values in run %s. The Asset field needs one asset.", field, len(inRun), run.label()))
+	default:
+		return fail(backend.StatusBadRequest, fmt.Sprintf("Run %s has %d assets. Choose one of them as the asset.", run.label(), len(inRun)))
+	}
+	qm.Run = run
+	return nil
 }
 
 func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
@@ -490,14 +587,15 @@ func (e *NominalQueryExecution) applyTemplateVariables(qm *NominalQueryModel) {
 
 	qm.DatasetRid = interpolateTemplateVariables(qm.DatasetRid, qm.TemplateVariables)
 	qm.AssetRid = interpolateTemplateVariables(qm.AssetRid, qm.TemplateVariables)
+	qm.RunRid = interpolateTemplateVariables(qm.RunRid, qm.TemplateVariables)
 	qm.Channel = interpolateTemplateVariables(qm.Channel, qm.TemplateVariables)
 	qm.DataScopeName = interpolateTemplateVariables(qm.DataScopeName, qm.TemplateVariables)
 	qm.QueryText = interpolateTemplateVariables(qm.QueryText, qm.TemplateVariables)
 }
 
-// hasComputeSource reports whether the query names a channel on a dataset or an asset.
+// hasComputeSource reports whether the query names a channel on a dataset, an asset or a run.
 func (qm NominalQueryModel) hasComputeSource() bool {
-	return qm.Channel != "" && (qm.DatasetRid != "" || qm.AssetRid != "")
+	return qm.Channel != "" && (qm.DatasetRid != "" || qm.AssetRid != "" || qm.RunRid != "")
 }
 
 // validateQuery validates query parameters similar to pure-ts implementation
@@ -505,11 +603,19 @@ func (e *NominalQueryExecution) validateQuery(qm NominalQueryModel) error {
 	if err := ridFieldError("Dataset", "dataset", "a dataset RID", qm.DatasetRid, qm.TemplateSources.DatasetRid); err != nil {
 		return err
 	}
-	if err := ridFieldError("Asset", "asset", "an asset RID", qm.AssetRid, qm.TemplateSources.AssetRid); err != nil {
+	// One run can pick its asset out of several; resolveRun does that.
+	runPicksAsset := ridHasType(qm.RunRid, "run") && multiValueRids(qm.AssetRid, "asset") != nil
+	if err := ridFieldError("Asset", "asset", "an asset RID", qm.AssetRid, qm.TemplateSources.AssetRid); err != nil && !runPicksAsset {
 		return err
 	}
-	if qm.DatasetRid != "" && qm.AssetRid != "" {
-		return errors.New("A query reads from a dataset or an asset, not both.") //nolint:staticcheck // user-facing message
+	if qm.RunRid == "" && qm.TemplateSources.RunRid != "" && qm.AssetRid == "" {
+		return fmt.Errorf("Run is `%s`, which is on All or empty. Pick an asset, or pick one run.", qm.TemplateSources.RunRid) //nolint:staticcheck // user-facing message
+	}
+	if err := ridFieldError("Run", "run", "a run RID", qm.RunRid, qm.TemplateSources.RunRid); err != nil {
+		return err
+	}
+	if qm.DatasetRid != "" && (qm.AssetRid != "" || qm.RunRid != "") {
+		return errors.New("A query reads from a dataset, or from an asset or a run, not both.") //nolint:staticcheck // user-facing message
 	}
 
 	// Check if we have either Nominal-specific fields or legacy fields
@@ -528,7 +634,7 @@ func (e *NominalQueryExecution) validateQuery(qm NominalQueryModel) error {
 		}
 		// The compute API needs the data scope to locate an asset's channel; a dataset has none.
 		// The frontend filterQuery also enforces this; this is defense-in-depth.
-		if qm.AssetRid != "" && strings.TrimSpace(qm.DataScopeName) == "" {
+		if (qm.AssetRid != "" || qm.RunRid != "") && strings.TrimSpace(qm.DataScopeName) == "" {
 			return fmt.Errorf("dataScopeName is required for asset/channel queries")
 		}
 	}

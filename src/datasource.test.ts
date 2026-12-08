@@ -251,6 +251,9 @@ describe('isCompleteComputeQuery', () => {
     ['dataset without channel', { datasetRid: 'ri.d' }, false],
     ['whitespace-only dataset', { datasetRid: ' ', channel: 'c' }, false],
     ['asset without scope', { assetRid: 'ri.a', channel: 'c' }, false],
+    ['run alone, scope and channel', { runRid: 'ri.r', dataScopeName: 's', channel: 'c' }, true],
+    ['run without scope', { runRid: 'ri.r', channel: 'c' }, false],
+    ['whitespace-only run and asset', { runRid: ' ', assetRid: ' ', dataScopeName: 's', channel: 'c' }, false],
     ['empty', {}, false],
   ])('%s', (_name, query, want) => {
     expect(isCompleteComputeQuery(query)).toBe(want);
@@ -329,6 +332,32 @@ describe('applyTemplateVariables', () => {
     mockVariables({ dataset: 'ri.dataset.1' });
     const result = createDataSource().applyTemplateVariables({ refId: 'A', datasetRid: '$dataset', channel: 'c' }, {});
     expect(result.datasetRid).toBe('ri.dataset.1');
+  });
+
+  it.each([
+    ['replaces the run RID', [], {}, 'ri.scout.main.run.1', 'ri.scout.main.run.1'],
+    ['sends no run for a variable set to All with an asset', ['run'], { assetRid: 'ri.a' }, '', undefined],
+    [
+      'sends no run for a variable set to All without an asset',
+      ['run'],
+      {},
+      '{ri.scout.main.run.1,ri.scout.main.run.2}',
+      undefined,
+    ],
+    [
+      'keeps the empty value of a run variable that is not All',
+      [],
+      { assetRid: 'ri.a' },
+      '',
+      '',
+    ],
+  ])('%s', (_, allNames, extra, resolved, want) => {
+    mockVariables({ run: resolved }, allNames);
+    const result = createDataSource().applyTemplateVariables(
+      { refId: 'A', runRid: '$run', channel: 'c', ...extra },
+      {}
+    );
+    expect(result.runRid).toBe(want);
   });
 });
 
@@ -523,6 +552,21 @@ describe('ad hoc filter discovery', () => {
     await expect(ds.getTagKeys({ filters: [], queries: [datasetQuery, assetQuery] })).rejects.toThrow('forbidden');
   });
 
+  it('posts a run alone as a source, and the asset when both are set', async () => {
+    const RUN = 'ri.scout.main.run.1';
+    await ds.getTagKeys({
+      filters: [],
+      queries: [
+        { refId: 'A', runRid: RUN, dataScopeName: 'engine', channel: 'c' },
+        { ...assetQuery, runRid: RUN },
+      ],
+    });
+    expect(mockBackendSrv.post.mock.calls[0][1].sources).toEqual([
+      { runRid: RUN, dataScopeName: 'engine' },
+      { assetRid: ASSET, dataScopeName: 'engine' },
+    ]);
+  });
+
   it('posts one source per asset and data scope of multi-value variables', async () => {
     mockVariables({ asset: [ASSET, 'ri.scout.main.asset.2'], scope: ['engine,north', 'aft'] });
     await ds.getTagKeys({ filters: [], queries: [{ ...assetQuery, assetRid: '$asset', dataScopeName: '$scope' }] });
@@ -613,12 +657,20 @@ describe('event queries', () => {
 });
 
 describe('template sources', () => {
+  beforeEach(() => {
+    mockTemplateSrv.getVariables.mockReturnValue([{ name: 'all', current: { value: ['$__all'] } }]);
+  });
+
   it.each<[Partial<NominalQuery>, object | undefined]>([
     [{ assetRid: 'ri.scout.main.asset.$id' }, { assetRid: 'ri.scout.main.asset.$id' }],
     [{ datasetRid: '$dataset' }, { datasetRid: '$dataset' }],
+    [{ runRid: '$run' }, { runRid: '$run' }],
+    [{ assetRid: 'ri.scout.main.asset.1', runRid: '$run' }, { runRid: '$run' }],
     [{ assetRid: 'ri.scout.main.asset.1' }, undefined],
+    [{ assetRid: 'ri.scout.main.asset.1', runRid: '$all' }, undefined],
+    [{ runRid: '$all' }, { runRid: '$all' }],
     [{ queryType: 'sql', rawSql: 'SELECT 1', assetRid: '$asset' }, undefined],
-    [{ assetRid: 'ri.scout.main.asset.1', templateSources: { assetRid: '$asset' } } as Partial<NominalQuery>, undefined],
+    [{ assetRid: 'ri.scout.main.asset.1', templateSources: { runRid: '$run' } } as Partial<NominalQuery>, undefined],
   ])('names the variable behind %j', (query, want) => {
     const [copy] = createDataSource().interpolateVariablesInQueries([{ refId: 'A', ...query }], {});
     expect((copy as { templateSources?: object }).templateSources).toEqual(want);
@@ -1291,6 +1343,18 @@ describe('query', () => {
     const newer = (scrollId?: string) => ({ scrollId, scrollNewer: true });
     const explore = { ...sql, supportingQueryType: 'infiniteScroll' };
     const inExplore = (request: object) => ({ app: 'explore', requestId: 'explore_a', ...request });
+
+    it.each([
+      ['the same run', undefined, older('oldest')],
+      ['another run', 'ri.scout.main.run.2', none],
+    ])('continues a scroll session for %s', async (_, runRid, want) => {
+      const ds = createDataSource();
+      const target = { ...computeTarget('A'), runRid: 'ri.scout.main.run.1' };
+      await scroll(ds, { targets: [target], range: range(0, 5000) });
+      expect(
+        await continues(ds, { targets: [{ ...target, ...(runRid && { runRid }) }], range: range(0, 2000) })
+      ).toEqual(want);
+    });
 
     it.each([
       ['the next older page', { range: range(0, 2000) }, older('oldest')],

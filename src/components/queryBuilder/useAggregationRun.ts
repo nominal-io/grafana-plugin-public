@@ -52,7 +52,7 @@ export function useAggregationRun({
     if (isRunnable(queryRef.current)) {
       onRunQueryRef.current();
     }
-  }, [query?.datasetRid, query?.assetRid, query?.channel, query?.dataScopeName]);
+  }, [query?.datasetRid, query?.assetRid, query?.runRid, query?.channel, query?.dataScopeName]);
 
   // Debounced rerun when the run key changes; coalesces rapid edits into one query.
   useEffect(() => {

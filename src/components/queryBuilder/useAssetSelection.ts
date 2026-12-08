@@ -31,6 +31,10 @@ interface UseAssetSelectionArgs {
   assetRidResolution: TemplateValueResolution;
   dataScopeResolution: TemplateValueResolution;
   resolveTemplateText: (value: string) => TemplateValueResolution;
+  /** The asset the run picks, when the query saves none or a multi-value asset. It is never written to the query. */
+  impliedAssetRid: string;
+  /** Set when the run does not pick one asset. */
+  runAssetError: string | undefined;
   hasUserInteracted: boolean;
   markInteracted: () => void;
   /** Whether the asset picker is shown. */
@@ -41,6 +45,10 @@ export interface AssetSelectionModel {
   selectedAsset: Asset | null;
   assetOptions: PickerOptionsLoader;
   assetSelectValue: AssetOption | null;
+  /** Set instead of a value while the asset shown is the implied one. */
+  assetPlaceholder: string | undefined;
+  /** The asset RID in use, the query's or the implied one. */
+  assetResolution: TemplateValueResolution;
   assetError: string | undefined;
   channelSource: ChannelSource;
   /** The asset and data scope for a tag search. Undefined while either is unresolved. */
@@ -54,9 +62,11 @@ export function useAssetSelection({
   query,
   onChange,
   datasourceUrl,
-  assetRidResolution,
+  assetRidResolution: queryAssetRidResolution,
   dataScopeResolution,
   resolveTemplateText,
+  impliedAssetRid,
+  runAssetError,
   hasUserInteracted,
   markInteracted,
   active,
@@ -131,6 +141,12 @@ export function useAssetSelection({
     [datasourceUrl, resolutionCoordinator]
   );
 
+  // A multi-value asset with a run resolves to the one asset the run picks, keeping its variable.
+  const assetRidResolution = !impliedAssetRid
+    ? queryAssetRidResolution
+    : query.assetRid
+    ? { ...queryAssetRidResolution, resolved: impliedAssetRid }
+    : resolveTemplateText(impliedAssetRid);
   const assetRidResolved = assetRidResolution.resolved;
   const assetRidIsResolved = assetRidResolution.isResolved;
   const assetRidSnapshot = useResolutionSnapshot(assetRidResolution);
@@ -146,6 +162,15 @@ export function useAssetSelection({
     resolutionCoordinator.cancelFetch();
     dispatchAssetIdentity({ type: 'clear' });
   }, [resolutionCoordinator]);
+
+  // The asset card a run implied goes with the run, unless the query saved an asset of its own.
+  const lastImpliedAssetRid = useRef('');
+  useEffect(() => {
+    if (lastImpliedAssetRid.current && !impliedAssetRid && !query.assetRid) {
+      clearAssetSelection();
+    }
+    lastImpliedAssetRid.current = impliedAssetRid;
+  }, [impliedAssetRid, query.assetRid, clearAssetSelection]);
 
   const assetOptions = useCallback<PickerOptionsLoader>(
     async (searchText: string): Promise<AssetOption[]> => {
@@ -178,12 +203,12 @@ export function useAssetSelection({
   );
 
   // A dataset query keeps no asset, so the one picked before it is cleared like a removed RID.
-  const savedAssetRid = isDatasetQuery(query) ? '' : query?.assetRid;
+  const shownAssetRid = isDatasetQuery(query) ? '' : impliedAssetRid || query?.assetRid;
   useEffect(() => {
     let reconcileSignal: AbortSignal | undefined;
 
     const action = decideAssetReconcile({
-      assetRid: savedAssetRid,
+      assetRid: shownAssetRid,
       selectedAssetRid: selectedAsset?.rid,
       assetRidResolution: assetRidSnapshot,
     });
@@ -196,7 +221,7 @@ export function useAssetSelection({
     }
 
     return reconcileSignal ? () => resolutionCoordinator.cancelFetch(reconcileSignal) : undefined;
-  }, [savedAssetRid, selectedAsset?.rid, assetRidSnapshot, applyAssetFromRid, resolutionCoordinator]);
+  }, [shownAssetRid, selectedAsset?.rid, assetRidSnapshot, applyAssetFromRid, resolutionCoordinator]);
 
   useEffect(() => {
     if (selectedAsset) {
@@ -277,7 +302,7 @@ export function useAssetSelection({
             asset: displayedAsset,
             fallbackLabel: ASSET_RID_FALLBACK_LABEL,
           });
-        } else if (ridToFind === query?.assetRid) {
+        } else if (ridToFind === (query?.assetRid || impliedAssetRid)) {
           // Same-RID retry of a fallback asset: the saved RID is unchanged and
           // beginResolving does not change the raw selectedAsset, so neither
           // reconcile trigger fires. Fetch directly through the single
@@ -305,6 +330,7 @@ export function useAssetSelection({
       applyAssetFromRid,
       assetIdentity,
       clearAssetSelection,
+      impliedAssetRid,
       markInteracted,
       onChange,
       query,
@@ -340,15 +366,18 @@ export function useAssetSelection({
 
   const assetNotFound = assetIdentity.notFound && selectedAsset?.rid === assetRidResolved;
   const assetError = assetRidIsResolved
-    ? resolvedRidError(assetRidResolved, 'asset') ?? (assetNotFound ? 'Asset not found' : undefined)
+    ? runAssetError ?? resolvedRidError(assetRidResolved, 'asset') ?? (assetNotFound ? 'Asset not found' : undefined)
     : undefined;
   // An invalid value must not keep showing the asset that was loaded for the previous value.
   const shownAsset = assetError ? null : visibleAssetIdentity.selectedAsset;
 
+  // A run alone shows its asset as a placeholder, not as a value.
+  const isImplied = !query.assetRid && impliedAssetRid !== '';
   const assetSelectValue = useMemo(
-    () => getAssetSelectValue({ assetRid: assetRidSnapshot, selectedAsset: shownAsset }),
-    [assetRidSnapshot, shownAsset]
+    () => (isImplied ? null : getAssetSelectValue({ assetRid: assetRidSnapshot, selectedAsset: shownAsset })),
+    [isImplied, assetRidSnapshot, shownAsset]
   );
+  const assetPlaceholder = isImplied && shownAsset ? `From run: ${shownAsset.title}` : undefined;
 
   const dataScopeOptions = useMemo(
     () =>
@@ -380,6 +409,8 @@ export function useAssetSelection({
     selectedAsset: shownAsset,
     assetOptions,
     assetSelectValue,
+    assetPlaceholder,
+    assetResolution: assetRidResolution,
     assetError: inputError ?? assetError,
     channelSource,
     tagSource,

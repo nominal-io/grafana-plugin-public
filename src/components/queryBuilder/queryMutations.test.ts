@@ -3,6 +3,7 @@ import {
   addTagFilterQuery,
   changeAggregationsQuery,
   changeAssetRidQuery,
+  changeDatasetRidQuery,
   changeSelectedChannelQuery,
   changeSelectedDataScopeQuery,
   changeSplitByQuery,
@@ -44,6 +45,14 @@ describe('queryMutations', () => {
   it('updates the asset RID without unrelated defaults', () => {
     expect(changeAssetRidQuery(baseQuery, 'asset-b')).toEqual(expect.objectContaining({ assetRid: 'asset-b' }));
     expect(changeAssetRidQuery(baseQuery, 'asset-b').queryType).toBeUndefined();
+  });
+
+  it('drops the source keys a dataset pick replaces', () => {
+    expect(changeDatasetRidQuery({ ...baseQuery, runRid: 'run-a' }, 'dataset-a')).toEqual({
+      refId: 'A',
+      channel: 'temp',
+      datasetRid: 'dataset-a',
+    });
   });
 
   it('normalizes aggregation changes through one mutation helper', () => {

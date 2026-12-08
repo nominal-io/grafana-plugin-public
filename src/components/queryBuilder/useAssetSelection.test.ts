@@ -52,6 +52,8 @@ function args(overrides: Record<string, unknown> = {}) {
     assetRidResolution: resolveTemplateValue(query.assetRid, replace),
     dataScopeResolution: resolveTemplateValue(query.dataScopeName, replace),
     resolveTemplateText: (value: string) => resolveTemplateValue(value, replace),
+    impliedAssetRid: '',
+    runAssetError: undefined,
     hasUserInteracted: false,
     active: true,
     markInteracted: jest.fn(),
@@ -705,7 +707,7 @@ describe('useAssetSelection', () => {
     expect(mockFetchAnyAssetByRid).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
     expect(result.current.selectedAsset).toBeNull();
-    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ assetRid: '' }));
+    expect(onChange).toHaveBeenCalledWith(expect.not.objectContaining({ assetRid: expect.anything() }));
   });
 
   it('re-picking the already selected asset does not refetch or hide the selection', async () => {

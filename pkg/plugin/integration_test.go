@@ -19,6 +19,7 @@ import (
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
+	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	"github.com/nominal-io/nominal-api-go/api/rids"
 	nominalapi "github.com/nominal-io/nominal-api-go/io/nominal/api"
 	nominaldatasource "github.com/nominal-io/nominal-api-go/io/nominal/datasource"
@@ -29,6 +30,7 @@ import (
 	ridsapi "github.com/nominal-io/nominal-api-go/scout/rids/api"
 	runapi "github.com/nominal-io/nominal-api-go/scout/run/api"
 	writerapi "github.com/nominal-io/nominal-api-go/storage/writer/api"
+	runv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/run/v1"
 	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/rid"
@@ -212,6 +214,7 @@ func TestLiveNominalQueries(t *testing.T) {
 	t.Run("LTTB", func(t *testing.T) { testLiveNominalLTTB(t, settings, ds, target, asset) })
 	t.Run("String", func(t *testing.T) { testLiveNominalString(t, settings, ds, target, asset) })
 	t.Run("Logs", func(t *testing.T) { testLiveNominalLogs(t, settings, ds, asset) })
+	t.Run("Run", func(t *testing.T) { testLiveNominalRun(t, settings, ds, target) })
 	t.Run("SQL", func(t *testing.T) { testLiveNominalSQL(t, settings, ds, target) })
 	t.Run("SQLLogs", func(t *testing.T) { testLiveNominalSQLLogs(t, settings, ds, target) })
 	t.Run("DataScopeSelection", func(t *testing.T) {
@@ -233,6 +236,61 @@ func TestLiveNominalQueries(t *testing.T) {
 		t.Run("String", func(t *testing.T) { testLiveNominalString(t, settings, ds, target, dataset) })
 		t.Run("Logs", func(t *testing.T) { testLiveNominalLogs(t, settings, ds, dataset) })
 		t.Run("Lookup", func(t *testing.T) { testLiveNominalDatasetLookup(t, ds, target) })
+	})
+}
+
+// testLiveNominalRun creates a run of the asset that spans the CSV samples and the log lines, reads
+// both through the run alone, and checks that a range before the run is answered as a miss.
+func testLiveNominalRun(t *testing.T, settings backend.DataSourceInstanceSettings, ds *Datasource, target liveNominalQueryTarget) {
+	config, err := models.LoadPluginSettings(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, end := target.from, target.to
+	if logStart := liveNominalLogBase.Add(-time.Minute); logStart.Before(start) {
+		start = logStart
+	}
+	if logEnd := liveNominalLogBase.Add(time.Minute); logEnd.After(end) {
+		end = logEnd
+	}
+	ctx, cancel := grpcContext(context.Background(), config)
+	defer cancel()
+	request := &runv1.CreateRunRequest{
+		Title:     "grafana-plugin-live-run",
+		StartTime: &runv1.UtcTimestamp{SecondsSinceEpoch: start.Unix()},
+		EndTime:   &runv1.UtcTimestamp{SecondsSinceEpoch: end.Unix()},
+		Assets:    []string{target.assetRid},
+	}
+	if config.WorkspaceRid != "" {
+		request.Workspace = &config.WorkspaceRid
+	}
+	created, err := ds.runService.CreateRun(ctx, request)
+	if err != nil {
+		t.Fatalf("failed to create live Nominal run: %v", err)
+	}
+	runRid := created.GetRun().GetRid()
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := grpcContext(context.Background(), config)
+		defer cleanupCancel()
+		if _, err := ds.runService.ArchiveRun(cleanupCtx, &runv1.ArchiveRunRequest{Rid: runRid}); err != nil {
+			t.Logf("failed to archive live Nominal run %s: %v", runRid, err)
+		}
+	})
+
+	source := NominalQueryModel{RunRid: runRid, DataScopeName: target.dataScopeName}
+	t.Run("Numeric", func(t *testing.T) { testLiveNominalNumeric(t, settings, ds, target, source, liveNominalChannelName) })
+	t.Run("Logs", func(t *testing.T) { testLiveNominalLogs(t, settings, ds, source) })
+	t.Run("Miss", func(t *testing.T) {
+		query := source
+		query.Channel = target.channel
+		resp, err := ds.QueryData(context.Background(), liveQueryRequest(settings, query, backend.TimeRange{From: start.Add(-2 * time.Hour), To: start.Add(-time.Hour)}, 100))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := resp.Responses["A"]
+		if r.Error != nil || len(r.Frames) != 1 || len(r.Frames[0].Fields) != 0 || r.Frames[0].Meta == nil || len(r.Frames[0].Meta.Notices) != 1 {
+			t.Fatalf("want one fieldless frame with a notice, got %+v", r)
+		}
 	})
 }
 

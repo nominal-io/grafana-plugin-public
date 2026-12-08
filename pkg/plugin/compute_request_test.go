@@ -318,25 +318,29 @@ func jsonValue(t *testing.T, v any) any {
 	return out
 }
 
+// Dataset JSON builders shared by the tests that check the dataset a query selects.
+func tagSet(op, key string, values ...string) string {
+	items := make([]string, len(values))
+	for i, v := range values {
+		items[i] = `{"type":"literal","literal":"` + v + `"}`
+	}
+	return `{"type":"` + op + `","` + op + `":{"key":{"type":"literal","literal":"` + key + `"},
+		"values":{"type":"literal","literal":[` + strings.Join(items, ",") + `]}}}`
+}
+
+func filteredDataset(input, predicate string) string {
+	return `{"type":"filter","filter":{"input":` + input + `,"predicate":` + predicate + `}}`
+}
+
+func andPredicate(left, right string) string {
+	return `{"type":"and","and":{"left":` + left + `,"right":` + right + `}}`
+}
+
 func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 	qe := newTestQueryExecution(withCatalog(&Datasource{}), nil)
 	savedDataset := `{"type":"saved","saved":{"rid":{"type":"literal","literal":"ri.catalog.main.dataset.test"}}}`
-	tagSet := func(op, key string, values ...string) string {
-		items := make([]string, len(values))
-		for i, v := range values {
-			items[i] = `{"type":"literal","literal":"` + v + `"}`
-		}
-		return `{"type":"` + op + `","` + op + `":{"key":{"type":"literal","literal":"` + key + `"},
-			"values":{"type":"literal","literal":[` + strings.Join(items, ",") + `]}}}`
-	}
-	filtered := func(input, predicate string) string {
-		return `{"type":"filter","filter":{"input":` + input + `,"predicate":` + predicate + `}}`
-	}
 	assetInput := `{"type":"asset","asset":{"rid":{"type":"literal","literal":"ri.nominal.asset.test"}}}`
-	and := func(left, right string) string {
-		return `{"type":"and","and":{"left":` + left + `,"right":` + right + `}}`
-	}
-	assetDataset := filtered(assetInput, tagSet("in", "DATA_SCOPE", "alpha"))
+	assetDataset := filteredDataset(assetInput, tagSet("in", "DATA_SCOPE", "alpha"))
 	selectTags := func(arm, channel, dataset string, keys ...string) string {
 		literals := make([]string, len(keys))
 		for i, key := range keys {
@@ -366,13 +370,13 @@ func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 		{"log", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), "", nil, nil},
 		{"dataset", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", savedDataset), "ri.catalog.main.dataset.test", nil, nil},
 		{"asset with two tag rows", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
-			filtered(assetInput, and(tagSet("in", "DATA_SCOPE", "alpha"), and(tagSet("in", "site", "a", "b"), tagSet("notIn", "unit", "x"))))), "",
+			filteredDataset(assetInput, andPredicate(tagSet("in", "DATA_SCOPE", "alpha"), andPredicate(tagSet("in", "site", "a", "b"), tagSet("notIn", "unit", "x"))))), "",
 			[]TagFilter{{"site", "=", []string{"a", "b", "a"}}, {"unit", "!=", []string{"x"}}}, nil},
 		{"asset with one tag row", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
-			filtered(assetInput, and(tagSet("in", "DATA_SCOPE", "alpha"), tagSet("in", "elevation_m", "15.0")))), "",
+			filteredDataset(assetInput, andPredicate(tagSet("in", "DATA_SCOPE", "alpha"), tagSet("in", "elevation_m", "15.0")))), "",
 			[]TagFilter{{"elevation_m", "=", []string{"15.0"}}}, nil},
 		{"dataset with a not-in row", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
-			filtered(savedDataset, tagSet("notIn", "site", "a"))), "ri.catalog.main.dataset.test",
+			filteredDataset(savedDataset, tagSet("notIn", "site", "a"))), "ri.catalog.main.dataset.test",
 			[]TagFilter{{"site", "!=", []string{"a"}}}, nil},
 		{"log with tag rows leaves the dataset unfiltered", "events", ChannelDataTypeLog, nil, []string{"input", "log", "filter", "input"}, selectTags("selectLogs", "events", assetDataset), "",
 			[]TagFilter{{"site", "=", []string{"a"}}}, nil},
@@ -648,6 +652,31 @@ func TestTagFiltersContradictChecksOnlyAKnownAsset(t *testing.T) {
 			qm := NominalQueryModel{AssetRid: tt.assetRid, DataScopeName: "ds1", TagFilters: assetRow}
 			if got := qm.tagFiltersContradict(); got != tt.want {
 				t.Errorf("tagFiltersContradict() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildDatasetForRuns(t *testing.T) {
+	const asset, run = "ri.scout.main.asset.1", "ri.scout.main.run.1"
+	runInput := `{"type":"run","run":{"rid":{"type":"literal","literal":"` + run + `"}}}`
+	scope, assetRow, site := tagSet("in", "DATA_SCOPE", "alpha"), tagSet("in", "ASSET_RID", asset), tagSet("in", "site", "a")
+
+	tests := []struct {
+		name string
+		qm   NominalQueryModel
+		want string
+	}{
+		{"run and asset", NominalQueryModel{RunRid: run, AssetRid: asset}, filteredDataset(runInput, andPredicate(assetRow, scope))},
+		{"run alone", NominalQueryModel{RunRid: run}, filteredDataset(runInput, scope)},
+		{"run and asset with a tag row", NominalQueryModel{RunRid: run, AssetRid: asset, TagFilters: []TagFilter{{"site", "=", []string{"a"}}}},
+			filteredDataset(runInput, andPredicate(assetRow, andPredicate(scope, site)))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.qm.DataScopeName = "alpha"
+			if got := jsonValue(t, buildDataset(tt.qm)); !reflect.DeepEqual(got, jsonValue(t, json.RawMessage(tt.want))) {
+				t.Errorf("dataset = %v, want %s", got, tt.want)
 			}
 		})
 	}

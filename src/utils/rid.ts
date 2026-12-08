@@ -13,3 +13,16 @@ export function ridType(value: string): string | undefined {
  */
 export const ridValueCount = (value: string): number =>
   value.match(/ri\\?\.[a-z][a-z0-9-]*\\?\.(?:[a-z0-9][a-z0-9-]*)?\\?\.[a-z][a-z0-9-]*\\?\./g)?.length ?? 0;
+
+/**
+ * Splits a multi-value field, interpolated in the default `{a,b}` or the regex `(a|b)` format, into its RIDs.
+ * Returns undefined unless every value is a RID of the given type.
+ */
+export function multiValueRids(value: string, type: string): string[] | undefined {
+  const values = /^\{.*\}$/.test(value)
+    ? value.slice(1, -1).split(',')
+    : /^\(.*\)$/.test(value)
+    ? value.slice(1, -1).replaceAll('\\.', '.').split('|')
+    : [];
+  return values.length && values.every((v) => ridType(v) === type) ? values : undefined;
+}

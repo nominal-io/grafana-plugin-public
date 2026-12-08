@@ -128,9 +128,11 @@ const TEST_DATASET_RID = 'ri.catalog.cerulean-staging.dataset.test-dataset-rid';
 
 // The test RIDs never resolve, so each picker settles on its unresolved label:
 // the dataset picker keeps showing the RID, the asset picker its fallback label.
-for (const { source, previousRid, shownLabel, wrongRid, message } of [
+for (const { source, radio, slug, previousRid, shownLabel, wrongRid, message } of [
   {
     source: 'Dataset',
+    radio: 'Dataset',
+    slug: 'dataset',
     previousRid: TEST_DATASET_RID,
     shownLabel: TEST_DATASET_RID,
     wrongRid: TEST_ASSET_RID,
@@ -138,6 +140,8 @@ for (const { source, previousRid, shownLabel, wrongRid, message } of [
   },
   {
     source: 'Asset',
+    radio: 'Asset | Run',
+    slug: 'asset',
     previousRid: TEST_ASSET_RID,
     shownLabel: ASSET_RID_FALLBACK_LABEL,
     wrongRid: TEST_DATASET_RID,
@@ -154,13 +158,10 @@ for (const { source, previousRid, shownLabel, wrongRid, message } of [
     const ds = await readProvisionedDataSource({ fileName: 'datasources.yml' });
     await panelEditPage.datasource.set(ds.name);
     const queryRow = await getQueryEditorRow(panelEditPage, page);
-    await queryRow
-      .getByRole('radiogroup', { name: 'Source' })
-      .getByRole('radio', { name: source, exact: true })
-      .click();
+    await queryRow.getByRole('radiogroup', { name: 'Source' }).getByRole('radio', { name: radio, exact: true }).click();
 
     // By id: while its menu is open, the Combobox swaps the placeholder for the selected label.
-    const input = queryRow.locator(`#nominal-query-${source.toLowerCase()}-picker`);
+    const input = queryRow.locator(`#nominal-query-${slug}-picker`);
     await commitTypedValue(page, input, previousRid);
     await expect(input).toHaveValue(shownLabel);
 

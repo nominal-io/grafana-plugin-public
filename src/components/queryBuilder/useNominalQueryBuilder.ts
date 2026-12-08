@@ -1,10 +1,12 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import type { DataFrame, ScopedVars, TimeRange } from '@grafana/data';
 import { getTemplateSrv } from '@grafana/runtime';
 import { isCompleteComputeQuery, type NominalQuery } from '../../types';
-import type { SourceMode } from './queryBuilderTypes';
+import type { PickerOptionsLoader, SourceMode } from './queryBuilderTypes';
 import { useAssetSelection } from './useAssetSelection';
 import { useDatasetSelection } from './useDatasetSelection';
+import { useRunSelection } from './useRunSelection';
+import { isAllSelected } from '../../utils/templateValues';
 import { useChannelOptions } from './useChannelOptions';
 import { useAggregationRun } from './useAggregationRun';
 import { useTagFilters } from './useTagFilters';
@@ -36,7 +38,7 @@ export function useNominalQueryBuilder({
   series,
 }: UseNominalQueryBuilderArgs) {
   // Whether the user has edited the source or channel, so loading a saved query does not rewrite it.
-  // Set by the asset, dataset and channel commands; read by the asset and channel hooks.
+  // Set by the asset, run, dataset and channel commands; read by the asset and channel hooks.
   const [hasUserInteracted, setHasUserInteracted] = useState(false);
   const markInteracted = useCallback(() => setHasUserInteracted(true), []);
 
@@ -53,6 +55,18 @@ export function useNominalQueryBuilder({
     [replaceTemplateValue]
   );
 
+  const run = useRunSelection({
+    query,
+    onChange,
+    datasourceUrl,
+    runRidResolution: queryResolution.runRid,
+    runOnAll: isAllSelected(query.runRid ?? '', scopedVars),
+    assetRidResolution: queryResolution.assetRid,
+    markInteracted,
+    active: mode === 'asset',
+    timeZone,
+  });
+
   const asset = useAssetSelection({
     query,
     onChange,
@@ -60,6 +74,8 @@ export function useNominalQueryBuilder({
     assetRidResolution: queryResolution.assetRid,
     dataScopeResolution: queryResolution.dataScopeName,
     resolveTemplateText,
+    impliedAssetRid: run.impliedAssetRid,
+    runAssetError: run.runAssetError,
     // The asset hook fills in data scopes only while Asset is the chosen source, so a lookup that
     // finishes after a switch to Dataset does not write to the query.
     hasUserInteracted: hasUserInteracted && mode === 'asset',
@@ -77,7 +93,13 @@ export function useNominalQueryBuilder({
     timeZone,
   });
 
-  const { channelSource: source, tagSource } = mode === 'dataset' ? dataset : asset;
+  const { channelSource: source, tagSource: sourceTags } = mode === 'dataset' ? dataset : asset;
+  // A run query reads the run's part of the asset, so its tags are searched there.
+  const runRid = mode === 'asset' ? run.rid : '';
+  const tagSource = useMemo(
+    () => (sourceTags && runRid ? { ...sourceTags, runRid } : sourceTags),
+    [sourceTags, runRid]
+  );
 
   const channel = useChannelOptions({
     query,
@@ -110,7 +132,35 @@ export function useNominalQueryBuilder({
     channel: queryResolution.channel.resolved,
   });
 
+  // The run's assets lead the Asset menu, above the usual search results.
+  const { runAssets } = run;
+  const loadAssetOptions = asset.assetOptions;
+  const assetOptions = useCallback<PickerOptionsLoader>(
+    async (searchText) => {
+      const [found, inRunAll] = await Promise.all([loadAssetOptions(searchText), runAssets()]);
+      if (searchText.startsWith('$')) {
+        return found;
+      }
+      const needle = searchText.toLowerCase();
+      const inRun = inRunAll.filter((option) => option.label?.toLowerCase().includes(needle));
+      const rest = found.filter((option) => !inRun.some((o) => o.value === option.value));
+      return inRun.length
+        ? [...inRun.map((o) => ({ ...o, group: 'In this run' })), ...rest.map((o) => ({ ...o, group: 'Assets' }))]
+        : found;
+    },
+    [loadAssetOptions, runAssets]
+  );
+
   const configComplete = source.complete && isCompleteComputeQuery(query);
 
-  return { asset, dataset, channel, aggregation, tagFilters, source, configComplete };
+  return {
+    asset: { ...asset, assetOptions },
+    run,
+    dataset,
+    channel,
+    aggregation,
+    tagFilters,
+    source,
+    configComplete,
+  };
 }
