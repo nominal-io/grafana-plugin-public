@@ -5,6 +5,7 @@ import {
   DataFrameType,
   DataQueryRequest,
   DataQueryResponse,
+  DataTopic,
   FieldType,
   LoadingState,
   InternalTimeZones,
@@ -334,6 +335,89 @@ const isExactRow = (r: TagFilter, key: string, op: TagFilter['operator'], value:
 const canFilterKey = (query: NominalQuery, key: string) =>
   query.queryType !== QUERY_TYPE_SQL && !HIDDEN_TAG_KEYS.includes(key);
 
+type RunWindow = { rid: string; title: string; startMs: number; endMs?: number; missed?: boolean };
+
+// Adds a region over the time outside the runs the response's frames carry. When every frame missed its run
+// and the panel is a time series, it also adds one hidden "Run window" series spanning the runs, so the panel
+// offers Zoom to data, which snaps to them.
+function withRunShading(response: DataQueryResponse, request: DataQueryRequest<NominalQuery>): DataQueryResponse {
+  if (request.panelPluginId === 'logs') {
+    return response;
+  }
+  const runs = new Map<string, RunWindow>();
+  let refId = '';
+  for (const frame of response.data as DataFrame[]) {
+    const run: RunWindow | undefined = frame.meta?.custom?.runWindow;
+    if (run && !runs.has(run.rid)) {
+      runs.set(run.rid, run);
+      refId ||= frame.refId ?? '';
+    }
+  }
+  if (runs.size === 0) {
+    return response;
+  }
+  const from = request.range.from.valueOf();
+  const to = request.range.to.valueOf();
+  const sorted = [...runs.values()].sort((a, b) => a.startMs - b.startMs);
+  const gaps: Array<[number, number]> = [];
+  let covered = from;
+  for (const { startMs, endMs = Infinity } of sorted) {
+    if (covered < Math.min(startMs, to)) {
+      gaps.push([covered, Math.min(startMs, to)]);
+    }
+    covered = Math.max(covered, endMs);
+  }
+  if (covered < to) {
+    gaps.push([covered, to]);
+  }
+  const text = `Outside ${sorted.length > 1 ? 'runs' : 'run'} ${sorted.map((run) => run.title).join(', ')}`;
+  const column = (name: string, type: FieldType, values: unknown[]) => ({ name, type, values });
+  const starts = gaps.map(([start]) => start);
+  const ends = gaps.map(([, end]) => end);
+  const each = (value: unknown) => gaps.map(() => value);
+  const region = createDataFrame({
+    name: 'outside-run',
+    refId,
+    meta: { dataTopic: DataTopic.Annotations },
+    fields: [
+      column('time', FieldType.time, starts),
+      column('timeEnd', FieldType.time, ends),
+      column('isRegion', FieldType.boolean, each(true)),
+      column('text', FieldType.string, each(text)),
+      column('color', FieldType.string, each('rgba(128, 128, 128, 0.15)')),
+    ],
+  });
+  // Grafana offers Zoom to data only on time series panels with no data in range. A Mixed sub-request holds only
+  // this data source's queries, so it cannot tell whether the whole panel missed.
+  const wholePanelMissed =
+    request.panelPluginId === 'timeseries' &&
+    !/^mixed-/.test(request.requestId ?? '') &&
+    !response.errors?.length &&
+    (response.data as DataFrame[]).every((frame) => frame.meta?.custom?.runWindow?.missed === true);
+  // Boolean values keep Stat and Gauge panels reading this panel through the Dashboard data source from drawing
+  // the series, and a null value snaps to the wrong range on Grafana 13.
+  const hide = { custom: { hideFrom: { viz: true, legend: true, tooltip: true } } };
+  const startMs = sorted[0].startMs;
+  const endMs = sorted.some((run) => run.endMs === undefined)
+    ? Math.max(startMs, Date.now())
+    : Math.max(...sorted.map((run) => run.endMs!));
+  const runWindow = createDataFrame({
+    name: 'Run window',
+    refId,
+    fields: [
+      { ...column('time', FieldType.time, [startMs, endMs]), config: hide },
+      {
+        ...column('value', FieldType.boolean, [true, true]),
+        config: { displayNameFromDS: 'Run window', custom: { ...hide.custom, axisPlacement: 'hidden' } },
+      },
+    ],
+  });
+  return {
+    ...response,
+    data: [...response.data, ...(gaps.length ? [region] : []), ...(wholePanelMissed ? [runWindow] : [])],
+  };
+}
+
 export class DataSource
   extends DataSourceWithBackend<NominalQuery, NominalDataSourceOptions>
   implements DataSourceWithToggleableQueryFiltersSupport<NominalQuery>
@@ -433,7 +517,7 @@ export class DataSource
   }
 
   query(request: DataQueryRequest<NominalQuery>): Observable<DataQueryResponse> {
-    const response = this.pagedQuery(request);
+    const response = this.pagedQuery(request).pipe(map((r) => withRunShading(r, request)));
     return this.usesOAuth ? response.pipe(map((r) => this.withSignInLink(request, r))) : response;
   }
 
