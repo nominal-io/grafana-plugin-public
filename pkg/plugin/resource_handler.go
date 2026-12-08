@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
@@ -43,9 +44,13 @@ func (h *NominalResourceHandler) Handle(ctx context.Context, req *backend.CallRe
 	case "tag-values":
 		return h.handleTagSearch(ctx, req, sender, true)
 	case "datasets":
-		return h.handleDatasets(ctx, req, sender)
+		return serveGRPCRoute(ctx, h.datasource, req, sender, "datasets", nil, h.datasource.searchDatasets)
 	case "datasets-by-rid":
-		return h.handleDatasetsByRid(ctx, req, sender)
+		return serveGRPCRoute(ctx, h.datasource, req, sender, "datasets-by-rid", checkRids("dataset", 0), h.datasource.datasetsByRid)
+	case "runs":
+		return serveGRPCRoute(ctx, h.datasource, req, sender, "runs", func(b runsRequest) string { return invalidRid(b.AssetRids, "asset") }, h.datasource.searchRuns)
+	case "runs-by-rid":
+		return serveGRPCRoute(ctx, h.datasource, req, sender, "runs-by-rid", checkRids("run", maxRunRids), h.datasource.runsByRid)
 	case "oauth/start":
 		return h.handleOAuthStart(ctx, req, sender)
 	case "oauth/login":
@@ -169,60 +174,62 @@ func (h *NominalResourceHandler) handleAssetsByRid(ctx context.Context, req *bac
 	return h.nominalPostResponse(ctx, sender, config, "/scout/v1/asset/multiple", rids)
 }
 
-func (h *NominalResourceHandler) handleDatasets(ctx context.Context, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender) error {
+// ridsRequest is the body of the routes that look items up by RID.
+type ridsRequest struct {
+	Rids []string `json:"rids"`
+}
+
+// invalidRid returns the error message for the first value that is not a RID of ridType, or "".
+func invalidRid(values []string, ridType string) string {
+	if slices.ContainsFunc(values, func(v string) bool { return !ridHasType(v, ridType) }) {
+		return "Invalid " + ridType + " RID"
+	}
+	return ""
+}
+
+// checkRids validates a ridsRequest: at least one RID, at most maxRids (zero means no limit),
+// all of ridType.
+func checkRids(ridType string, maxRids int) func(ridsRequest) string {
+	return func(b ridsRequest) string {
+		if len(b.Rids) == 0 || (maxRids > 0 && len(b.Rids) > maxRids) {
+			return "Invalid request body"
+		}
+		return invalidRid(b.Rids, ridType)
+	}
+}
+
+// serveGRPCRoute serves a POST route backed by a gRPC call: it decodes the body into B, replies 400
+// with the message check returns (a nil check accepts every body), then replies with fetch's result.
+func serveGRPCRoute[B, R any](
+	ctx context.Context, d *Datasource, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender,
+	route string, check func(B) string, fetch func(context.Context, *models.PluginSettings, B) (R, error),
+) error {
 	if ok, err := requirePost(req, sender); !ok {
 		return err
 	}
-	var search struct {
-		SearchText string `json:"searchText"`
-		MaxResults int    `json:"maxResults"`
-	}
-	if ok, err := decodeResourceJSON(req.Body, sender, &search, "Failed to parse datasets request body"); !ok {
+	var body B
+	if ok, err := decodeResourceJSON(req.Body, sender, &body, "Failed to parse "+route+" request body"); !ok {
 		return err
 	}
-	config, ok, err := h.datasource.loadResourceSettings(ctx, sender, "datasets: failed to load settings")
+	if check != nil {
+		if message := check(body); message != "" {
+			return jsonErrorResponse(sender, http.StatusBadRequest, message)
+		}
+	}
+	config, ok, err := d.loadResourceSettings(ctx, sender, route+": failed to load settings")
 	if !ok {
 		return err
 	}
-	result, err := h.datasource.searchDatasets(ctx, config, search.SearchText, search.MaxResults)
+	result, err := fetch(ctx, config, body)
 	if err != nil {
-		return grpcErrorResponse(ctx, sender, err, "datasets")
+		return grpcErrorResponse(ctx, sender, err, route)
 	}
 	return jsonMarshalResponse(sender, http.StatusOK, result)
 }
 
-func (h *NominalResourceHandler) handleDatasetsByRid(ctx context.Context, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender) error {
-	if ok, err := requirePost(req, sender); !ok {
-		return err
-	}
-	var body struct {
-		Rids []string `json:"rids"`
-	}
-	if ok, err := decodeResourceJSON(req.Body, sender, &body, "Failed to parse datasets-by-rid request body"); !ok {
-		return err
-	}
-	if len(body.Rids) == 0 {
-		return jsonErrorResponse(sender, http.StatusBadRequest, "Invalid request body")
-	}
-	for _, r := range body.Rids {
-		if !ridHasType(r, "dataset") {
-			return jsonErrorResponse(sender, http.StatusBadRequest, "Invalid dataset RID")
-		}
-	}
-	config, ok, err := h.datasource.loadResourceSettings(ctx, sender, "datasets-by-rid: failed to load settings")
-	if !ok {
-		return err
-	}
-	items, err := h.datasource.datasetsByRid(ctx, config, body.Rids)
-	if err != nil {
-		return grpcErrorResponse(ctx, sender, err, "datasets-by-rid")
-	}
-	return jsonMarshalResponse(sender, http.StatusOK, items)
-}
-
 // grpcErrorResponse logs a failed gRPC call and replies with the HTTP status for its code.
 func grpcErrorResponse(ctx context.Context, sender backend.CallResourceResponseSender, err error, route string) error {
-	if errors.Is(err, errNoDatasetService) {
+	if errors.Is(err, errNoGRPCService) {
 		return jsonErrorResponse(sender, http.StatusBadRequest, status.Convert(err).Message())
 	}
 	logError := log.DefaultLogger.Error

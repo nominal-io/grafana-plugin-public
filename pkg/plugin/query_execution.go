@@ -143,7 +143,7 @@ func (e *NominalQueryExecution) executePreparedBatches(ctx context.Context, prep
 	logBatch, otherBatch := partitionPreparedQueries(prepared)
 	var logResults map[string]backend.DataResponse
 	var wg sync.WaitGroup
-	wg.Go(func() { logResults = e.runLogBatch(ctx, logBatch) })
+	wg.Go(func() { logResults = e.fetchLogPages(ctx, logBatch) })
 	results := byRefID(otherBatch.queries, e.executeBatchQuery(ctx, otherBatch))
 	wg.Wait()
 	maps.Copy(results, logResults)
@@ -153,13 +153,13 @@ func (e *NominalQueryExecution) executePreparedBatches(ctx context.Context, prep
 	return results
 }
 
-// runLogBatch runs log pages. Ad hoc filters reach every panel, so a key from another panel's series
+// fetchLogPages fetches log pages. Ad hoc filters reach every panel, so a key from another panel's series
 // could empty a log panel. Every page leaves out the filters on args the frontend remembers as
 // missing. A first page whose ad hoc filters need an arg also checks, in the same batch, whether any
 // line in its range has that arg, and when the checks find a different set missing, runs again
 // without the filters on those args. Those filters get a notice, and the frame lists their args so
-// the frontend leaves them out of the run's scroll pages and of the next refresh.
-func (e *NominalQueryExecution) runLogBatch(ctx context.Context, batch queryBatch) map[string]backend.DataResponse {
+// the frontend leaves them out of the session's scroll pages and of the next refresh.
+func (e *NominalQueryExecution) fetchLogPages(ctx context.Context, batch queryBatch) map[string]backend.DataResponse {
 	if len(batch.queries) == 0 {
 		return nil
 	}

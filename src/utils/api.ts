@@ -1,4 +1,4 @@
-import { TimeRange } from '@grafana/data';
+import { dateTimeFormat, TimeRange } from '@grafana/data';
 import { getBackendSrv } from '@grafana/runtime';
 import resourceRoutes from '../resourceRoutes.json';
 import { naturalCompare } from './naturalCompare';
@@ -197,6 +197,36 @@ export const fetchDatasetsByRid = async (datasourceUrl: string, rids: string[]):
   const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.datasetsByRid}`, { rids });
   return response ?? [];
 };
+
+export interface RunItem {
+  rid: string;
+  title: string;
+  runNumber: number;
+  startMs: number;
+  /** Absent while the run is open. */
+  endMs?: number;
+  assetRids: string[];
+}
+
+/** Searches runs, newest start first, at most 500. No assets means every run in the workspace. */
+export const searchRuns = async (
+  datasourceUrl: string,
+  request: { assetRids?: string[]; searchText?: string },
+  requestId?: string
+): Promise<RunItem[]> => {
+  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.runs}`, request, { requestId });
+  return response ?? [];
+};
+
+/** Fetches runs by exact RID. Unknown or hidden runs are skipped. */
+export const fetchRunsByRid = async (datasourceUrl: string, rids: string[]): Promise<RunItem[]> => {
+  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.runsByRid}`, { rids });
+  return response ?? [];
+};
+
+/** How a run appears in a picker: its title and start in the given time zone. */
+export const formatRunLabel = ({ title, startMs }: RunItem, timeZone?: string): string =>
+  `${title} · ${dateTimeFormat(startMs, { format: 'YYYY-MM-DD HH:mm', timeZone })}`;
 
 /** Names a source like a query does. */
 export interface TagSource {

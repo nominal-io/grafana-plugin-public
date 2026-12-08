@@ -23,6 +23,7 @@ import (
 	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	workspaceapi "github.com/nominal-io/nominal-api-go/security/api/workspace"
 	datasetsv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/datasets/v1"
+	runv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/run/v1"
 	sqlv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/sql/v1"
 	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
 	"github.com/palantir/pkg/bearertoken"
@@ -118,11 +119,13 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		usesOAuth:           config.UsesOAuth(),
 		oauthSessions:       newSessionStore(),
 		defaultSQLWorkspace: newTTLCache[string](catalogCacheTTL),
+		runCache:            newTTLCache[*runItem](runCacheTTL),
 		grpcConn:            grpcConn,
 	}
 	if grpcConn != nil {
 		ds.sqlService = sqlv1.NewSqlServiceClient(grpcConn)
 		ds.datasetService = datasetsv1.NewDatasetServiceClient(grpcConn)
+		ds.runService = runv1.NewRunServiceClient(grpcConn)
 	}
 	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
@@ -145,7 +148,10 @@ type Datasource struct {
 	usesOAuth      bool
 	sqlService     sqlv1.SqlServiceClient
 	datasetService datasetsv1.DatasetServiceClient
-	grpcConn       *grpc.ClientConn
+	runService     runv1.RunServiceClient
+	// runCache holds runs by RID, or by user and RID in OAuth mode. A run that does not exist is cached as nil.
+	runCache *ttlCache[*runItem]
+	grpcConn *grpc.ClientConn
 	// defaultSQLWorkspace caches the default workspace of the API key, or of each user in OAuth mode,
 	// when no Workspace RID is set.
 	defaultSQLWorkspace *ttlCache[string]

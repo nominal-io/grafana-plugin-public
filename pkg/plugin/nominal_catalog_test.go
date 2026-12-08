@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -440,6 +442,18 @@ func TestTTLCacheExpiredEntryReloads(t *testing.T) {
 	}
 	if loads != 1 {
 		t.Fatalf("loads = %d, want 1: the expired entry must reload once and then serve from cache", loads)
+	}
+}
+
+func TestTTLCacheDropsExpiredEntriesOncePerTTL(t *testing.T) {
+	cache := newTTLCache[string](catalogCacheTTL)
+	expired := ttlCacheEntry[string]{expiresAt: time.Now()}
+	cache.entries["old"] = expired
+	cache.store("a", "a", nil)
+	cache.entries["old again"] = expired
+	cache.store("b", "b", nil)
+	if got := slices.Sorted(maps.Keys(cache.entries)); !slices.Equal(got, []string{"a", "b", "old again"}) {
+		t.Fatalf("keys = %v, want the first expired entry dropped and the second kept until the next ttl", got)
 	}
 }
 
