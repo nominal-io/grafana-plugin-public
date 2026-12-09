@@ -283,6 +283,39 @@ describe('query API selection', () => {
     expect(screen.getByTestId('sql-code-editor').querySelector('textarea')).toHaveValue('SELECT 42');
   });
 
+  it.each([
+    ['a panel', CoreApp.PanelEditor],
+    ['Explore', CoreApp.Explore],
+    ['the alert rule editor', CoreApp.UnifiedAlerting],
+  ])('does not run a saved Compute query on mount in %s', async (_, app) => {
+    const onRunQuery = jest.fn();
+    const saved: NominalQuery = { refId: 'A', queryType: 'compute', assetRid: ASSET_RID, dataScopeName: 'default', channel: 'app.logs' };
+    render(<Host initial={saved} app={app} merge={app === CoreApp.UnifiedAlerting} onRunQuery={onRunQuery} />);
+    await settleEffects();
+    expect(onRunQuery).not.toHaveBeenCalled();
+  });
+
+  it('runs a complete Compute query once on switching back from SQL', async () => {
+    const onRunQuery = jest.fn();
+    render(<Host initial={{ refId: 'A', queryType: 'compute', assetRid: ASSET_RID, dataScopeName: 'default', channel: 'app.logs' }} onRunQuery={onRunQuery} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole('radio', { name: 'SQL' }));
+    expect(onRunQuery).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('radio', { name: 'Compute' }));
+    await settleEffects();
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not run an incomplete Compute query on switching back from SQL', async () => {
+    const onRunQuery = jest.fn();
+    render(<Host initial={{ refId: 'A', queryType: 'compute', assetRid: ASSET_RID, dataScopeName: 'default' }} onRunQuery={onRunQuery} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole('radio', { name: 'SQL' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Compute' }));
+    await settleEffects();
+    expect(onRunQuery).not.toHaveBeenCalled();
+  });
+
   it('leaves a saved SQL query with Compute fields alone until it is edited, then moves them out', () => {
     const onChange = jest.fn();
     render(<Host initial={{ refId: 'A', queryType: 'sql', rawSql: 'SELECT 1', format: 'table', assetRid: '$asset', channel: 'app.logs' }} onChange={onChange} />);
@@ -1308,6 +1341,15 @@ describe('dataset source', () => {
     expect(lastWrite(onChange)).not.toHaveProperty('dataScopeName');
   });
 
+  it('runs a dataset query when the dataset changes, not on mount', async () => {
+    const onRunQuery = jest.fn();
+    render(<Host initial={datasetQuery} onRunQuery={onRunQuery} />);
+    await settleEffects();
+    expect(onRunQuery).not.toHaveBeenCalled();
+    await pickOption('dataset-combobox', DATASET_B);
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
+  });
+
   it('re-infers a kept channel type after the source changes and not on mount', async () => {
     const onChange = await renderEditor(datasetQuery);
     expect(requestsTo('channels')).toHaveLength(0);
@@ -1707,7 +1749,7 @@ describe('run field', () => {
     expect(screen.getByText('Run not found')).toBeInTheDocument();
   });
 
-  it('runs the query when the run changes on a complete asset query', async () => {
+  it('runs a complete asset query when the run changes, not on mount', async () => {
     const onRunQuery = jest.fn();
     const complete = {
       ...base,
@@ -1718,7 +1760,7 @@ describe('run field', () => {
     };
     render(<Host initial={complete} onRunQuery={onRunQuery} />);
     await settleEffects();
-    onRunQuery.mockClear();
+    expect(onRunQuery).not.toHaveBeenCalled();
     await pickOption('run-combobox', RUN_ONE_RID);
     expect(onRunQuery).toHaveBeenCalledTimes(1);
   });

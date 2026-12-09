@@ -8,7 +8,7 @@ import type { AggregationState } from './queryBuilderTypes';
 export const AGGREGATION_RUN_DELAY_MS = 400;
 
 // A row with values but no key fails the query, so the editor waits until it has a key or is removed.
-const isRunnable = (query: NominalQuery) =>
+export const isRunnable = (query: NominalQuery) =>
   isCompleteComputeQuery(query) && usedTagFilters(query.tagFilters).every((f) => f.key);
 
 interface UseAggregationRunArgs {
@@ -46,13 +46,26 @@ export function useAggregationRun({
   ]);
   const lastDebouncedRunKeyRef = useRef(runKey);
 
-  // Trigger graph update when query is complete. onRunQuery is read through the ref:
-  // the alert rule editor passes a new one every render, and rerunning on that loops.
+  // Run when the user completes or changes the query, not on mount: Grafana already runs a
+  // saved query when the editor opens, and Grafana 13.4 mounts the editor twice. onRunQuery is
+  // read through the ref: the alert rule editor passes a new one every render.
+  const selectionKey = JSON.stringify([
+    query?.datasetRid,
+    query?.assetRid,
+    query?.runRid,
+    query?.channel,
+    query?.dataScopeName,
+  ]);
+  const lastSelectionKeyRef = useRef(selectionKey);
   useEffect(() => {
+    if (selectionKey === lastSelectionKeyRef.current) {
+      return;
+    }
+    lastSelectionKeyRef.current = selectionKey;
     if (isRunnable(queryRef.current)) {
       onRunQueryRef.current();
     }
-  }, [query?.datasetRid, query?.assetRid, query?.runRid, query?.channel, query?.dataScopeName]);
+  }, [selectionKey]);
 
   // Debounced rerun when the run key changes; coalesces rapid edits into one query.
   useEffect(() => {
