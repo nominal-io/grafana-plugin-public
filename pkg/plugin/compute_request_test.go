@@ -244,7 +244,7 @@ func TestBuildComputeRequestAlignsBucketedRequests(t *testing.T) {
 		wantAligned bool
 		wantFilter  string // "range" filters to the panel range, "end" only stops before the request end
 	}{
-		{"numeric buckets", numeric, false, true, ""},
+		{"numeric buckets", numeric, false, true, "end"},
 		{"numeric buckets from an alert", numeric, true, true, "range"},
 		{"enum buckets", enum, false, true, "end"},
 		{"enum buckets from an alert", enum, true, true, "range"},
