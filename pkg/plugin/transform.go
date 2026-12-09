@@ -58,9 +58,12 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 						if agg.ownTimes {
 							agg.dropOutsideRange(qm.Range)
 						}
-						if len(agg.Values) == 0 {
-							continue
-						}
+					}
+					// Empty series get no frame. State timeline and status history panels show
+					// "No data" only for a query with no frames; any frame without rows makes them
+					// report a missing time field. Alerting reads no frames as NoData.
+					if len(agg.Values) == 0 {
+						continue
 					}
 					capTimes(agg.TimePoints, qm.Range.To)
 					frame := data.NewFrame("response")
@@ -69,31 +72,23 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 						displayName = fmt.Sprintf("%s (%s)", qm.Channel, agg.Name)
 					}
 					frame.Name = displayName
-					if len(agg.TimePoints) > 0 && len(agg.Values) > 0 {
-						valueField := data.NewField("value", nil, agg.Values)
-						valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
-						frame.Fields = append(frame.Fields,
-							data.NewField("time", nil, agg.TimePoints),
-							valueField,
-						)
-					} else {
-						valueField := data.NewField("value", nil, []*float64{})
-						valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
-						frame.Fields = append(frame.Fields,
-							data.NewField("time", nil, []time.Time{}),
-							valueField,
-						)
-					}
+					valueField := data.NewField("value", nil, agg.Values)
+					valueField.Config = fieldConfigForNumeric(&qm, displayName, agg.CarriesChannelUnit)
+					frame.Fields = append(frame.Fields,
+						data.NewField("time", nil, agg.TimePoints),
+						valueField,
+					)
 					response.Frames = append(response.Frames, frame)
-				}
-				if len(response.Frames) == 0 {
-					// A fieldless frame tells Grafana Alerting the query returned no data.
-					response.Frames = append(response.Frames, data.NewFrame(qm.Channel))
 				}
 				log.DefaultLogger.Debug("Successfully processed multi-agg query",
 					"series", len(result.AggSeries),
 					"dataPoints", len(result.AggSeries[0].TimePoints))
 			} else if result.IsEnum {
+				log.DefaultLogger.Debug("Successfully processed enum query", "dataPoints", len(result.TimePoints))
+				// Like an empty numeric series, an empty enum result gets no frame.
+				if len(result.StringValues) == 0 {
+					return nil
+				}
 				capTimes(result.TimePoints, qm.Range.To)
 				frame := data.NewFrame("response")
 				frame.Name = qm.Channel
@@ -103,22 +98,12 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 					Type:                   data.FrameTypeTable,
 					PreferredVisualization: data.VisTypeTable,
 				}
-				if len(result.TimePoints) > 0 && len(result.StringValues) > 0 {
-					valueField := data.NewField("value", nil, result.StringValues)
-					valueField.Config = fieldConfigForEnum(&qm)
-					frame.Fields = append(frame.Fields,
-						data.NewField("time", nil, result.TimePoints),
-						valueField,
-					)
-				} else {
-					valueField := data.NewField("value", nil, []string{})
-					valueField.Config = fieldConfigForEnum(&qm)
-					frame.Fields = append(frame.Fields,
-						data.NewField("time", nil, []time.Time{}),
-						valueField,
-					)
-				}
-				log.DefaultLogger.Debug("Successfully processed enum query", "dataPoints", len(result.TimePoints))
+				valueField := data.NewField("value", nil, result.StringValues)
+				valueField.Config = fieldConfigForEnum(&qm)
+				frame.Fields = append(frame.Fields,
+					data.NewField("time", nil, result.TimePoints),
+					valueField,
+				)
 				response.Frames = append(response.Frames, frame)
 			} else {
 				response = backend.ErrDataResponse(

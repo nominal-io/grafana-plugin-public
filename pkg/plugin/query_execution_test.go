@@ -1367,8 +1367,8 @@ func TestBatchQueryOmitsMissingNumericBuckets(t *testing.T) {
 	}
 
 	b := resp.Responses["B"]
-	if b.Error != nil || len(b.Frames) != 1 || len(b.Frames[0].Fields) != 0 {
-		t.Fatalf("B: want one fieldless no-data frame, got %+v", b)
+	if b.Error != nil || len(b.Frames) != 0 {
+		t.Fatalf("B: want no frames, got %+v", b)
 	}
 }
 
