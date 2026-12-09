@@ -81,7 +81,7 @@ func (h *NominalResourceHandler) handleChannelsSearch(ctx context.Context, req *
 	channelsResponse, err := d.datasourceService.SearchChannels(ctx, bearerToken, searchChannelsRequest)
 	if err != nil {
 		logErrorWithConjureFields("Channels search API call failed", err)
-		return jsonErrorResponse(sender, http.StatusInternalServerError, appendInstanceID("Channels search failed", err))
+		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Channels search failed", err))
 	}
 
 	channels := make([]channelSearchResult, 0, len(channelsResponse.Results))
@@ -123,7 +123,7 @@ func (h *NominalResourceHandler) handleAssetsVariable(ctx context.Context, req *
 	result, err := d.templateVariableCatalog.Assets(ctx, config, searchRequest)
 	if err != nil {
 		logErrorWithConjureFields("Failed to fetch assets", err)
-		return jsonErrorResponse(sender, http.StatusInternalServerError, appendInstanceID("Failed to fetch assets", err))
+		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Failed to fetch assets", err))
 	}
 
 	log.DefaultLogger.Debug("Assets variable request successful", "assetCount", len(result))
@@ -167,7 +167,7 @@ func (h *NominalResourceHandler) handleDatascopesVariable(ctx context.Context, r
 	result, err := d.templateVariableCatalog.Datascopes(ctx, config, searchRequest)
 	if err != nil {
 		logErrorWithConjureFields("Failed to fetch asset", err, "assetRid", searchRequest.AssetRid)
-		return jsonErrorResponse(sender, http.StatusInternalServerError, appendInstanceID("Failed to fetch asset", err))
+		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Failed to fetch asset", err))
 	}
 
 	log.DefaultLogger.Debug("Datascopes variable request successful", "datascopeCount", len(result))
@@ -213,10 +213,10 @@ func (h *NominalResourceHandler) handleChannelVariables(ctx context.Context, req
 		var catalogErr *templateVariableCatalogError
 		if errors.As(err, &catalogErr) && catalogErr.kind == templateVariableAssetFetchError {
 			logErrorWithConjureFields("Failed to fetch asset", err, "assetRid", searchRequest.AssetRid)
-			return jsonErrorResponse(sender, http.StatusInternalServerError, appendInstanceID("Failed to fetch asset", err))
+			return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Failed to fetch asset", err))
 		}
 		logErrorWithConjureFields("Channels search API call failed", err)
-		return jsonErrorResponse(sender, http.StatusInternalServerError, appendInstanceID("Channels search failed", err))
+		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Channels search failed", err))
 	}
 
 	log.DefaultLogger.Debug("Channel variables request successful", "channelCount", len(result))

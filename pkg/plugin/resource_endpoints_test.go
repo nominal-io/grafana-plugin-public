@@ -917,8 +917,8 @@ func TestHandleChannelVariables(t *testing.T) {
 		body, _ := json.Marshal(map[string]string{"assetRid": assetRid})
 		req := &backend.CallResourceRequest{Path: "channelvariables", Method: "POST", Body: body}
 		resp := callResourceAndCapture(t, ds, req)
-		if resp.Status != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500; body = %s", resp.Status, string(resp.Body))
+		if resp.Status != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502; body = %s", resp.Status, string(resp.Body))
 		}
 	})
 
@@ -944,6 +944,58 @@ func TestHandleChannelVariables(t *testing.T) {
 			t.Fatalf("body = %s, want Failed to fetch asset", string(resp.Body))
 		}
 	})
+}
+
+func TestVariableAndChannelRoutesPassOnUpstreamStatus(t *testing.T) {
+	assetRid := "ri.scout.main.asset.up123"
+	datasetRid := "ri.scout.main.data-source.ds1"
+	asset := map[string]SingleAssetResponse{
+		assetRid: {
+			Rid:        assetRid,
+			DataScopes: []AssetDataScope{{DataScopeName: "scope1", DataSource: AssetDataSource{Type: "dataset", Dataset: &datasetRid}}},
+		},
+	}
+	assetBody, _ := json.Marshal(map[string]string{"assetRid": assetRid})
+	channelsBody, _ := json.Marshal(map[string]any{"dataSourceRids": []string{datasetRid}})
+
+	tests := []struct {
+		name        string
+		path        string
+		body        []byte
+		assetStatus int   // status of the asset HTTP endpoints; 0 serves the asset
+		channelsErr error // error from the channel search
+		wantStatus  int
+		wantMessage string
+	}{
+		{"assets 401", "assets", []byte(`{}`), http.StatusUnauthorized, nil, http.StatusUnauthorized, "Failed to fetch assets"},
+		{"datascopes 404", "datascopes", assetBody, http.StatusNotFound, nil, http.StatusNotFound, "Failed to fetch asset"},
+		{"channelvariables asset 403", "channelvariables", assetBody, http.StatusForbidden, nil, http.StatusForbidden, "Failed to fetch asset"},
+		{"channelvariables search 401", "channelvariables", assetBody, 0, &apiError{Status: http.StatusUnauthorized}, http.StatusUnauthorized, "Channels search failed"},
+		{"channels 403", "channels", channelsBody, 0, &apiError{Status: http.StatusForbidden}, http.StatusForbidden, "Channels search failed"},
+		{"channels without an answer", "channels", channelsBody, 0, fmt.Errorf("connection reset"), http.StatusBadGateway, "Channels search failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var server *httptest.Server
+			if tt.assetStatus == 0 {
+				server = newTestAssetServer(t, asset, nil)
+			} else {
+				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tt.assetStatus)
+				}))
+			}
+			defer server.Close()
+			ds := newTestDatasource(server.URL, &mockAuthService{}, &mockDatasourceService{searchChannelsError: tt.channelsErr})
+
+			resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: tt.path, Method: http.MethodPost, Body: tt.body})
+			if resp.Status != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", resp.Status, tt.wantStatus, string(resp.Body))
+			}
+			if !strings.Contains(string(resp.Body), tt.wantMessage) {
+				t.Fatalf("body = %s, want it to contain %q", string(resp.Body), tt.wantMessage)
+			}
+		})
+	}
 }
 
 func strPtr(s string) *string {
