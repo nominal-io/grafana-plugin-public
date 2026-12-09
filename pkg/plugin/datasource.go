@@ -89,12 +89,15 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 
 	// Generated Conjure clients still require their own client type, so keep this
 	// wrapper for those service integrations.
-	conjureClient, err := conjurehttpclient.NewClient(
-		conjurehttpclient.WithBaseURLs([]string{baseURL}),
-		conjurehttpclient.WithMiddleware(userAgentMiddleware()),
-	)
+	conjureClient, err := newConjureClient(baseURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create conjure HTTP client: %v", err)
+	}
+	// Compute enforces its own deadline through the request context, which the retrier
+	// does not retry past. The client timeout stays above it so it never fires first.
+	computeClient, err := newConjureClient(baseURL, conjurehttpclient.WithHTTPTimeout(2*computeQueryTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create conjure compute HTTP client: %v", err)
 	}
 
 	// A base URL gRPC cannot use (for example plain http) must not break the Conjure-backed
@@ -109,7 +112,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		settings:            settings,
 		resourceHTTPClient:  resourceHTTPClient,
 		authService:         authapi.NewAuthenticationServiceV2Client(conjureClient),
-		computeService:      computeapi1.NewComputeServiceClient(conjureClient),
+		computeService:      computeapi1.NewComputeServiceClient(computeClient),
 		datasourceService:   datasourceservice.NewDataSourceServiceClient(conjureClient),
 		workspaceService:    workspaceapi.NewWorkspaceServiceClient(conjureClient),
 		eventService:        event.NewEventServiceClient(conjureClient),
@@ -131,6 +134,16 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
 
 	return ds, nil
+}
+
+// computeQueryTimeout bounds one batch compute call. Zero Datasource.computeTimeout means this value.
+const computeQueryTimeout = 60 * time.Second
+
+func newConjureClient(baseURL string, params ...conjurehttpclient.ClientParam) (conjurehttpclient.Client, error) {
+	return conjurehttpclient.NewClient(append([]conjurehttpclient.ClientParam{
+		conjurehttpclient.WithBaseURLs([]string{baseURL}),
+		conjurehttpclient.WithMiddleware(userAgentMiddleware()),
+	}, params...)...)
 }
 
 // Datasource is the Nominal datasource implementation
@@ -165,6 +178,16 @@ type Datasource struct {
 	templateVariableCatalog *TemplateVariableCatalog
 
 	kill killCoalescer
+
+	// computeTimeout overrides computeQueryTimeout when set.
+	computeTimeout time.Duration
+}
+
+func (d *Datasource) computeDeadline() time.Duration {
+	if d.computeTimeout > 0 {
+		return d.computeTimeout
+	}
+	return computeQueryTimeout
 }
 
 // sendBatchKill sends one best-effort batch without logging sensitive values.
