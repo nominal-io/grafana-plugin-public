@@ -503,7 +503,7 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 		unsupportedComputeResponse[computeapi.ArrowPlot]("arrowEnum"),
 		func(plot computeapi.ArrowPlot) error {
 			var err error
-			result.Groups, result.GroupCount, err = decodeArrowGroups(plot.ArrowBinary, newEnumDecoder, e.splitGroupLimit(qm))
+			result.Groups, result.GroupCount, err = decodeArrowGroups(plot.ArrowBinary, func() batchDecoder { return newEnumDecoder(qm.Range) }, e.splitGroupLimit(qm))
 			result.IsEnum = true
 			return err
 		},
@@ -573,10 +573,9 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 
 // newEnumDecoder takes each bucket's most frequent category as its value. Count
 // ties go to the bucket's last value when it is among them, and otherwise to the
-// category seen first in the response. A bucket holding a single sample is placed
-// at that sample's own timestamp instead of the bucket end, so sparse channels
-// plot at their real times.
-func newEnumDecoder() batchDecoder {
+// category seen first in the response. A bucket is drawn at its end, except that a
+// bucket holding a single sample inside timeRange is drawn at that sample's time.
+func newEnumDecoder(timeRange backend.TimeRange) batchDecoder {
 	var tsIdx, histIdx, lastIdx, firstTsIdx []int
 	open := func(schema *arrow.Schema) error {
 		tsIdx, histIdx, lastIdx, firstTsIdx = schema.FieldIndices("end_bucket_timestamp"), schema.FieldIndices("histogram"), schema.FieldIndices("last_value"), schema.FieldIndices("first_timestamp")
@@ -632,11 +631,11 @@ func newEnumDecoder() batchDecoder {
 			if mode < 0 {
 				return fmt.Errorf("enum Arrow bucket at %d has an empty histogram", ts.Value(i))
 			}
-			at := ts.Value(i)
-			if total == 1 {
-				at = firstTs.Value(i)
+			at := time.Unix(0, ts.Value(i))
+			if sample := time.Unix(0, firstTs.Value(i)); total == 1 && !sample.Before(timeRange.From) && !sample.After(timeRange.To) {
+				at = sample
 			}
-			times = append(times, time.Unix(0, at))
+			times = append(times, at)
 			values = append(values, names[mode])
 		}
 		return nil

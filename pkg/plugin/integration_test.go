@@ -499,7 +499,7 @@ func testLiveNominalLTTB(t *testing.T, settings backend.DataSourceInstanceSettin
 }
 
 func testLiveNominalString(t *testing.T, settings backend.DataSourceInstanceSettings, ds *Datasource, target liveNominalQueryTarget, source NominalQueryModel) {
-	// 20 buckets over 11 minutes are 33 s wide, so each one-per-minute sample has its own bucket.
+	// 20 buckets over 11 minutes are about 34.7 s wide, so each one-per-minute sample has its own bucket.
 	query := source
 	query.Channel, query.ChannelDataType = "state", ChannelDataTypeString
 	request := liveQueryRequest(settings, query, backend.TimeRange{From: target.from, To: target.to}, 20)
