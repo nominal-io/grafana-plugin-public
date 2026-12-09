@@ -9,7 +9,7 @@ export const AGGREGATION_RUN_DELAY_MS = 400;
 
 type QueryCompletenessInput = Pick<NominalQuery, 'assetRid' | 'channel' | 'dataScopeName'> | undefined;
 
-function shouldRunCompleteQuery(query: QueryCompletenessInput): boolean {
+export function shouldRunCompleteQuery(query: QueryCompletenessInput): boolean {
   return Boolean(query?.assetRid && query.channel && query.dataScopeName);
 }
 
@@ -36,13 +36,20 @@ export function useAggregationRun({ query, onChange, onRunQuery }: UseAggregatio
   const aggregationsKey = getAggregationValue(query?.aggregations).join('|');
   const lastDebouncedAggregationsKeyRef = useRef(aggregationsKey);
 
-  // Trigger graph update when query is complete. onRunQuery is read through the ref:
-  // the alert rule editor passes a new one every render, and rerunning on that loops.
+  // Run when the user completes or changes the query, not on mount: Grafana already runs a
+  // saved query when the editor opens, and Grafana 13.4 mounts the editor twice. onRunQuery is
+  // read through the ref: the alert rule editor passes a new one every render.
+  const runKey = JSON.stringify([query?.assetRid, query?.channel, query?.dataScopeName]);
+  const lastRunKeyRef = useRef(runKey);
   useEffect(() => {
+    if (runKey === lastRunKeyRef.current) {
+      return;
+    }
+    lastRunKeyRef.current = runKey;
     if (shouldRunCompleteQuery(queryRef.current)) {
       onRunQueryRef.current();
     }
-  }, [query?.assetRid, query?.channel, query?.dataScopeName]);
+  }, [runKey]);
 
   // Debounced re-run on aggregation changes - coalesces rapid toggles into a single requery.
   // Compared by normalized value so logically identical aggregations in a new array

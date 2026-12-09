@@ -167,9 +167,9 @@ async function settleEffects(): Promise<void> {
 describe('query API selection', () => {
   const mockDatasource = { url: DATASOURCE_URL, ...oauthStub } as unknown as DataSource;
 
-  function EditableQuery({ initialQuery, onChange = jest.fn() }: { initialQuery: NominalQuery; onChange?: jest.Mock }) {
+  function EditableQuery({ initialQuery, onChange = jest.fn(), onRunQuery = jest.fn() }: { initialQuery: NominalQuery; onChange?: jest.Mock; onRunQuery?: jest.Mock }) {
     const [query, setQuery] = React.useState(initialQuery);
-    return <QueryEditor query={query} onChange={(next) => { setQuery(next); onChange(next); }} onRunQuery={jest.fn()} datasource={mockDatasource} />;
+    return <QueryEditor query={query} onChange={(next) => { setQuery(next); onChange(next); }} onRunQuery={onRunQuery} datasource={mockDatasource} />;
   }
 
   beforeEach(() => {
@@ -197,6 +197,27 @@ describe('query API selection', () => {
     fireEvent.click(screen.getByRole('radio', { name: 'SQL' }));
     expect(onChange).toHaveBeenLastCalledWith({ refId: 'A', queryType: 'sql', rawSql: 'SELECT 42', hide: true });
     expect(screen.getByTestId('sql-code-editor').querySelector('textarea')).toHaveValue('SELECT 42');
+  });
+
+  it.each([
+    ['a panel or Explore', undefined],
+    ['the alert rule editor', CoreApp.UnifiedAlerting],
+  ])('does not run a saved Compute query on mount in %s', async (_, app) => {
+    const onRunQuery = jest.fn();
+    render(<QueryEditor query={{ refId: 'A', queryType: 'compute', assetRid: ASSET_RID, dataScopeName: 'default', channel: 'app.logs' }} app={app} onChange={jest.fn()} onRunQuery={onRunQuery} datasource={mockDatasource} />);
+    await settleEffects();
+    expect(onRunQuery).not.toHaveBeenCalled();
+  });
+
+  it('runs a complete Compute query on switching back from SQL', async () => {
+    const onRunQuery = jest.fn();
+    render(<EditableQuery initialQuery={{ refId: 'A', queryType: 'compute', assetRid: ASSET_RID, dataScopeName: 'default', channel: 'app.logs' }} onRunQuery={onRunQuery} />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole('radio', { name: 'SQL' }));
+    expect(onRunQuery).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('radio', { name: 'Compute' }));
+    await settleEffects();
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
   });
 
   it('leaves a saved SQL query with Compute fields alone until it is edited, then moves them out', () => {

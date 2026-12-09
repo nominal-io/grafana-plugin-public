@@ -15,6 +15,7 @@ import type { DataSource } from '../datasource';
 import { QUERY_TYPE_COMPUTE, QUERY_TYPE_SQL, type NominalDataSourceOptions, type NominalQuery } from '../types';
 import { getSupportedScopeNames } from '../utils/api';
 import { useNominalQueryBuilder } from './queryBuilder/useNominalQueryBuilder';
+import { shouldRunCompleteQuery } from './queryBuilder/useAggregationRun';
 import { toAggregationComboboxOptions, toChannelOption } from './queryBuilder/queryBuilderOptions';
 import { SqlQueryEditor } from './SqlQueryEditor';
 import { NominalSignIn } from './NominalSignIn';
@@ -308,6 +309,21 @@ export function QueryEditor({ query, onChange, onRunQuery, datasource, app }: Pr
   const inactive = React.useRef<{ fields: Partial<NominalQuery>; sent: string }>(undefined);
   const latest = React.useRef(query);
   latest.current = query;
+  const runQuery = React.useRef(onRunQuery);
+  runQuery.current = onRunQuery;
+
+  // The builder does not run on mount, so run a complete Compute query restored by switching back from SQL.
+  const shownAPI = React.useRef(activeAPI);
+  React.useEffect(() => {
+    if (shownAPI.current === activeAPI) {
+      return;
+    }
+    shownAPI.current = activeAPI;
+    if (activeAPI === QUERY_TYPE_COMPUTE && shouldRunCompleteQuery(latest.current)) {
+      runQuery.current();
+    }
+  }, [activeAPI]);
+
   const remembered = React.useCallback(
     () => (inactive.current?.sent === ownedValues(latest.current, activeAPI) ? inactive.current.fields : undefined),
     [activeAPI]

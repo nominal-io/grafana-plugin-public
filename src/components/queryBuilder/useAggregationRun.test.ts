@@ -17,28 +17,31 @@ function makeQuery(overrides: Partial<NominalQuery> = {}): NominalQuery {
 describe('useAggregationRun', () => {
   afterEach(() => jest.useRealTimers());
 
-  it('runs the query immediately when a complete query mounts', () => {
+  it('runs when the asset, data scope or channel changes on a complete query, not on mount', () => {
     const onRunQuery = jest.fn();
-    renderHook(() => useAggregationRun({ query: makeQuery(), onChange: jest.fn(), onRunQuery }));
+    const { rerender } = renderHook(({ query }) => useAggregationRun({ query, onChange: jest.fn(), onRunQuery }), {
+      initialProps: { query: makeQuery() },
+    });
+    expect(onRunQuery).not.toHaveBeenCalled();
+    rerender({ query: makeQuery() });
+    expect(onRunQuery).not.toHaveBeenCalled();
+    rerender({ query: makeQuery({ channel: 'pressure' }) });
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
+    rerender({ query: makeQuery({ channel: '' }) });
     expect(onRunQuery).toHaveBeenCalledTimes(1);
   });
 
-  it('does not rerun when only the onRunQuery identity changes', () => {
+  it('runs once when only the onRunQuery identity changes after a change', () => {
     // Grafana's alert rule editor passes a new onRunQuery arrow on every render.
     const run = jest.fn();
-    const query = makeQuery();
     const { rerender } = renderHook(
-      ({ onRunQuery }) => useAggregationRun({ query, onChange: jest.fn(), onRunQuery }),
-      { initialProps: { onRunQuery: () => run() } }
+      ({ query, onRunQuery }) => useAggregationRun({ query, onChange: jest.fn(), onRunQuery }),
+      { initialProps: { query: makeQuery({ channel: '' }), onRunQuery: () => run() } }
     );
-    rerender({ onRunQuery: () => run() });
+    const complete = makeQuery();
+    rerender({ query: complete, onRunQuery: () => run() });
+    rerender({ query: complete, onRunQuery: () => run() });
     expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not run an incomplete query', () => {
-    const onRunQuery = jest.fn();
-    renderHook(() => useAggregationRun({ query: makeQuery({ channel: '' }), onChange: jest.fn(), onRunQuery }));
-    expect(onRunQuery).not.toHaveBeenCalled();
   });
 
   it('changeAggregations normalizes empty selection to the default and calls onChange', () => {

@@ -155,7 +155,7 @@ describe('Aggregation widget', () => {
     expect(onRunQuery).toHaveBeenCalledTimes(1);
   });
 
-  it('does not schedule an aggregation rerun on initial complete query mount', async () => {
+  it('does not run a complete query on mount, including after the aggregation delay', async () => {
     jest.useFakeTimers();
     const onRunQuery = jest.fn();
 
@@ -173,7 +173,7 @@ describe('Aggregation widget', () => {
     );
     await settleInitialEffects();
 
-    expect(onRunQuery).toHaveBeenCalledTimes(1);
+    expect(onRunQuery).not.toHaveBeenCalled();
 
     // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
@@ -181,7 +181,7 @@ describe('Aggregation widget', () => {
       await Promise.resolve();
     });
 
-    expect(onRunQuery).toHaveBeenCalledTimes(1);
+    expect(onRunQuery).not.toHaveBeenCalled();
   });
 
   it('aggregation blur without a query change does not add a rerun', async () => {
