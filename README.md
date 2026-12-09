@@ -240,6 +240,13 @@ Then in Grafana UI:
 3. Search for **Nominal**
 4. Configure with your Nominal API key, base URL, and (recommended) workspace RID. To query Nominal as each Grafana user instead of with an API key, see [Nominal sign-in (OAuth)](#nominal-sign-in-oauth).
 
+## How channel data is summarized
+
+Channel queries split the time range into buckets, one per point in the panel's max data points (usually about one per pixel), and return one point per bucket.
+
+- **Numeric channels** return the selected aggregations per bucket (mean by default). Mean, min, max, count and variance are drawn at the bucket's end. First and last point are drawn at their samples' own timestamps. LTTB returns real samples chosen to keep the line's shape.
+- **String channels** return the most frequent value in each bucket, drawn at the bucket's end. A bucket holding a single sample is drawn at that sample's own timestamp, so sparse string channels show their real times.
+
 ## Nominal sign-in (OAuth)
 
 With **Authentication** set to **Nominal sign-in (OAuth)**, each Grafana user signs in to Nominal and queries run as that user, instead of with a shared API key.
