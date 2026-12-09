@@ -392,9 +392,10 @@ type enumCount struct {
 // enumRow is one bucket: its end time, its histogram in wire order, and its
 // last value, which defaults to the last histogram key.
 type enumRow struct {
-	ts   int64
-	hist []enumCount
-	last string
+	ts    int64
+	hist  []enumCount
+	last  string
+	first int64 // first sample's timestamp; zero means ts
 }
 
 // createTestArrowBucketedEnum writes one zstd record batch per argument.
@@ -404,12 +405,13 @@ func createTestArrowBucketedEnum(batches ...[]enumRow) []byte {
 		{Name: "end_bucket_timestamp", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "histogram", Type: arrow.MapOf(arrow.BinaryTypes.String, arrow.PrimitiveTypes.Uint64)},
 		{Name: "last_value", Type: arrow.BinaryTypes.String},
+		{Name: "first_timestamp", Type: arrow.PrimitiveTypes.Int64},
 	}, nil)
 	var buf bytes.Buffer
 	w := ipc.NewWriter(&buf, ipc.WithSchema(schema), ipc.WithZstd())
 	for _, rows := range batches {
 		rb := array.NewRecordBuilder(memory.DefaultAllocator, schema)
-		ts, hist, last := rb.Field(0).(*array.Int64Builder), rb.Field(1).(*array.MapBuilder), rb.Field(2).(*array.StringBuilder)
+		ts, hist, last, first := rb.Field(0).(*array.Int64Builder), rb.Field(1).(*array.MapBuilder), rb.Field(2).(*array.StringBuilder), rb.Field(3).(*array.Int64Builder)
 		keys, counts := hist.KeyBuilder().(*array.StringBuilder), hist.ItemBuilder().(*array.Uint64Builder)
 		for _, row := range rows {
 			ts.Append(row.ts)
@@ -422,6 +424,10 @@ func createTestArrowBucketedEnum(batches ...[]enumRow) []byte {
 				row.last = row.hist[len(row.hist)-1].key
 			}
 			last.Append(row.last)
+			if row.first == 0 {
+				row.first = row.ts
+			}
+			first.Append(row.first)
 		}
 		rec := rb.NewRecordBatch()
 		if err := w.Write(rec); err != nil {

@@ -144,6 +144,15 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 			wantValues: []string{"run", "run"},
 		},
 		{
+			name: "single-sample bucket at its sample's time",
+			body: createTestArrowBucketedEnum([]enumRow{
+				{ts: 10, first: 3, hist: []enumCount{{"idle", 1}}},
+				{ts: 20, first: 11, hist: []enumCount{{"run", 2}}},
+			}),
+			wantTimes:  []int64{3, 20},
+			wantValues: []string{"idle", "run"},
+		},
+		{
 			name:       "several record batches",
 			body:       createTestArrowBucketedEnum([]enumRow{row(10, enumCount{"a", 1})}, []enumRow{row(20, enumCount{"b", 1})}),
 			wantTimes:  []int64{10, 20},
@@ -158,7 +167,7 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 		{
 			name:    "missing histogram column",
 			body:    createTestArrowBucketedNumeric([]int64{10}, []float64{1}, nil),
-			wantErr: "missing end_bucket_timestamp, histogram or last_value",
+			wantErr: "missing end_bucket_timestamp, histogram, last_value or first_timestamp",
 		},
 	}
 	for _, tt := range tests {

@@ -317,13 +317,15 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 
 // extractArrowBucketedEnum takes each bucket's most frequent category as its
 // value. Count ties go to the bucket's last value when it is among them, and
-// otherwise to the category seen first in the response.
+// otherwise to the category seen first in the response. A bucket holding a
+// single sample is placed at that sample's own timestamp instead of the bucket
+// end, so sparse channels plot at their real times.
 func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string, error) {
-	var tsIdx, histIdx, lastIdx []int
+	var tsIdx, histIdx, lastIdx, firstTsIdx []int
 	open := func(schema *arrow.Schema) error {
-		tsIdx, histIdx, lastIdx = schema.FieldIndices("end_bucket_timestamp"), schema.FieldIndices("histogram"), schema.FieldIndices("last_value")
-		if len(tsIdx) == 0 || len(histIdx) == 0 || len(lastIdx) == 0 {
-			return fmt.Errorf("enum Arrow schema missing end_bucket_timestamp, histogram or last_value: have %v", schema.Fields())
+		tsIdx, histIdx, lastIdx, firstTsIdx = schema.FieldIndices("end_bucket_timestamp"), schema.FieldIndices("histogram"), schema.FieldIndices("last_value"), schema.FieldIndices("first_timestamp")
+		if len(tsIdx) == 0 || len(histIdx) == 0 || len(lastIdx) == 0 || len(firstTsIdx) == 0 {
+			return fmt.Errorf("enum Arrow schema missing end_bucket_timestamp, histogram, last_value or first_timestamp: have %v", schema.Fields())
 		}
 		return nil
 	}
@@ -336,8 +338,9 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 		ts, tsOK := rec.Column(tsIdx[0]).(*array.Int64)
 		hist, histOK := rec.Column(histIdx[0]).(*array.Map)
 		last, lastOK := rec.Column(lastIdx[0]).(*array.String)
-		if !tsOK || !histOK || !lastOK {
-			return fmt.Errorf("unexpected Arrow enum column types %T, %T, %T", rec.Column(tsIdx[0]), rec.Column(histIdx[0]), rec.Column(lastIdx[0]))
+		firstTs, firstTsOK := rec.Column(firstTsIdx[0]).(*array.Int64)
+		if !tsOK || !histOK || !lastOK || !firstTsOK {
+			return fmt.Errorf("unexpected Arrow enum column types %T, %T, %T, %T", rec.Column(tsIdx[0]), rec.Column(histIdx[0]), rec.Column(lastIdx[0]), rec.Column(firstTsIdx[0]))
 		}
 		keys, keysOK := hist.Keys().(*array.String)
 		counts, countsOK := hist.Items().(*array.Uint64)
@@ -348,6 +351,7 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 			start, end := hist.ValueOffsets(i)
 			mode, best := -1, uint64(0)
 			lastRank, lastCount := -1, uint64(0)
+			total := uint64(0)
 			for j := int(start); j < int(end); j++ {
 				key := keys.Value(j)
 				r, ok := rank[key]
@@ -358,6 +362,7 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 					names = append(names, name)
 				}
 				c := counts.Value(j)
+				total += c
 				if key == last.Value(i) {
 					lastRank, lastCount = r, c
 				}
@@ -371,7 +376,11 @@ func extractArrowBucketedEnum(plot computeapi.ArrowPlot) ([]time.Time, []string,
 			if mode < 0 {
 				return fmt.Errorf("enum Arrow bucket at %d has an empty histogram", ts.Value(i))
 			}
-			times = append(times, time.Unix(0, ts.Value(i)))
+			at := ts.Value(i)
+			if total == 1 {
+				at = firstTs.Value(i)
+			}
+			times = append(times, time.Unix(0, at))
 			values = append(values, names[mode])
 		}
 		return nil
