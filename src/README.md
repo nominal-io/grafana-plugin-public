@@ -4,22 +4,46 @@ Bring Nominal time-series data into Grafana dashboards and Explore, with templat
 
 ## Requirements
 
-- Grafana 12.4 or later.
-- A Nominal API key.
-- Access to a Nominal API endpoint, such as `https://api.gov.nominal.io/api`.
+- Grafana 12.4 or later. For Grafana 12.1 to 12.3, use plugin version 0.16.0.
+- Access to a Nominal API endpoint, such as `https://api.gov.nominal.io/api`. The URL depends on which Nominal deployment you use.
+- A Nominal API key, or an OAuth client that Nominal registers for your Grafana so that each user queries Nominal as themselves. See the Nominal sign-in (OAuth) section below.
 
 ## Install and configure
 
-The Base URL, API key, and Workspace RID can all be copied from **Settings > API keys** in the Nominal app (e.g. https://app.gov.nominal.io/settings/org/api-keys).
+In Nominal, open **Settings** > **API keys** to create an API key. The Base URL and Workspace RID are shown on the same page.
 
 1. In Grafana, go to **Connections** > **Data sources**.
 2. Add the **Nominal** data source.
 3. Set **Base URL** to your Nominal API endpoint, including the `/api` path.
-4. Create a Nominal API key and paste it in **API Key**.
+4. Leave **Authentication** on **API key**, then paste the API key in **API Key**. To have each user sign in to Nominal instead, see the next section.
 5. Recommended: set **Workspace RID**. It limits asset and dataset search, including `datasets` variables, to one workspace and selects the workspace SQL queries run in. Empty searches every workspace the key can access, and SQL uses the key's default workspace.
 6. Select **Save & test**.
 
-Grafana stores the API key as an encrypted secret and uses it only from the backend plugin, so it's never exposed to the browser. The health check verifies that Grafana can reach Nominal and authenticate with the configured key. With a Workspace RID set, it also confirms the key can see that workspace and shows its name.
+Grafana stores the API key as an encrypted secret and uses it only from the backend plugin, so it's never exposed to the browser. **Save & test** verifies that Grafana can reach Nominal and authenticate with the configured key. With a Workspace RID set, it also confirms the key can see that workspace and shows its name.
+
+An API key data source queries Nominal with one key for every Grafana user. Alert rules, recording rules and public dashboards need an API key data source, because they run without a signed-in user.
+
+## Nominal sign-in (OAuth)
+
+With **Authentication** set to **Nominal sign-in (OAuth)**, each Grafana user signs in to Nominal and their queries run with their own Nominal permissions.
+
+1. Add the data source with an `https` Base URL, set **Authentication** to **Nominal sign-in (OAuth)**, and select **Save & test** to save it. The check reports "OAuth Client ID is required" until you finish the next steps. When provisioning, give the data source a fixed `uid` instead, as described below.
+2. Ask Nominal (or your Nominal administrator, if you run Nominal yourself) to register an OAuth client for your Grafana with the redirect URI `<Grafana root URL>/api/datasources/uid/<data source UID>/resources/oauth/callback`. The root URL is Grafana's `root_url` setting, and the UID is in the data source's settings URL.
+3. Enter the **OAuth Client ID**, and the **OAuth Client Secret** if one was issued.
+4. Select **Save & test**. Before you sign in, the check confirms only that Nominal accepts the client.
+
+Users sign in with **Sign in to Nominal** in the query editor. A dashboard opened while signed out sends the user to the Nominal sign-in page once per browser tab, and panels that need a sign-in show a warning. Queries that failed while signed out, including the asset, data scope and channel pickers, reload after sign-in.
+
+Limits:
+
+- Alert rules and recording rules cannot query an OAuth data source. Use a second data source with an API key for alerting.
+- Anonymous viewers and public dashboards cannot sign in, so their queries fail.
+- Sign-ins are held in the memory of the Grafana server. Restarting Grafana or saving the data source settings signs every user out.
+- Each Grafana server keeps its own sign-ins. With several Grafana replicas behind a load balancer, users must sign in on each replica unless the load balancer keeps a user on one replica.
+- Grafana query and resource caching, a Grafana Enterprise and Grafana Cloud feature, stores results per data source and query, not per user. Do not turn it on for a Nominal sign-in data source.
+- An API key saved before switching to OAuth is never sent.
+
+When provisioning, set `authMode: oauth` and `oauthClientId` in `jsonData` and `oauthClientSecret` in `secureJsonData`, and give the data source a fixed `uid`, because the registered redirect URI contains it.
 
 ## Query basics
 
@@ -35,7 +59,7 @@ To query a dataset instead, set **Source** to **Dataset**. Search datasets (the 
 
 A query can also use a run. Pick an asset and then a run of that asset to read only the run's time window. A run on its own uses the run's only asset, and a run with several assets asks you to pick one. With a multi-value asset variable, the query uses the one selected asset that is in the run. A run variable set to All reads the whole asset, so it needs an asset.
 
-If the source holds several tagged series of the channel, such as one per vehicle, a query merges the points of the series it reads into one series. Add [tag filters](#tag-filters) to keep only some of them, or [Split by](#split-by) to get one series for each.
+If the source holds several tagged series of the channel, such as one per vehicle, a query merges the points of the series it reads into one series. Add tag filters to keep only some of them, or use **Split by** to get one series for each. Both are described under Tag filters below.
 
 Queries can be used in any Grafana panel or in Explore.
 
@@ -49,7 +73,7 @@ Once a channel is set, a Compute query on a numeric or string channel can add ta
 
 The key and value fields suggest tags of the channel in the panel's time range, narrowed by the other rows. You can also type any key or value, or a `$variable`; a multi-value variable expands to several values. A `=` row whose only value is a variable set to All is ignored, so All means no filter. Anywhere else, All expands to the variable's options, and a custom all value is passed through as one literal value, so leave the custom all value empty for variables used in `!=` rows and Split by. These keys are not suggested but can be typed: `ASSET_RID`, `DATA_SCOPE`, `RUN_RID`, `NOMINAL_CHANNEL`, and `_nominal_ingest_rid`. On an asset, keys already fixed by the data scope's series tags are not suggested either.
 
-A key that holds a `$variable` with no value, or one that does not exist, fails the query. A value that names no variable is sent as written, so a value such as `$GPGGA` is matched literally. A row with values and no key fails the query. On a dashboard, a row without values is ignored, so removing a row's last value removes its filter. Alert rules and public dashboards send the saved query unchanged, so there a `=` row with a key and no values matches nothing. A `=` row whose values come from variables that resolve to nothing, such as a variable with no options, matches nothing, and such a `!=` row is ignored. If no series match the filters, the panel shows no data and a warning that names them. State timeline and status history panels show "Data does not have a time field" instead of "No data" there, because the warning is attached to a frame with no fields. With filter rows, an asset query whose data scope the asset lacks shows the same warning instead of an error, so an alert rule on it goes to No Data rather than Error. Log channels have their own filters, described under [Log](#log).
+A key that holds a `$variable` with no value, or one that does not exist, fails the query. A value that names no variable is sent as written, so a value such as `$GPGGA` is matched literally. A row with values and no key fails the query. On a dashboard, a row without values is ignored, so removing a row's last value removes its filter. Alert rules and public dashboards send the saved query unchanged, so there a `=` row with a key and no values matches nothing. A `=` row whose values come from variables that resolve to nothing, such as a variable with no options, matches nothing, and such a `!=` row is ignored. If no series match the filters, the panel shows no data and a warning that names them. State timeline and status history panels show "Data does not have a time field" instead of "No data" there, because the warning is attached to a frame with no fields. With filter rows, an asset query whose data scope the asset lacks shows the same warning instead of an error, so an alert rule on it goes to No Data rather than Error. Log channels have their own filters, described under Log below.
 
 ### Split by
 
@@ -108,7 +132,9 @@ Under **Bucket aggregations**, each selected aggregation is computed per time bu
 - **Count** — number of samples per bucket. Useful for sanity-checking decimation, spotting gaps, or detecting changes in sample rate.
 - **Variance** — within-bucket spread. Flags noisy or unstable intervals without leaving the panel.
 
-String channels always aggregate by **Mode** (the most-frequent value in each bucket); the aggregation picker doesn't apply. Log channels return raw entries without aggregation.
+String channels always aggregate by **Mode** (the most-frequent value in each bucket), drawn at the end of the bucket, or at the sample's own timestamp when the bucket holds one sample. The aggregation picker doesn't apply. Log channels return raw entries without aggregation.
+
+Mean, Min, Max, Count and Variance points are drawn at the end of their bucket. First, Last and LTTB points are drawn at the sample's own timestamp.
 
 Selecting multiple aggregations at once returns each as its own series, so a single Time series panel can render min, max, and mean as three lines. To turn the same selection into a shaded min/max envelope around the mean, add a Grafana **Fill below to** field override on the min series (filling to max), which produces a banded view without changing the query. For exact values, spot-checks, or embedding numbers inside summary dashboards, swap the visualization to a Table panel.
 
@@ -213,7 +239,7 @@ An **Ad hoc filters** variable on this data source adds tag filters to every Com
 - Values go through dashboard variable substitution, like the values in a query's own filter rows.
 - On a numeric or string panel, filters apply to series tags: a key that the panel's source lacks gives no data for `=`, with a warning that names the filters, and changes nothing for `!=`. On a log panel, filters apply to line args: a `=` or `=~` filter on an arg that no line in the time range has is left out, and the panel shows a notice that names it. Scroll pages keep that choice, and each refresh checks again.
 
-The key and value dropdowns suggest tags from the sources of the dashboard's queries on this data source: each asset data scope or dataset, one per value of a multi-value variable. Suggestions are narrowed by the other filters, stop at 10,000, and leave out the hidden keys listed under [Tag filters](#tag-filters). Only Compute queries on numeric and string channels add suggestions, and queries in a **Mixed** panel add none, except a **Mixed** panel that loads as a normal panel on Grafana 13.0 and later, as described above. When some sources cannot be searched, the suggestions from the others still show, with a warning on the variable. In Grafana 12 with Scenes disabled there are no suggestions, but you can still type keys and values.
+The key and value dropdowns suggest tags from the sources of the dashboard's queries on this data source: each asset data scope or dataset, one per value of a multi-value variable. Suggestions are narrowed by the other filters, stop at 10,000, and leave out the hidden keys listed under Tag filters. Only Compute queries on numeric and string channels add suggestions, and queries in a **Mixed** panel add none, except a **Mixed** panel that loads as a normal panel on Grafana 13.0 and later, as described above. When some sources cannot be searched, the suggestions from the others still show, with a warning on the variable. In Grafana 12 with Scenes disabled there are no suggestions, but you can still type keys and values.
 
 In Explore, the log details "filter for" and "filter out" buttons add, flip, or remove a filter row on Compute log queries. SQL queries and internal labels are not affected. On a dashboard, the same buttons in a Logs panel add the label as an ad hoc filter, such as `level = error`.
 
@@ -234,9 +260,12 @@ Clicking a `vehicle` cell then offers "filter for value" and "filter out value",
 
 ## Troubleshooting
 
-- If **Save & test** fails, confirm that the Base URL includes the `/api` path and that the API key is valid.
+- If **Save & test** fails with "Failed to connect to Nominal API", confirm that the Base URL includes the `/api` path and that Grafana can reach Nominal at that URL. "Invalid API key - authentication failed" means the key is wrong, revoked, or for a different Nominal environment than the Base URL.
+- If **Save & test** passes but says "SQL queries will fail", asset queries can still work. SQL needs an `https` Base URL and a workspace: set a Workspace RID, or give the key a default workspace.
 - If asset, dataset, or channel search fails, confirm that the data source can reach Nominal and that the API key has access to the requested data.
 - If an expected asset or dataset is missing from search, check the **Workspace RID**: only assets and datasets in that workspace are listed, in the query editor and in `datasets` variables. Ones from other workspaces that the API key (or the signed-in Nominal user) can access still resolve when you paste their RID.
+- With Nominal sign-in, "Sign in to Nominal to see this data" means the user has not signed in, or their sign-in was cleared by a Grafana restart, a settings save, or a different Grafana replica. The message "a Grafana login is required to query this data source" means the query ran without a signed-in Grafana user, such as an alert rule or a public dashboard.
+- Error messages from Nominal often end with an `errorInstanceId` or `sqlQueryId`. Include it when you contact Nominal support.
 
 ## Links
 
