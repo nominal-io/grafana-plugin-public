@@ -1746,7 +1746,7 @@ func TestLogQueriesLeaveOutAdHocFiltersWithoutTheirArg(t *testing.T) {
 			[]int{1}, 0, "", nil},
 		{"a query row on an arg no line has", NominalQueryModel{TagFilters: []TagFilter{row("vehicle", "=", "a")}},
 			[]int{1}, 0, "", nil},
-		{"a scroll page leaves out the args its run found missing", NominalQueryModel{ScrollPage: true, SkipAdHocArgs: []string{"vehicle"},
+		{"a scroll page leaves out the args its session found missing", NominalQueryModel{ScrollPage: true, SkipAdHocArgs: []string{"vehicle"},
 			AdHocFilters: []TagFilter{row("host", "=", "h1"), row("vehicle", "=", "a")}}, []int{1}, 2, "", nil},
 		{"a scroll page does not check args", NominalQueryModel{ScrollPage: true, AdHocFilters: []TagFilter{row("vehicle", "=", "a")}},
 			[]int{1}, 0, "", nil},

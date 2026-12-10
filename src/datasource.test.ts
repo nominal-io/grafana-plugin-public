@@ -968,6 +968,120 @@ describe('metricFindQuery tag variables', () => {
   });
 });
 
+describe('metricFindQuery run variables', () => {
+  const RUN_A = 'ri.scout.main.run.a';
+  const RUN_B = 'ri.scout.main.run.b';
+  const runItem = (rid: string, startMs: number, endMs?: number) => ({
+    rid,
+    title: `Run ${rid.slice(-1)}`,
+    runNumber: 1,
+    startMs,
+    endMs,
+    assetRids: [ASSET],
+  });
+  const runs = [runItem(RUN_A, Date.UTC(2026, 0, 2, 3, 4), 2000), runItem(RUN_B, 500, 9000)];
+  const openRun = runItem(RUN_B, 500);
+  let ds: DataSource;
+
+  beforeEach(() => {
+    ds = createDataSource();
+    mockBackendSrv.post.mockResolvedValue(runs);
+  });
+
+  it.each([
+    ['runs()', {}, { assetRids: [], searchText: '' }],
+    ['runs', {}, { assetRids: [], searchText: '' }],
+    ['RUNS(a1)', {}, { assetRids: ['a1'], searchText: '' }],
+    ['runs(a1, a2)', {}, { assetRids: ['a1', 'a2'], searchText: '' }],
+    ['runs($asset)', { asset: 'a1,a2' }, { assetRids: ['a1', 'a2'], searchText: '' }],
+    ['runs($__searchFilter)', { __searchFilter: 'fly' }, { assetRids: [], searchText: 'fly' }],
+    ['runs(a1, ${__searchFilter})', { __searchFilter: 'fly' }, { assetRids: ['a1'], searchText: 'fly' }],
+  ])('query %j searches runs and labels them in the dashboard time zone', async (query, vars, body) => {
+    mockVariables({ __timezone: 'utc', ...vars });
+    await expect(ds.metricFindQuery(query)).resolves.toEqual([
+      { text: 'Run a · 2026-01-02 03:04', value: RUN_A },
+      { text: 'Run b · 1970-01-01 00:00', value: RUN_B },
+    ]);
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(expect.stringContaining('/runs'), body, expect.anything());
+  });
+
+  it('adds the run number to runs that share a label', async () => {
+    const start = Date.UTC(2026, 0, 2, 3, 4);
+    mockBackendSrv.post.mockResolvedValue([
+      { ...runItem(RUN_A, start), title: 'Same', runNumber: 1 },
+      { ...runItem(RUN_B, start + 1000), title: 'Same', runNumber: 2 },
+    ]);
+    mockVariables({ __timezone: 'utc' });
+    await expect(ds.metricFindQuery('runs()')).resolves.toEqual([
+      { text: 'Same · 2026-01-02 03:04 #1', value: RUN_A },
+      { text: 'Same · 2026-01-02 03:04 #2', value: RUN_B },
+    ]);
+  });
+
+  it('lists every run when the asset variable is on All', async () => {
+    mockVariables({ asset: ['a1', 'a2'] }, ['asset']);
+    await ds.metricFindQuery('runs($asset)');
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      expect.anything(),
+      { assetRids: [], searchText: '' },
+      expect.anything()
+    );
+  });
+
+  it.each([['runs($missing)'], ['runs(a1, $__searchFilter-$missing)'], ['runs($asset)']])(
+    'returns no options without a request for %s',
+    async (query) => {
+      mockVariables({ __searchFilter: 'fly', asset: '' });
+      await expect(ds.metricFindQuery(query)).resolves.toEqual([]);
+      expect(mockBackendSrv.post).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ['runstart', [runs[0], runs[1]], 500],
+    ['runend', [runs[0], runs[1]], 9000],
+    ['runstart', [runs[0]], Date.UTC(2026, 0, 2, 3, 4)],
+    ['runend', [runs[0]], 2000],
+    ['runend', [runs[0], openRun], 'now'],
+    ['runstart', [openRun], 500],
+  ])('%s over %j returns %s', async (fn, found, expected) => {
+    mockBackendSrv.post.mockResolvedValue(found);
+    mockVariables({ run: `${RUN_A},${RUN_B}` });
+    await expect(ds.metricFindQuery(`${fn}($run)`)).resolves.toEqual([
+      { text: String(expected), value: String(expected) },
+    ]);
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(expect.stringContaining('/runs-by-rid'), { rids: [RUN_A, RUN_B] });
+  });
+
+  it('takes literal run RIDs', async () => {
+    await ds.metricFindQuery(`runstart(${RUN_A}, ${RUN_B})`);
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(expect.anything(), { rids: [RUN_A, RUN_B] });
+  });
+
+  it.each([
+    ['the variable is on All', 'runstart($run)', ['run']],
+    ['the variable is unresolved', 'runend($missing)', []],
+    ['no run is named', 'runstart()', []],
+  ])('returns nothing without a request when %s', async (_name, query, allNames) => {
+    mockVariables({ run: `${RUN_A},${RUN_B}` }, allNames);
+    await expect(ds.metricFindQuery(query)).resolves.toEqual([]);
+    expect(mockBackendSrv.post).not.toHaveBeenCalled();
+  });
+
+  it('returns nothing when no run is found', async () => {
+    mockBackendSrv.post.mockResolvedValue([]);
+    await expect(ds.metricFindQuery(`runend(${RUN_A})`)).resolves.toEqual([]);
+  });
+
+  it.each(['runs()', `runstart(${RUN_A})`])(
+    'query %j throws a user-safe error when the request fails',
+    async (query) => {
+      mockBackendSrv.post.mockRejectedValue(new Error('secret backend detail'));
+      await expect(ds.metricFindQuery(query)).rejects.toThrow('Unable to load Nominal runs for the variable query.');
+    }
+  );
+});
+
 describe('validateMetricFindResponse', () => {
   let ds: DataSource;
 
@@ -1083,7 +1197,7 @@ describe('query', () => {
   });
 
   describe('continues a log page from its edge line', () => {
-    // The runs live in module state, so each test loads a fresh module.
+    // The scroll sessions live in module state, so each test loads a fresh module.
     let createDataSource: (uid?: string) => DataSource;
     beforeEach(() => {
       jest.isolateModules(() => {
@@ -1181,7 +1295,7 @@ describe('query', () => {
     it.each([
       ['the next older page', { range: range(0, 2000) }, older('oldest')],
       ['an older page whose bound is past the line', { range: range(0, 1500) }, older('oldest')],
-      // The first page set the bound, so the lines between are hidden ones the run has read.
+      // The first page set the bound, so the lines between are hidden ones the session has read.
       ['an older page whose bound is short of the line', { range: range(0, 2500) }, older('oldest')],
       ['the next newer page', { range: range(3000, 9000) }, newer('newest')],
       ['a newer page whose bound is past the line', { range: range(3500, 9000) }, newer('newest')],
@@ -1198,7 +1312,7 @@ describe('query', () => {
       expect(await continues(ds, next)).toEqual(want);
     });
 
-    it('marks a page that continues a run even when it has no line to continue from', async () => {
+    it('marks a page that continues a session even when it has no line to continue from', async () => {
       const ds = createDataSource();
       const start = { range: range(0, 5000) };
       expect((await scroll(ds, start)).scrollPage).toBeUndefined();
@@ -1247,7 +1361,7 @@ describe('query', () => {
         range(4000, 9000),
         newer('newer newest'),
       ],
-    ])('continues from the edges of every page in the run after %s', async (_, next, nextRange, keptRange, kept, movedRange, moved) => {
+    ])('continues from the edges of every page in the session after %s', async (_, next, nextRange, keptRange, kept, movedRange, moved) => {
       const ds = createDataSource();
       await scroll(ds, { range: range(0, 5000) });
       await scroll(ds, { range: nextRange }, [next]);
@@ -1256,7 +1370,7 @@ describe('query', () => {
       expect(await continues(ds, { range: movedRange })).toEqual(moved);
     });
 
-    it('continues a run through another instance of the data source', async () => {
+    it('continues a session through another instance of the data source', async () => {
       await scroll(createDataSource(), { range: range(0, 5000) });
       expect(await continues(createDataSource(), { range: range(0, 2000) })).toEqual(older('oldest'));
     });
@@ -1289,7 +1403,7 @@ describe('query', () => {
         ],
       ];
 
-      it.each(changes)('starts a new run when %s changes between scroll pages', async (_, request) => {
+      it.each(changes)('starts a new session when %s changes between scroll pages', async (_, request) => {
         const ds = createDataSource();
         await scroll(ds, { ...request('a'), range: range(0, 5000) });
         expect(await continues(ds, { ...request('a'), range: range(0, 2000) })).toEqual(older('oldest'));
@@ -1343,14 +1457,14 @@ describe('query', () => {
     it.each([
       ['a query error', { state: LoadingState.Error, errors: [{ refId: 'B', message: 'timeout' }] }],
       ['a request error', { state: LoadingState.Error, error: { message: 'Bad Gateway', status: 502 } }],
-    ])('keeps the run when Explore drops a scroll page with %s', async (_, failure) => {
+    ])('keeps the session when Explore drops a scroll page with %s', async (_, failure) => {
       const ds = createDataSource();
       await scroll(ds, inExplore({ range: range(0, 5000) }));
       await scroll(ds, inExplore({ targets: [explore], range: range(0, 2000) }), [olderPage], failure);
       expect(await continues(ds, inExplore({ targets: [explore], range: range(0, 2000) }))).toEqual(older('oldest'));
     });
 
-    it('starts a run from an Explore query whose other query failed', async () => {
+    it('starts a session from an Explore query whose other query failed', async () => {
       const ds = createDataSource();
       const failed = { state: LoadingState.Error, errors: [{ refId: 'B', message: 'timeout' }] };
       await scroll(ds, inExplore({ range: range(0, 5000) }), [page], failed);
@@ -1370,13 +1484,13 @@ describe('query', () => {
     });
 
     it.each([
-      ['five newer runs ran', 5, ['oldest', 'older newest', 'older oldest']],
-      ['six newer runs ran', 6, ['oldest', 'older newest']],
-    ])('sends a repeated scroll page again only while %s', async (_, runCount, want) => {
+      ['five newer sessions ran', 5, ['oldest', 'older newest', 'older oldest']],
+      ['six newer sessions ran', 6, ['oldest', 'older newest']],
+    ])('sends a repeated scroll page again only while %s', async (_, sessionCount, want) => {
       const ds = createDataSource();
       await scroll(ds, inExplore({ range: range(0, 5000) }));
       await scroll(ds, inExplore({ targets: [explore], range: range(0, 2000) }), [olderPage]);
-      for (const requestId of Array.from({ length: runCount }, (_, i) => `explore_${i}`)) {
+      for (const requestId of Array.from({ length: sessionCount }, (_, i) => `explore_${i}`)) {
         await scroll(ds, inExplore({ range: range(0, 5000), requestId }));
       }
       const retry = logPage([2000, 1500], [345, 0], ['oldest', 'older newest']);
@@ -1384,7 +1498,7 @@ describe('query', () => {
       expect(response.data[0].fields[1].values).toEqual(want);
     });
 
-    it('forgets the last run when Explore reruns the query without lines', async () => {
+    it('forgets the last session when Explore reruns the query without lines', async () => {
       const ds = createDataSource();
       await scroll(ds, inExplore({ range: range(0, 5000) }));
       await scroll(ds, inExplore({ range: range(0, 5000) }), [logPage([], [], [])]);
@@ -1416,7 +1530,7 @@ describe('query', () => {
       expect(await continues(a, { range: range(0, 1000), targets: [on('b', 'B')] })).toEqual(older('oldest'));
     });
 
-    it('keeps a mid-scroll run while other requests without logs come and go', async () => {
+    it('keeps a mid-scroll session while other requests without logs come and go', async () => {
       const ds = createDataSource();
       await scroll(ds, { range: range(0, 5000) });
       for (let i = 0; i < 250; i++) {
@@ -1425,22 +1539,22 @@ describe('query', () => {
       expect(await continues(ds, { range: range(0, 2000) })).toEqual(older('oldest'));
     });
 
-    it('keeps the newest runs and the run in use when Logs panels refresh past the cap', async () => {
+    it('keeps the newest sessions and the session in use when Logs panels refresh past the cap', async () => {
       const ds = createDataSource();
       const refresh = (requestId: string) => scroll(ds, { range: range(0, 5000), requestId });
       await refresh('SQR1');
       for (let i = 0; i < 199; i++) {
         await refresh(`other${i}`);
       }
-      // A scroll page uses the run, so the next new run evicts other0 instead.
+      // A scroll page uses the session, so the next new session evicts other0 instead.
       expect(await continues(ds, { range: range(0, 2000) }, [olderPage])).toEqual(older('oldest'));
       await refresh('newest');
       expect(await continues(ds, { range: range(0, 1000) })).toEqual(older('older oldest'));
       expect(await continues(ds, { range: range(0, 2000), requestId: 'newest' })).toEqual(older('oldest'));
     });
 
-    // Whole runs: a fake backend serves each query's pages, and a model of Explore's infinite scroll asks
-    // for them until every line of every query shows.
+    // Whole scroll sessions: a fake backend serves each query's pages, and a model of Explore's infinite scroll
+    // asks for them until every line of every query shows.
     describe('scrolling a whole range in Explore', () => {
       interface Line {
         ms: number;

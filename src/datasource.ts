@@ -7,6 +7,7 @@ import {
   DataQueryResponse,
   FieldType,
   LoadingState,
+  InternalTimeZones,
   ScopedVars,
   AdHocVariableFilter,
   DataSourceGetTagKeysOptions,
@@ -38,10 +39,19 @@ import { sqlInterpolateVariable } from './utils/sqlInterpolation';
 import { NominalVariableSupport } from './variables';
 import { AnnotationEditor } from './components/AnnotationEditor';
 import resourceRoutes from './resourceRoutes.json';
-import { badRequestMessage, fetchTags, searchDatasets, tagSearchRange, type TagSource } from './utils/api';
+import {
+  badRequestMessage,
+  fetchRunsByRid,
+  fetchTags,
+  formatRunLabel,
+  searchDatasets,
+  searchRuns,
+  tagSearchRange,
+  type TagSource,
+} from './utils/api';
 import { ridType, ridValueCount } from './utils/rid';
 import { adhocRows } from './utils/adhocFilters';
-import { expandTemplateValues, interpolateRegex, interpolateTagFilters } from './utils/templateValues';
+import { expandTemplateValues, interpolateRegex, interpolateTagFilters, isAllSelected } from './utils/templateValues';
 
 const SIGN_IN_REDIRECT_KEY = 'nominal-sign-in-redirect';
 
@@ -68,10 +78,10 @@ function shouldRedirectToLogin(request: DataQueryRequest<NominalQuery>): boolean
 
 // Grafana asks for the next page of logs with a range that ends at the millisecond of the oldest line
 // it shows, or for oldest-first panels starts at the newest one's, and every query of the panel gets
-// that range. A run keeps each query's oldest and newest lines, so the query's next page can continue
-// from its own line: from the line itself, not its whole millisecond, and from where this query
-// stopped, not where another query did. Runs are keyed by requestId, which Grafana keeps across a
-// run's scroll pages. The map is module-level because Grafana 13 dashboards send scroll requests
+// that range. A scroll session keeps each query's oldest and newest lines, so the query's next page can
+// continue from its own line: from the line itself, not its whole millisecond, and from where this query
+// stopped, not where another query did. Sessions are keyed by requestId, which Grafana keeps across a
+// session's pages. The map is module-level because Grafana 13 dashboards send scroll requests
 // through a different data source instance than the first query.
 interface Edge {
   ms: number;
@@ -82,24 +92,24 @@ interface Edges {
   oldest: Edge;
   newest: Edge;
 }
-interface QueryRun {
+interface QueryScroll {
   query: string;
   edges: Edges;
   // The edges before the last page.
   before?: Edges;
   // Explore's last page of the query, which replay sends again.
   page?: DataFrame;
-  // Ad hoc filter args that no line in the run's first range has. Scroll pages read parts of that range,
+  // Ad hoc filter args that no line in the session's first range has. Scroll pages read parts of that range,
   // so they leave out the filters that need these args without checking again.
   missingArgs?: string[];
 }
-interface Run {
-  // The run's first range starts here; a scroll page that starts later reads newer lines.
+interface ScrollSession {
+  // The session's first range starts here; a scroll page that starts later reads newer lines.
   from: number;
   mixed: boolean;
   // The last scroll page's direction and bound, to tell when Explore asks for that page again.
   bound?: string;
-  queries: Map<string, QueryRun>;
+  queries: Map<string, QueryScroll>;
 }
 
 // A query as sent to the backend. Only request copies carry these fields; saved queries never do.
@@ -107,7 +117,7 @@ interface PageQuery extends NominalQuery {
   // The line a Logs scroll page continues from, and whether the page reads newer lines.
   scrollId?: string;
   scrollNewer?: boolean;
-  // Set on every page that continues a run, including one that has no line to continue from.
+  // Set on every page that continues a scroll session, including one that has no line to continue from.
   scrollPage?: boolean;
   skipAdHocArgs?: string[];
   // The dashboard's ad hoc filters, kept apart so a log query can leave out one whose arg no line has.
@@ -116,9 +126,9 @@ interface PageQuery extends NominalQuery {
   templateSources?: { assetRid?: string; datasetRid?: string };
 }
 
-const runs = new Map<string, Run>();
-// Dashboard Logs panels start a new run, and so a new entry, on every refresh that records a log page.
-const maxRuns = 200;
+const sessions = new Map<string, ScrollSession>();
+// Dashboard Logs panels start a new session, and so a new entry, on every refresh that records a log page.
+const maxSessions = 200;
 
 // The ad hoc filter args that a log query's last first page found no line with, by data source and query
 // signature. The next refresh sends them so its first page leaves those filters out from the start. The
@@ -132,7 +142,7 @@ const widen = (a: Edges, b: Edges): Edges => ({
   oldest: isOlder(b.oldest, a.oldest) ? b.oldest : a.oldest,
   newest: isOlder(a.newest, b.newest) ? b.newest : a.newest,
 });
-// A run's scroll pages repeat its query.
+// A session's scroll pages repeat its query.
 const querySignature = (q: PageQuery) =>
   JSON.stringify([
     q.queryType,
@@ -149,19 +159,19 @@ const querySignature = (q: PageQuery) =>
   ]);
 
 // continuesFrom returns the line a query's scroll page continues from, or undefined for Grafana's range.
-function continuesFrom(run: Run, q: QueryRun, newer: boolean, bound: number): Edge | undefined {
+function continuesFrom(session: ScrollSession, q: QueryScroll, newer: boolean, bound: number): Edge | undefined {
   const edge = newer ? q.edges.newest : q.edges.oldest;
   // A bound at or past the query's own line comes from this or another query's lines. A bound short of
   // it means the lines between are hidden, by a level filter or dedup, or that Grafana lost pages the
-  // run read.
+  // session read.
   if (newer ? bound >= edge.ms : bound <= edge.ms) {
     return edge;
   }
   // A bound past every query's line from before the last page came from that page, whose hidden lines
-  // the run has. That does not hold in a mixed panel, whose other data sources set bounds too.
-  const pastBefore = (other: QueryRun) =>
+  // the session has. That does not hold in a mixed panel, whose other data sources set bounds too.
+  const pastBefore = (other: QueryScroll) =>
     !other.before || (newer ? bound > other.before.newest.ms : bound < other.before.oldest.ms);
-  if (!run.mixed && [...run.queries.values()].every(pastBefore)) {
+  if (!session.mixed && [...session.queries.values()].every(pastBefore)) {
     return edge;
   }
   return undefined;
@@ -180,24 +190,30 @@ function frameEdges(frame: DataFrame): Edges | undefined {
   return all.length ? { oldest: all[all.length - 1], newest: all[0] } : undefined;
 }
 
-// recordPage moves a query's run to take in a response's frame, and keeps page as the query's page to
+// recordPage moves a query's session to take in a response's frame, and keeps page as the query's page to
 // send again. A frame that continued from a line moves only that edge: lines that share a time cannot
 // be ordered by time, so a time comparison cannot tell which of two tied lines is further along. A query
 // whose signature changed starts over, even when its new page has no lines.
-function recordPage(run: Run, target: PageQuery, query: string, frame: DataFrame | undefined, page?: DataFrame) {
-  const last = run.queries.get(target.refId);
+function recordPage(
+  session: ScrollSession,
+  target: PageQuery,
+  query: string,
+  frame: DataFrame | undefined,
+  page?: DataFrame
+) {
+  const last = session.queries.get(target.refId);
   const q = last?.query === query ? last : undefined;
   const edges = frame && frameEdges(frame);
   if (!edges) {
     if (q) {
-      run.queries.set(target.refId, { ...q, before: q.edges });
+      session.queries.set(target.refId, { ...q, before: q.edges });
     } else {
-      run.queries.delete(target.refId);
+      session.queries.delete(target.refId);
     }
     return;
   }
   const side = target.scrollId ? (target.scrollNewer ? 'newest' : 'oldest') : undefined;
-  run.queries.set(target.refId, {
+  session.queries.set(target.refId, {
     query,
     edges: !q ? edges : side ? { ...q.edges, [side]: edges[side] } : widen(q.edges, edges),
     before: q?.edges,
@@ -246,7 +262,7 @@ const scrollStop = 1000;
 // query's recorded edge, so its next page reads them again. A query in reread compares its page with
 // where it was before its last page, which Explore did not show.
 function lastSecond(
-  run: Run,
+  session: ScrollSession,
   frames: DataFrame[],
   newer: boolean,
   edge: number,
@@ -257,7 +273,7 @@ function lastSecond(
   const inSecond = (ms: number) => (newer ? ms >= edge - scrollStop : ms <= edge + scrollStop);
   const side = newer ? 'newest' : 'oldest';
   const fresh = (frame: DataFrame, e: Edge) => {
-    const q = run.queries.get(frame.refId!);
+    const q = session.queries.get(frame.refId!);
     const last = (reread.includes(frame.refId!) ? q?.before : q?.edges)?.[side];
     return (
       !last || (strict.includes(frame.refId!) && e.id !== last.id) || (newer ? isOlder(last, e) : isOlder(e, last))
@@ -297,6 +313,12 @@ function interpolateCatalogSearch(rawSearchText: string, scopedVars: ScopedVars)
   const searchText = getTemplateSrv().replace(rawSearchText, scopedVars, undefined, interpolations);
   return interpolations.some(({ found }) => found === false) ? undefined : searchText;
 }
+
+const interpolateRids = (args: string[], scopedVars: ScopedVars): string[] =>
+  args
+    .flatMap((arg) => getTemplateSrv().replace(arg, scopedVars, 'csv').split(','))
+    .map((rid) => rid.trim())
+    .filter(Boolean);
 
 function assertOneRid(fn: string, rid: string) {
   const count = ridValueCount(rid);
@@ -446,7 +468,7 @@ export class DataSource
 
   private pagedQuery(request: DataQueryRequest<NominalQuery>): Observable<DataQueryResponse> {
     // Mixed-datasource panels prefix each datasource's requestId; their scroll requests do not, and go
-    // through the first query's instance. So a run is keyed by the data source that serves its queries,
+    // through the first query's instance. So a session is keyed by the data source that serves its queries,
     // resolved as the backend query resolves it.
     const mixed = /^mixed-\d+-/;
     const ref = request.targets[0]?.datasource;
@@ -454,22 +476,22 @@ export class DataSource
     const servedUid = (served?.rawRef ?? served)?.uid ?? this.uid;
     const key = `${servedUid}|${request.requestId.replace(mixed, '')}`;
     const explore = request.app === CoreApp.Explore;
-    // Explore keeps one requestId per pane for every run, so only its scroll pages, which Grafana marks,
-    // continue a run.
+    // Explore keeps one requestId per pane for every session, so only its scroll pages, which Grafana marks,
+    // continue a session.
     const scroll =
       !explore ||
       request.targets.some((t) => (t as { supportingQueryType?: string }).supportingQueryType === 'infiniteScroll');
     const from = request.range.from.valueOf();
     const to = request.range.to.valueOf();
-    const last = runs.get(key);
-    const run: Run = scroll && last ? last : { from, mixed: false, queries: new Map() };
-    run.mixed ||= mixed.test(request.requestId);
-    if (run !== last) {
-      runs.delete(key);
+    const last = sessions.get(key);
+    const session: ScrollSession = scroll && last ? last : { from, mixed: false, queries: new Map() };
+    session.mixed ||= mixed.test(request.requestId);
+    if (session !== last) {
+      sessions.delete(key);
     }
-    const newer = from > run.from;
+    const newer = from > session.from;
     const bound = newer ? from : to;
-    // A run continues only a query that is the same once variables and filters are applied. The interval
+    // A session continues only a query that is the same once variables and filters are applied. The interval
     // follows each page's range, so it stays out of the comparison.
     const stableVars = Object.fromEntries(
       Object.entries(request.scopedVars ?? {}).filter(([name]) => !['__interval', '__interval_ms'].includes(name))
@@ -477,13 +499,13 @@ export class DataSource
     const signatures = new Map(
       request.targets.map((t) => [t.refId, querySignature(this.applyTemplateVariables(t, stableVars, request.filters))])
     );
-    const current: Run = {
-      ...run,
-      queries: new Map([...run.queries].filter(([refId, q]) => q.query === signatures.get(refId))),
+    const current: ScrollSession = {
+      ...session,
+      queries: new Map([...session.queries].filter(([refId, q]) => q.query === signatures.get(refId))),
     };
     const targets = request.targets.map((target): PageQuery => {
       const q = current.queries.get(target.refId);
-      if (run !== last || !q) {
+      if (session !== last || !q) {
         const hint = missingArgHints.get(`${servedUid}|${signatures.get(target.refId)}`);
         return hint ? { ...target, skipAdHocArgs: hint } : target;
       }
@@ -497,8 +519,8 @@ export class DataSource
     });
     return super.query({ ...request, targets }).pipe(
       map((response) => {
-        const repeated = explore && scroll && run.bound === `${newer} ${bound}`;
-        run.bound = `${newer} ${bound}`;
+        const repeated = explore && scroll && session.bound === `${newer} ${bound}`;
+        session.bound = `${newer} ${bound}`;
         const logs: DataFrame[] = response.data.filter(isLog);
         targets
           .filter((t) => !t.scrollPage)
@@ -531,7 +553,7 @@ export class DataSource
         // A Compute page that continues from a line holds only lines past it, and maybe that line again.
         const strict = targets.flatMap((t) => (t.scrollId && t.queryType !== QUERY_TYPE_SQL ? [t.refId] : []));
         const held =
-          run === last
+          session === last
             ? lastSecond(current, logs, newer, newer ? to : from, Boolean(response.errors?.length), reread, strict)
             : undefined;
         const data = response.data.map((frame: DataFrame) => (held && isLog(frame) ? without(frame, held) : frame));
@@ -540,32 +562,32 @@ export class DataSource
           const page = isLog(frame) && current.queries.get(frame.refId!)?.page;
           return repeated && page ? withLines(frame, page) : frame;
         });
-        // Explore drops a whole scroll page when any query in it errors, so that page must not move a run.
+        // Explore drops a whole scroll page when any query in it errors, so that page must not move a session.
         if (!(explore && scroll && response.state === LoadingState.Error)) {
           const logFrames = data.filter(isLog);
           targets.forEach((target) =>
             recordPage(
-              run,
+              session,
               target,
               signatures.get(target.refId)!,
               logFrames.find((f) => f.refId === target.refId),
               explore ? merged.find((f) => isLog(f) && f.refId === target.refId) : undefined
             )
           );
-          // Only a run that recorded a log page is kept: requests without logs would evict the runs of
-          // Logs panels that are mid-scroll. Re-inserting moves the run to the end of the map, so the
-          // cap evicts the least recently used. A late scroll page of a replaced Explore run puts that
-          // run back on purpose: Grafana does not cancel it and shows it over the newer run.
-          if (run.queries.size > 0) {
-            runs.delete(key);
-            runs.set(key, run);
-            if (runs.size > maxRuns) {
-              runs.delete(runs.keys().next().value!);
+          // Only a session that recorded a log page is kept: requests without logs would evict the sessions of
+          // Logs panels that are mid-scroll. Re-inserting moves the session to the end of the map, so the
+          // cap evicts the least recently used. A late scroll page of a replaced Explore session puts that
+          // session back on purpose: Grafana does not cancel it and shows it over the newer session.
+          if (session.queries.size > 0) {
+            sessions.delete(key);
+            sessions.set(key, session);
+            if (sessions.size > maxSessions) {
+              sessions.delete(sessions.keys().next().value!);
             }
           }
-          // Bounds memory. Runs are per data source, so one open pane can hold several; 6 covers two panes
+          // Bounds memory. Sessions are per data source, so one open pane can hold several; 6 covers two panes
           // with several Nominal data sources each.
-          const paged = [...runs.values()].filter((r) => [...r.queries.values()].some((q) => q.page));
+          const paged = [...sessions.values()].filter((r) => [...r.queries.values()].some((q) => q.page));
           paged.slice(0, -6).forEach((r) => r.queries.forEach((q) => delete q.page));
         }
         return { ...response, data: merged };
@@ -666,11 +688,7 @@ export class DataSource
     if (query.queryType === QUERY_TYPE_EVENTS) {
       return {
         ...query,
-        assetRids: getTemplateSrv()
-          .replace(query.assetRid || '', scopedVars, 'csv')
-          .split(',')
-          .map((rid) => rid.trim())
-          .filter(Boolean),
+        assetRids: interpolateRids([query.assetRid || ''], scopedVars),
         // A multi-value variable becomes one label per value.
         eventLabels: query.eventLabels?.flatMap((label) => expandTemplateValues(label, scopedVars)).filter(Boolean),
       };
@@ -746,6 +764,33 @@ export class DataSource
       const dataScopeName = dataScopeNameRaw ? getTemplateSrv().replace(dataScopeNameRaw, scopedVars) : '';
       const searchText = interpolateCatalogSearch(searchTextRaw, scopedVars);
       return searchText === undefined ? [] : this.fetchChannelVariables(assetRid, dataScopeName, searchText, requestId);
+    }
+
+    const runsMatch = trimmedQuery.match(/^runs(?:\(([^)]*)\))?$/i);
+    if (runsMatch) {
+      const args = (runsMatch[1] ?? '').split(',').map((arg) => arg.trim());
+      const searchTextRaw = args[args.length - 1].includes('__searchFilter') ? args.pop()! : '';
+      const searchText = interpolateCatalogSearch(searchTextRaw, scopedVars);
+      // A variable on All means every run, as with no argument. One that resolves to nothing names no asset.
+      const all = args.some((arg) => isAllSelected(arg, scopedVars));
+      const assetRids = all ? [] : interpolateRids(args, scopedVars);
+      return searchText === undefined ||
+        (!all && args.some(Boolean) && assetRids.length === 0) ||
+        assetRids.some((rid) => rid.includes('$'))
+        ? []
+        : this.fetchRunVariables(assetRids, searchText, scopedVars, requestId);
+    }
+
+    const runBoundMatch = trimmedQuery.match(/^run(start|end)\(([^)]*)\)$/i);
+    if (runBoundMatch) {
+      const args = runBoundMatch[2].split(',').map((arg) => arg.trim());
+      const runRids = interpolateRids(args, scopedVars);
+      // All has no single start or end, and an unresolved variable names no run.
+      const unusable =
+        args.some((arg) => isAllSelected(arg, scopedVars)) ||
+        runRids.length === 0 ||
+        runRids.some((rid) => rid.includes('$'));
+      return unusable ? [] : this.fetchRunBoundVariable(runRids, runBoundMatch[1].toLowerCase() as 'start' | 'end');
     }
 
     const tagMatch = trimmedQuery.match(/^(tagKeys|tagValues)\(([^)]*)\)$/i);
@@ -826,6 +871,41 @@ export class DataSource
       text: counts.get(name)! > 1 ? `${name} (${rid})` : name,
       value: rid,
     }));
+  }
+
+  private async fetchRunVariables(
+    assetRids: string[],
+    searchText: string,
+    scopedVars: ScopedVars,
+    requestId?: string
+  ): Promise<MetricFindValue[]> {
+    const runs = await searchRuns(this.url, { assetRids, searchText }, requestId).catch((error) => {
+      throw variableQueryError(error, 'runs');
+    });
+    // Variable requests carry no time zone, but on a Scenes dashboard the __timezone macro resolves to it.
+    const timeZone = getTemplateSrv().replace('${__timezone}', scopedVars);
+    const zone = timeZone === '${__timezone}' ? InternalTimeZones.default : timeZone;
+    const labels = runs.map((run) => formatRunLabel(run, zone));
+    const counts = new Map<string, number>();
+    labels.forEach((label) => counts.set(label, (counts.get(label) ?? 0) + 1));
+    // Dropdown options show only their text, so runs that share a label also show their run number.
+    return runs.map((run, i) => ({
+      text: counts.get(labels[i])! > 1 ? `${labels[i]} #${run.runNumber}` : labels[i],
+      value: run.rid,
+    }));
+  }
+
+  private async fetchRunBoundVariable(runRids: string[], bound: 'start' | 'end'): Promise<MetricFindValue[]> {
+    const runs = await fetchRunsByRid(this.url, runRids).catch((error) => {
+      throw variableQueryError(error, 'runs');
+    });
+    if (runs.length === 0) {
+      return [];
+    }
+    const ends = runs.map((run) => run.endMs ?? Infinity);
+    const ms = bound === 'start' ? Math.min(...runs.map((run) => run.startMs)) : Math.max(...ends);
+    const value = Number.isFinite(ms) ? String(ms) : 'now';
+    return [{ text: value, value }];
   }
 
   private async fetchDatascopeVariables(assetRid: string): Promise<MetricFindValue[]> {

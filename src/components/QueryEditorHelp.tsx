@@ -101,6 +101,10 @@ export function QueryEditorHelp({ onClickExample }: QueryEditorHelpProps<Nominal
         <br />
         <code className={styles.code}>{'datascopes(${asset})'}</code>
         <br />
+        <code className={styles.code}>{'runs(${asset})'}</code>
+        <br />
+        <code className={styles.code}>{'runstart(${run}) / runend(${run})'}</code>
+        <br />
         <code className={styles.code}>{'channels(${asset}, ${datascope})'}</code>
         <br />
         <code className={styles.code}>{'channels(${dataset})'}</code>

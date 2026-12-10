@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"runtime/debug"
@@ -62,7 +63,9 @@ type ttlCache[V any] struct {
 
 	mu      sync.Mutex
 	entries map[string]ttlCacheEntry[V] // guarded by mu
-	group   singleflight.Group
+	// lastSweep is when expired entries were last dropped; guarded by mu.
+	lastSweep time.Time
+	group     singleflight.Group
 }
 
 func newTTLCache[V any](ttl time.Duration) *ttlCache[V] {
@@ -89,9 +92,15 @@ func (c *ttlCache[V]) store(key string, value V, err error) {
 	if err != nil {
 		ttl = c.failureTTL
 	}
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = ttlCacheEntry[V]{value: value, err: err, expiresAt: time.Now().Add(ttl)}
+	// lookup only skips expired entries, so drop them once per ttl to keep the map from growing.
+	if now.Sub(c.lastSweep) >= c.ttl {
+		maps.DeleteFunc(c.entries, func(_ string, e ttlCacheEntry[V]) bool { return !now.Before(e.expiresAt) })
+		c.lastSweep = now
+	}
+	c.entries[key] = ttlCacheEntry[V]{value: value, err: err, expiresAt: now.Add(ttl)}
 }
 
 // get returns the cached result for key, coalescing concurrent misses for the

@@ -191,6 +191,16 @@ func TestLiveNominalCheckHealthIntegration(t *testing.T) {
 	}
 }
 
+// TestLiveNominalRunSearch lists runs through the runs route with no filters.
+func TestLiveNominalRunSearch(t *testing.T) {
+	ds := liveNominalDatasource(t, liveNominalSettings(t))
+	resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: "runs", Method: http.MethodPost, Body: []byte(`{}`)})
+	var runs []runItem
+	if err := json.Unmarshal(resp.Body, &runs); resp.Status != http.StatusOK || err != nil {
+		t.Fatalf("status %d, %v; body = %s", resp.Status, err, resp.Body)
+	}
+}
+
 // TestLiveNominalQueries writes every fixture to one temporary dataset before waiting for ingest,
 // so a run waits for ingest once.
 func TestLiveNominalQueries(t *testing.T) {

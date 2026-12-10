@@ -42,8 +42,8 @@ type NominalQueryModel struct {
 	// AdHocFilters are the dashboard's ad hoc filters, kept apart from TagFilters so a log query can
 	// leave out one whose arg no line has.
 	AdHocFilters []TagFilter `json:"adHocFilters,omitempty"`
-	// SkipAdHocArgs are the args the first page of a log run found no line with. The run's scroll
-	// pages leave out the ad hoc rows that need them.
+	// SkipAdHocArgs are the args the first page of a scroll session found no line with. The session's
+	// scroll pages leave out the ad hoc rows that need them.
 	SkipAdHocArgs []string `json:"skipAdHocArgs,omitempty"`
 
 	// SplitByTags returns one series per combination of these tag values. Ignored for log channels.
@@ -68,7 +68,7 @@ type NominalQueryModel struct {
 	// ScrollNewer marks a page that reads newer lines.
 	ScrollID    string `json:"scrollId,omitempty"`
 	ScrollNewer bool   `json:"scrollNewer,omitempty"`
-	// ScrollPage marks every page that continues a run, with or without a line to continue from.
+	// ScrollPage marks every page that continues a scroll session, with or without a line to continue from.
 	ScrollPage bool `json:"scrollPage,omitempty"`
 
 	// ChannelUnit is runtime-only; populated by inferChannelMetadata at QueryData time.

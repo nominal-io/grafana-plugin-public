@@ -26,7 +26,7 @@ const VARIABLE_REFERENCE = /^(?:\$(\w+)|\$\{(\w+)(?::[^}]*)?\}|\[\[(\w+)(?::[^\]
 
 /** Whether the text is exactly one variable and that variable is set to All. A repeated panel's own value is
  *  never All. */
-const isAllSelected = (text: string, scopedVars?: ScopedVars): boolean => {
+export const isAllSelected = (text: string, scopedVars?: ScopedVars): boolean => {
   const name = VARIABLE_REFERENCE.exec(text)?.slice(1).find(Boolean);
   if (!name || scopedVars?.[name]) {
     return false;

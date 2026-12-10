@@ -24,10 +24,10 @@ const (
 	maxDatasetSearchPages = 20
 )
 
-// The SQL and dataset services share one gRPC connection, which needs an https base URL.
+// The SQL, dataset and run services share one gRPC connection, which needs an https base URL.
 var (
-	errNoSQLService     = errors.New("SQL queries need an https Nominal API base URL")
-	errNoDatasetService = status.Error(codes.FailedPrecondition, "Datasets need an https Nominal API base URL")
+	errNoSQLService  = errors.New("SQL queries need an https Nominal API base URL")
+	errNoGRPCService = status.Error(codes.FailedPrecondition, "Datasets and runs need an https Nominal API base URL")
 )
 
 type datasetItem struct {
@@ -46,8 +46,8 @@ type datasetSearchResponse struct {
 	Partial   bool          `json:"partial"`
 }
 
-// datasetContext bounds a dataset call like the other resource routes and attaches the caller's token.
-func datasetContext(ctx context.Context, config *models.PluginSettings) (context.Context, context.CancelFunc) {
+// grpcContext bounds a gRPC call like the other resource routes and attaches the caller's token.
+func grpcContext(ctx context.Context, config *models.PluginSettings) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(ctx, resourceRequestTimeout)
 	return withBearerToken(ctx, bearertoken.Token(config.Secrets.AuthToken)), cancel
 }
@@ -55,23 +55,24 @@ func datasetContext(ctx context.Context, config *models.PluginSettings) (context
 // searchDatasets returns up to maxResults non-archived datasets, most recently ingested first. A
 // maxResults of zero or less means the default; values above 1000 are capped. A page that fails
 // after earlier pages succeeded ends the search with what was collected.
-func (d *Datasource) searchDatasets(ctx context.Context, config *models.PluginSettings, searchText string, maxResults int) (datasetSearchResponse, error) {
+func (d *Datasource) searchDatasets(ctx context.Context, config *models.PluginSettings, search assetsVariableRequest) (datasetSearchResponse, error) {
 	if d.datasetService == nil {
-		return datasetSearchResponse{}, errNoDatasetService
+		return datasetSearchResponse{}, errNoGRPCService
 	}
+	maxResults := search.MaxResults
 	if maxResults <= 0 {
 		maxResults = defaultDatasetSearchResults
 	}
 	maxResults = min(maxResults, maxDatasetSearchResults)
 
 	queries := []*datasetsv1.DatasetQuery{{Query: &datasetsv1.DatasetQuery_IsArchived{IsArchived: false}}}
-	if searchText = strings.TrimSpace(searchText); searchText != "" {
+	if searchText := strings.TrimSpace(search.SearchText); searchText != "" {
 		queries = append(queries, &datasetsv1.DatasetQuery{Query: &datasetsv1.DatasetQuery_SearchText{SearchText: searchText}})
 	}
 	if config.WorkspaceRid != "" {
 		queries = append(queries, &datasetsv1.DatasetQuery{Query: &datasetsv1.DatasetQuery_WorkspaceRid{WorkspaceRid: config.WorkspaceRid}})
 	}
-	ctx, cancel := datasetContext(ctx, config)
+	ctx, cancel := grpcContext(ctx, config)
 	defer cancel()
 	req := &datasetsv1.SearchDatasetsRequest{
 		Query:    &datasetsv1.DatasetQuery{Query: &datasetsv1.DatasetQuery_And{And: &datasetsv1.DatasetQueryList{Queries: queries}}},
@@ -104,13 +105,13 @@ func (d *Datasource) searchDatasets(ctx context.Context, config *models.PluginSe
 }
 
 // datasetsByRid resolves datasets by RID. The API leaves out RIDs it does not know.
-func (d *Datasource) datasetsByRid(ctx context.Context, config *models.PluginSettings, rids []string) ([]datasetItem, error) {
+func (d *Datasource) datasetsByRid(ctx context.Context, config *models.PluginSettings, req ridsRequest) ([]datasetItem, error) {
 	if d.datasetService == nil {
-		return nil, errNoDatasetService
+		return nil, errNoGRPCService
 	}
-	ctx, cancel := datasetContext(ctx, config)
+	ctx, cancel := grpcContext(ctx, config)
 	defer cancel()
-	resp, err := d.datasetService.BatchGetDatasets(ctx, &datasetsv1.BatchGetDatasetsRequest{DatasetRids: rids})
+	resp, err := d.datasetService.BatchGetDatasets(ctx, &datasetsv1.BatchGetDatasetsRequest{DatasetRids: req.Rids})
 	if err != nil {
 		return nil, err
 	}

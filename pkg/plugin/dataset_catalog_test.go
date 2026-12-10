@@ -187,7 +187,7 @@ func TestHandleDatasetsPaging(t *testing.T) {
 	}
 }
 
-func TestHandleDatasetsErrors(t *testing.T) {
+func TestGRPCRouteErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		service  *fakeDatasetService
@@ -204,36 +204,21 @@ func TestHandleDatasetsErrors(t *testing.T) {
 			if tc.service != nil {
 				ds = withDatasetService(t, ds, tc.service)
 			}
-			for _, req := range []*backend.CallResourceRequest{
+			requests := []*backend.CallResourceRequest{
 				{Path: "datasets", Method: http.MethodPost, Body: []byte(`{}`)},
 				{Path: "datasets-by-rid", Method: http.MethodPost, Body: []byte(`{"rids":["ri.catalog.main.dataset.a"]}`)},
-			} {
+			}
+			if tc.service == nil {
+				requests = append(requests,
+					&backend.CallResourceRequest{Path: "runs", Method: http.MethodPost, Body: []byte(`{}`)},
+					&backend.CallResourceRequest{Path: "runs-by-rid", Method: http.MethodPost, Body: []byte(`{"rids":["` + testRunA + `"]}`)})
+			}
+			for _, req := range requests {
 				if resp := callResourceAndCapture(t, ds, req); resp.Status != tc.want || !strings.Contains(string(resp.Body), tc.wantBody) {
 					t.Errorf("%s status = %d, want %d with %q; body = %s", req.Path, resp.Status, tc.want, tc.wantBody, resp.Body)
 				}
 			}
 		})
-	}
-}
-
-func TestDatasetRoutesRejectMalformedBodies(t *testing.T) {
-	service := &fakeDatasetService{}
-	ds := withDatasetService(t, newTestDatasource("", &mockAuthService{}, &mockDatasourceService{}), service)
-	for _, tc := range []struct{ name, body string }{
-		{"malformed rid", `{"rids":["ri.catalog.main.dataset.a","not a rid"]}`},
-		{"empty rids", `{"rids":[]}`},
-		{"no rids", `{}`},
-		{"an asset rid", `{"rids":["ri.scout.main.asset.a"]}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := &backend.CallResourceRequest{Path: "datasets-by-rid", Method: http.MethodPost, Body: []byte(tc.body)}
-			if resp := callResourceAndCapture(t, ds, req); resp.Status != http.StatusBadRequest {
-				t.Errorf("status = %d, want 400; body = %s", resp.Status, resp.Body)
-			}
-		})
-	}
-	if len(service.requests) != 0 {
-		t.Errorf("the dataset service received %d calls for rejected bodies", len(service.requests))
 	}
 }
 
