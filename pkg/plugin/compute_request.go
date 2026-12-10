@@ -85,10 +85,10 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 	splitKeys := uniqueStringConstants(qm.SplitByTags)
 	arrowFormat := computeapi.New_OutputFormat(computeapi.OutputFormat_ARROW_V4)
 
-	switch qm.ChannelDataType {
+	switch qm.valueType() {
 	case ChannelDataTypeString:
 		selected := computeapi1.NewEnumSeriesFromSelectTags(computeapi1.EnumSelectTagsSeries{
-			Input:   computeapi1.NewEnumSeriesFromSelectEnum(selectSeries),
+			Input:   enumInput(qm, selectSeries),
 			TagKeys: splitKeys,
 		})
 		enumTimeShiftSeries := computeapi1.EnumTimeShiftSeries{
@@ -130,7 +130,7 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 
 	default:
 		selected := computeapi1.NewNumericSeriesFromSelectTags(computeapi1.NumericSelectTagsSeries{
-			Input:   computeapi1.NewNumericSeriesFromSelectNumeric(selectSeries),
+			Input:   numericInput(qm, selectSeries),
 			TagKeys: splitKeys,
 		})
 		if slices.Contains(qm.Aggregations, AggLTTB) {
@@ -159,6 +159,33 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 			NumericOutputFields: &outputFields,
 		}, requestRange
 	}
+}
+
+// numericInput returns the numeric series a query reads: the channel, or one field of a struct
+// channel. Rows where the field is missing or not a number are left out.
+func numericInput(qm NominalQueryModel, sel computeapi1.SelectSeries) computeapi1.NumericSeries {
+	if qm.ChannelDataType != ChannelDataTypeStruct {
+		return computeapi1.NewNumericSeriesFromSelectNumeric(sel)
+	}
+	return computeapi1.NewNumericSeriesFromExtractFromStruct(computeapi1.ExtractNumericFromStructSeries{
+		Input:     computeapi1.NewStructSeriesFromSelectStruct(sel),
+		FieldPath: structFieldPath(qm),
+	})
+}
+
+// enumInput returns the string series a query reads: the channel, or one field of a struct channel.
+func enumInput(qm NominalQueryModel, sel computeapi1.SelectSeries) computeapi1.EnumSeries {
+	if qm.ChannelDataType != ChannelDataTypeStruct {
+		return computeapi1.NewEnumSeriesFromSelectEnum(sel)
+	}
+	return computeapi1.NewEnumSeriesFromExtractFromStruct(computeapi1.ExtractEnumFromStructSeries{
+		Input:     computeapi1.NewStructSeriesFromSelectStruct(sel),
+		FieldPath: structFieldPath(qm),
+	})
+}
+
+func structFieldPath(qm NominalQueryModel) []computeapi.StringConstant {
+	return []computeapi.StringConstant{computeapi.NewStringConstantFromLiteral(qm.StructFieldPath)}
 }
 
 // computeTagFilters returns every row sent to Compute: the reserved rows of an asset or

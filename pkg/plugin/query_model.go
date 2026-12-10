@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
@@ -29,6 +30,14 @@ type NominalQueryModel struct {
 	Channel         string `json:"channel"`
 	DataScopeName   string `json:"dataScopeName"`
 	ChannelDataType string `json:"channelDataType"`
+	// StructFieldPath picks the field a struct channel query reads, such as `meta.span.max` or
+	// `items[0].value`. StructFieldType is that field's type, numeric (the default) or string.
+	StructFieldPath string `json:"structFieldPath,omitempty"`
+	StructFieldType string `json:"structFieldType,omitempty"`
+	// StructFieldPathSource is the field path's text before interpolation, set when it holds a
+	// variable. It is kept apart from TemplateSources, since a variable in the path does not change
+	// the channel's type.
+	StructFieldPathSource string `json:"structFieldPathSource,omitempty"`
 	// TemplateSources holds each templated field's text before interpolation, so errors can name the
 	// variable and a channel whose name or source a variable picked has its type looked up.
 	TemplateSources templateSources `json:"templateSources"`
@@ -94,18 +103,85 @@ const (
 	ChannelDataTypeNumeric = "numeric"
 	ChannelDataTypeString  = "string"
 	ChannelDataTypeLog     = "log"
+	ChannelDataTypeStruct  = "struct"
 )
 
-const supportedChannelTypesText = "This data source can query numeric, string and log channels."
+const supportedChannelTypesText = "This data source can query numeric, string, log and struct channels."
 
 // supportedChannelDataType reports whether a query can read a channel of this type. An empty
 // type is an untyped channel, queried as numeric.
 func supportedChannelDataType(t string) bool {
 	switch t {
-	case "", ChannelDataTypeNumeric, ChannelDataTypeString, ChannelDataTypeLog:
+	case "", ChannelDataTypeNumeric, ChannelDataTypeString, ChannelDataTypeLog, ChannelDataTypeStruct:
 		return true
 	}
 	return false
+}
+
+// valueType is the type of the values a query reads: the channel's type, or for a struct channel
+// the type of the field it reads.
+func (qm NominalQueryModel) valueType() string {
+	if qm.ChannelDataType == ChannelDataTypeStruct {
+		return cmp.Or(qm.StructFieldType, ChannelDataTypeNumeric)
+	}
+	return qm.ChannelDataType
+}
+
+// seriesName names the query's series: the channel, followed by the field of a struct channel.
+func (qm NominalQueryModel) seriesName() string {
+	if qm.ChannelDataType == ChannelDataTypeStruct {
+		return qm.Channel + "." + qm.StructFieldPath
+	}
+	return qm.Channel
+}
+
+// structFieldError checks the field a struct channel query reads.
+func (qm NominalQueryModel) structFieldError() error {
+	path, raw := strings.TrimSpace(qm.StructFieldPath), qm.StructFieldPathSource
+	if raw != "" {
+		switch {
+		case path == "":
+			return fmt.Errorf("Field path is `%s`, currently empty. Check that variable.", raw) //nolint:staticcheck // user-facing message
+		// A multi-value variable interpolates to {a,b}.
+		case strings.HasPrefix(path, "{") && strings.HasSuffix(path, "}") && strings.Contains(path, ","):
+			return fmt.Errorf("Field path is `%s`, currently `%s`. The field path takes a single value.", raw, path) //nolint:staticcheck // user-facing message
+		}
+	}
+	if path == "" {
+		return fmt.Errorf("Channel `%s` is a struct channel. Set a field path to read one of its fields.", qm.Channel) //nolint:staticcheck // user-facing message
+	}
+	if err := unresolvedVariableError(qm.StructFieldPath); err != nil {
+		return err
+	}
+	if !validStructFieldPath(path) {
+		return fmt.Errorf("Field path `%s` is not valid. Use keys separated by dots and [n] for array elements, for example items[0].value.", path) //nolint:staticcheck // user-facing message
+	}
+	switch qm.StructFieldType {
+	case "", ChannelDataTypeNumeric, ChannelDataTypeString:
+		return nil
+	}
+	return fmt.Errorf("Field type `%s` is not numeric or string.", qm.StructFieldType) //nolint:staticcheck // user-facing message
+}
+
+// A field path is keys and [n] indices, with a dot or nothing between them. A key is any run of
+// characters other than `.`, `[` and `]`.
+var (
+	structFieldPathPattern  = regexp.MustCompile(`^(?:[^.\[\]]+|\[\d+\])(?:\.?(?:[^.\[\]]+|\[\d+\]))*$`)
+	structFieldIndexPattern = regexp.MustCompile(`\[(\d+)\]`)
+)
+
+// validStructFieldPath reports whether path is a field path Compute can read. An index must fit in
+// a 32-bit signed integer.
+func validStructFieldPath(path string) bool {
+	if !structFieldPathPattern.MatchString(path) {
+		return false
+	}
+	for _, m := range structFieldIndexPattern.FindAllStringSubmatch(path, -1) {
+		if _, err := strconv.ParseInt(m[1], 10, 32); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // channelTypeName names a channel type with its article, such as "a numeric" or "an unknown". An
@@ -417,6 +493,13 @@ func finishComputeQuery(p preparedQuery, savedType string) (preparedQuery, *back
 			fmt.Sprintf("Channel `%s` is %s channel. %s", qm.Channel, channelTypeName(qm.ChannelDataType), supportedChannelTypesText))
 		return preparedQuery{}, &response
 	}
+	if qm.ChannelDataType == ChannelDataTypeStruct {
+		if err := qm.structFieldError(); err != nil {
+			response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, err.Error())
+			return preparedQuery{}, &response
+		}
+		qm.StructFieldPath = strings.TrimSpace(qm.StructFieldPath)
+	}
 	// A dataset variable can switch the source to one where the channel is not a log.
 	if savedType == ChannelDataTypeLog && qm.ChannelDataType != ChannelDataTypeLog &&
 		(qm.LogSearch != "" || slices.ContainsFunc(qm.TagFilters, TagFilter.isRegex)) {
@@ -511,7 +594,7 @@ func (e *NominalQueryExecution) resolveRun(ctx context.Context, qm *NominalQuery
 
 func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
 	qm.ExplicitAggregations = len(qm.Aggregations) > 0
-	if qm.ChannelDataType == ChannelDataTypeString || qm.ChannelDataType == ChannelDataTypeLog {
+	if t := qm.valueType(); t == ChannelDataTypeString || t == ChannelDataTypeLog {
 		return nil
 	}
 

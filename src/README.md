@@ -120,6 +120,10 @@ Categorical telemetry: states, modes, fault codes.
 
 A **State Timeline** panel colors each segment by string value over time, making state transitions visible at a glance. It's the right default for any signal that spends meaningful time in each state. For infrequent transitions or audit-style readouts, a **Table** panel reads more cleanly, with one row per value change and its timestamp.
 
+### Struct
+
+Records with named fields, for example from ROS or MCAP ingest. A Compute query reads one field of a struct channel as a numeric or string series. After you pick a struct channel, enter the field in **Field**: keys separated by dots and `[n]` for array elements, counted from 0, for example `meta.span.max` or `items[0].value`. A key that itself contains a dot cannot be read, and a path that breaks these rules fails with a message that says so. The field can hold a single-value `$variable`. Then choose **Numeric** or **String**. A numeric field takes the same aggregations as a numeric channel, and a string field aggregates by **Mode** like a string channel. Points where the field is missing or is not of the chosen type are left out, so a wrong path returns no data rather than an error. The panel then shows a warning that names the path. The legend names each series `<channel>.<path>`. A query on a struct channel without a field fails with a message asking for one. To read the whole struct as JSON, use a SQL query on `points_struct`.
+
 ### Log
 
 Event-style records with a message field. Grafana's **Logs** panel renders Nominal log records inline with other telemetry from the same dashboard; pair it with a numeric or string panel for an at-a-glance correlation between signals and logs.

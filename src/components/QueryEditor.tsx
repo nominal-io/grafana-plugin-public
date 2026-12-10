@@ -30,6 +30,7 @@ import { toAggregationComboboxOptions, toChannelOption } from './queryBuilder/qu
 import { SqlQueryEditor } from './SqlQueryEditor';
 import { TagSection } from './TagFilterRows';
 import { LogSearch } from './LogSearch';
+import { StructField } from './StructField';
 import { NominalSignIn } from './NominalSignIn';
 
 type Props = QueryEditorProps<DataSource, NominalQuery, NominalDataSourceOptions>;
@@ -91,6 +92,8 @@ const getStyles = (theme: GrafanaTheme2) => ({
   }),
   // The notice describes the options in the dataset menu, so it shows only while the menu is open: the Combobox
   // sets aria-expanded on its input, which must sit in the element directly before the notice.
+  // Puts a row of a flex-wrap Stack on a line of its own, so the controls after it start a new line too.
+  ownLine: css({ flexBasis: '100%' }),
   searchNotice: css({
     color: theme.colors.text.secondary,
     display: 'none',
@@ -304,6 +307,16 @@ function BuilderQueryEditor({
                 </InlineField>
               )}
 
+              {query?.channel && channel.channelDataType === 'struct' && (
+                <div className={styles.ownLine}>
+                  <StructField
+                    query={query}
+                    onChange={onChangeIfChanged}
+                    failed={Boolean(data?.errors?.some((error) => error.refId === query.refId))}
+                  />
+                </div>
+              )}
+
               {query?.channel && (
                 <InlineField label="Aggregation(s)" tooltip={aggregation.aggregationState.tooltip}>
                   {aggregation.aggregationState.kind === 'string' ? (
@@ -380,6 +393,8 @@ const FIELD_API = {
   channel: QUERY_TYPE_COMPUTE,
   dataScopeName: QUERY_TYPE_COMPUTE,
   channelDataType: QUERY_TYPE_COMPUTE,
+  structFieldPath: QUERY_TYPE_COMPUTE,
+  structFieldType: QUERY_TYPE_COMPUTE,
   aggregations: QUERY_TYPE_COMPUTE,
   tagFilters: QUERY_TYPE_COMPUTE,
   splitByTags: QUERY_TYPE_COMPUTE,
@@ -395,9 +410,17 @@ const FIELD_API = {
 const ownedBy = (api: QueryAPI) => (key: string) => FIELD_API[key as keyof typeof FIELD_API] === api;
 
 // Fields a saved query can hold that the editor drops on the next edit: ones NominalQuery no longer has, and
-// templateSources, which a query copied from a panel carries. It names the panel's variables for the RIDs as
-// copied, so it is wrong once a RID field changes.
-const DISCARDED_FIELDS = ['assetInputMethod', 'buckets', 'constant', 'queryText', 'templateSources', 'templateVariables'];
+// templateSources and structFieldPathSource, which a query copied from a panel carries. They name the panel's
+// variables for the fields as copied, so they are wrong once those fields change.
+const DISCARDED_FIELDS = [
+  'assetInputMethod',
+  'buckets',
+  'constant',
+  'queryText',
+  'structFieldPathSource',
+  'templateSources',
+  'templateVariables',
+];
 const isDiscarded = (key: string) => DISCARDED_FIELDS.includes(key);
 
 // A field whose value is undefined was already removed, so it is not moved or restored.
