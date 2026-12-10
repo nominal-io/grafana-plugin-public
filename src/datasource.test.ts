@@ -73,7 +73,11 @@ const mockVariables = (vars: Record<string, string | string[]>, allNames: string
   mockTemplateSrv.getVariables.mockReturnValue(allNames.map((name) => ({ name, current: { value: ['$__all'] } })));
 };
 
-const mockTemplateSrv = { replace: jest.fn(replaceScopedVariable), getVariables: jest.fn((): unknown[] => []) };
+const mockTemplateSrv = {
+  replace: jest.fn(replaceScopedVariable),
+  getVariables: jest.fn((): unknown[] => []),
+  containsTemplate: (text?: string) => /\$\w|\$\{\w|\[\[\w/.test(text ?? ''),
+};
 const mockBackendSrv = { post: jest.fn() };
 
 beforeEach(() => {
@@ -668,9 +672,25 @@ describe('template sources', () => {
     [{ runRid: '$all' }, { runRid: '$all' }],
     [{ queryType: 'sql', rawSql: 'SELECT 1', assetRid: '$asset' }, undefined],
     [{ assetRid: 'ri.scout.main.asset.1', templateSources: { runRid: '$run' } } as Partial<NominalQuery>, undefined],
+    [{ assetRid: 'ri.scout.main.asset.1', channel: '$channel' }, { channel: '$channel' }],
+    [{ assetRid: 'ri.scout.main.asset.1', dataScopeName: '${scope}' }, { dataScopeName: '${scope}' }],
+    [{ assetRid: 'ri.scout.main.asset.1', dataScopeName: 'default', channel: 'temp' }, undefined],
+    [{ assetRid: 'ri.scout.main.asset.1', channel: '[[channel]]' }, { channel: '[[channel]]' }],
   ])('names the variable behind %j', (query, want) => {
     const [copy] = createDataSource().interpolateVariablesInQueries([{ refId: 'A', ...query }], {});
     expect((copy as { templateSources?: object }).templateSources).toEqual(want);
+  });
+
+  it.each<[Partial<NominalQuery>, string | undefined]>([
+    [{ assetRid: 'ri.scout.main.asset.1', channel: '$channel' }, undefined],
+    [{ assetRid: '$asset', channel: 'temp' }, undefined],
+    [{ assetRid: 'ri.scout.main.asset.1', channel: 'temp' }, 'numeric'],
+  ])('keeps the saved channel type of %j only when no variable picked a field', (query, want) => {
+    const [copy] = createDataSource().interpolateVariablesInQueries(
+      [{ refId: 'A', dataScopeName: 'default', channelDataType: 'numeric', ...query }],
+      {}
+    );
+    expect(copy.channelDataType).toBe(want);
   });
 });
 

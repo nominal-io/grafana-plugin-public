@@ -22,6 +22,7 @@ import (
 	"github.com/nominal-io/nominal-api-go/scout/metadata"
 	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	workspaceapi "github.com/nominal-io/nominal-api-go/security/api/workspace"
+	"github.com/nominal-io/nominal-api-go/timeseries/channelmetadata"
 	datasetsv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/datasets/v1"
 	runv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/run/v1"
 	sqlv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/sql/v1"
@@ -114,6 +115,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		authService:         authapi.NewAuthenticationServiceV2Client(conjureClient),
 		computeService:      computeapi1.NewComputeServiceClient(computeClient),
 		datasourceService:   datasourceservice.NewDataSourceServiceClient(conjureClient),
+		channelMetadata:     channelmetadata.NewChannelMetadataServiceClient(conjureClient),
 		workspaceService:    workspaceapi.NewWorkspaceServiceClient(conjureClient),
 		eventService:        event.NewEventServiceClient(conjureClient),
 		metadataService:     metadata.NewResourceMetadataServiceClient(conjureClient),
@@ -130,7 +132,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		ds.datasetService = datasetsv1.NewDatasetServiceClient(grpcConn)
 		ds.runService = runv1.NewRunServiceClient(grpcConn)
 	}
-	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService)
+	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService, ds.channelMetadata)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
 
 	return ds, nil
@@ -152,6 +154,7 @@ type Datasource struct {
 	authService       authapi.AuthenticationServiceV2Client
 	computeService    computeapi1.ComputeServiceClient
 	datasourceService datasourceservice.DataSourceServiceClient
+	channelMetadata   channelmetadata.ChannelMetadataServiceClient
 	workspaceService  workspaceapi.WorkspaceServiceClient
 	eventService      event.EventServiceClient
 	metadataService   metadata.ResourceMetadataServiceClient

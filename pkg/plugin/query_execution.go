@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -38,14 +39,10 @@ func newNominalQueryExecution(datasource *Datasource, config *models.PluginSetti
 func (e *NominalQueryExecution) Execute(ctx context.Context, queries []backend.DataQuery) *backend.QueryDataResponse {
 	response := backend.NewQueryDataResponse()
 
+	allPrepared, failed := e.prepareQueries(ctx, queries)
+	maps.Copy(response.Responses, failed)
 	var batchable, sqlQueries, eventQueries []preparedQuery
-	for _, q := range queries {
-		prepared, prepErr := e.prepareQuery(ctx, q)
-		if prepErr != nil {
-			response.Responses[q.RefID] = *prepErr
-			continue
-		}
-
+	for _, prepared := range allPrepared {
 		switch prepared.Kind {
 		case preparedQueryBatchable:
 			batchable = append(batchable, prepared)
@@ -61,7 +58,7 @@ func (e *NominalQueryExecution) Execute(ctx context.Context, queries []backend.D
 	var eventResponses map[string]backend.DataResponse
 	wg.Go(func() { sqlResponses = executeConcurrently(ctx, sqlQueries, e.executeSQLQuery) })
 	wg.Go(func() { eventResponses = executeConcurrently(ctx, eventQueries, e.executeEventQuery) })
-	maps.Copy(response.Responses, e.executePreparedBatches(ctx, batchable))
+	maps.Copy(response.Responses, e.executeComputeQueries(ctx, batchable))
 	wg.Wait()
 	maps.Copy(response.Responses, sqlResponses)
 	if frameNamesDiffer(response.Responses) {
@@ -111,6 +108,55 @@ func executeConcurrently(ctx context.Context, queries []preparedQuery, run func(
 		responses[query.Query.RefID] = results[i]
 	}
 	return responses
+}
+
+// executeComputeQueries runs the compute queries. When compute rejects queries sent with their saved
+// channel type for that type, it looks up their types together, and runs the queries whose type
+// differs once more in one batch.
+func (e *NominalQueryExecution) executeComputeQueries(ctx context.Context, prepared []preparedQuery) map[string]backend.DataResponse {
+	results := e.executePreparedBatches(ctx, prepared)
+	var rejected []preparedQuery
+	var keys []channelKey
+	for _, p := range prepared {
+		if p.unchecked != nil && isWrongChannelType(results[p.Query.RefID]) {
+			rejected = append(rejected, *p.unchecked)
+			keys = append(keys, p.Model.channelKey())
+		}
+	}
+	if len(rejected) == 0 {
+		return results
+	}
+	// A failure cached by the lookup before the first run must not keep these channels unchecked.
+	types := e.datasource.nominalCatalog.ChannelTypes(ctx, e.config, keys, true)
+	var retry []preparedQuery
+	for _, p := range rejected {
+		saved, actual := p.Model.ChannelDataType, types[p.Model.channelKey()]
+		if actual == "" || actual == cmp.Or(saved, ChannelDataTypeNumeric) {
+			continue
+		}
+		results[p.Query.RefID] = wrongChannelTypeResponse(p.Model.Channel, saved, actual)
+		if !supportedChannelDataType(actual) {
+			continue
+		}
+		p.Model.ChannelDataType = actual
+		finished, response := finishComputeQuery(p, saved)
+		if response != nil {
+			results[p.Query.RefID] = *response
+			continue
+		}
+		retry = append(retry, finished)
+	}
+	for refID, response := range e.executePreparedBatches(ctx, retry) {
+		if !isWrongChannelType(response) {
+			results[refID] = response
+		}
+	}
+	return results
+}
+
+// isWrongChannelType reports whether compute rejected the query for its channel type.
+func isWrongChannelType(response backend.DataResponse) bool {
+	return response.Error != nil && strings.Contains(response.Error.Error(), "ChannelHasWrongType")
 }
 
 type queryBatch struct {

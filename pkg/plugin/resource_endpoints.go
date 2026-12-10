@@ -103,7 +103,7 @@ func (h *NominalResourceHandler) handleChannelsSearch(ctx context.Context, req *
 
 	channels := make([]channelSearchResult, 0, len(channelsResponse.Results))
 	for _, channel := range channelsResponse.Results {
-		dataType := getChannelDataType(channel)
+		dataType := getChannelDataType(channel.DataType)
 		if !supportedChannelDataType(dataType) {
 			continue
 		}

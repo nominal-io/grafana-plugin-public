@@ -19,6 +19,7 @@ import (
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
+	unitsapi "github.com/nominal-io/nominal-api-go/scout/units/api"
 )
 
 func TestEnumPlotTransformation(t *testing.T) {
@@ -594,10 +595,10 @@ func TestFieldConfigUnit(t *testing.T) {
 		// Enum branch, data present. Even with ChannelUnit set, enum/string
 		// frames must not carry a unit; numeric formatting is meaningless.
 		result := createMockEnumComputeResult("on", "off")
+		result.UnitResult = unitResult("Cel") // would be wrong on an enum; builder must ignore it
 		qm := NominalQueryModel{
-			Channel:     "engine_state",
-			AssetRid:    "ri.nominal.asset.test",
-			ChannelUnit: "Cel", // would be wrong on an enum; builder must ignore it
+			Channel:  "engine_state",
+			AssetRid: "ri.nominal.asset.test",
 		}
 
 		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
@@ -628,11 +629,11 @@ func TestFieldConfigUnit(t *testing.T) {
 			ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
 				computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(arrowPlot),
 			),
+			UnitResult: unitResult("Cel"),
 		}
 		qm := NominalQueryModel{
 			Channel:              "engine_temp",
 			AssetRid:             "ri.nominal.asset.test",
-			ChannelUnit:          "Cel",
 			Aggregations:         []string{AggMean, AggCount, AggVariance},
 			ExplicitAggregations: true,
 		}
@@ -668,6 +669,39 @@ func TestFieldConfigUnit(t *testing.T) {
 			assertTimeFieldUnitFree(t, resp.Frames[i])
 		}
 	})
+}
+
+func unitResult(symbol string) computeapi.ComputeUnitResult {
+	return computeapi.NewComputeUnitResultFromSingle(computeapi.NewUnitResultFromSuccess(unitsapi.UnitSymbol(symbol)))
+}
+
+// The unit of a numeric series comes from the compute result.
+func TestFieldUnitFromComputeResult(t *testing.T) {
+	ds := withCatalog(&Datasource{})
+	tests := []struct {
+		name   string
+		result computeapi.ComputeUnitResult
+		want   string
+	}{
+		{"unit", unitResult(" Cel "), "celsius"},
+		{"empty unit", unitResult(""), ""},
+		{"no unit available", computeapi.NewComputeUnitResultFromSingle(computeapi.NewUnitResultFromNoUnitAvailable(nil)), ""},
+		{"no unit result", computeapi.ComputeUnitResult{}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := createMockArrowComputeResult([]float64{1, 2})
+			result.UnitResult = tt.result
+			qm := NominalQueryModel{Channel: "engine_temp", AssetRid: "ri.nominal.asset.test", Aggregations: []string{AggMean}}
+			resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
+			if resp.Error != nil {
+				t.Fatalf("unexpected error: %v", resp.Error)
+			}
+			if got := resp.Frames[0].Fields[1].Config.Unit; got != tt.want {
+				t.Errorf("Unit = %q, want %q", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestFieldConfigForNumeric(t *testing.T) {

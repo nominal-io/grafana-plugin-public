@@ -29,7 +29,8 @@ type NominalQueryModel struct {
 	Channel         string `json:"channel"`
 	DataScopeName   string `json:"dataScopeName"`
 	ChannelDataType string `json:"channelDataType"`
-	// TemplateSources holds each templated RID field's text before interpolation so errors can name the variable.
+	// TemplateSources holds each templated field's text before interpolation, so errors can name the
+	// variable and a channel whose name or source a variable picked has its type looked up.
 	TemplateSources templateSources `json:"templateSources"`
 
 	// Event annotation filters. Empty EventTypes and EventLabels match all events.
@@ -68,8 +69,7 @@ type NominalQueryModel struct {
 	// ScrollPage marks every page that continues a scroll session, with or without a line to continue from.
 	ScrollPage bool `json:"scrollPage,omitempty"`
 
-	// ChannelUnit is runtime-only; populated by inferChannelMetadata at QueryData time.
-	// json:"-" prevents inferred values from persisting into saved dashboards.
+	// ChannelUnit is runtime-only: the unit the compute result reports.
 	ChannelUnit string `json:"-"`
 
 	// Points is runtime-only, set by resolvePointBudget.
@@ -108,6 +108,23 @@ func supportedChannelDataType(t string) bool {
 	return false
 }
 
+// channelTypeName names a channel type with its article, such as "a numeric" or "an unknown". An
+// empty type is numeric.
+func channelTypeName(t string) string {
+	name := strings.ReplaceAll(cmp.Or(t, ChannelDataTypeNumeric), "_", " ")
+	if strings.ContainsAny(name[:1], "aeiou") {
+		return "an " + name
+	}
+	return "a " + name
+}
+
+// wrongChannelTypeResponse reports a query saved with another type than its channel has.
+func wrongChannelTypeResponse(channel, saved, actual string) backend.DataResponse {
+	return backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
+		fmt.Sprintf("Channel `%s` is saved as %s channel, but it is %s channel. %s Re-select the channel to update its type.",
+			channel, channelTypeName(saved), channelTypeName(actual), supportedChannelTypesText))
+}
+
 // queryTypeSQL marks a query that runs SQL instead of a Compute request.
 const queryTypeSQL = "sql"
 
@@ -144,9 +161,25 @@ func (qm NominalQueryModel) datasetTagFilters() []TagFilter {
 }
 
 type templateSources struct {
-	DatasetRid string `json:"datasetRid,omitempty"`
-	AssetRid   string `json:"assetRid,omitempty"`
-	RunRid     string `json:"runRid,omitempty"`
+	DatasetRid    string `json:"datasetRid,omitempty"`
+	AssetRid      string `json:"assetRid,omitempty"`
+	RunRid        string `json:"runRid,omitempty"`
+	Channel       string `json:"channel,omitempty"`
+	DataScopeName string `json:"dataScopeName,omitempty"`
+}
+
+// needsTypeLookup reports whether the query's saved channel type may be wrong: it has none, or a
+// variable picked the channel or its source, where the same name can have another type.
+func (qm NominalQueryModel) needsTypeLookup() bool {
+	return qm.ChannelDataType == "" || qm.TemplateSources != templateSources{}
+}
+
+// channelKey names the query's channel for a type lookup.
+func (qm NominalQueryModel) channelKey() channelKey {
+	if qm.DatasetRid != "" {
+		return channelKey{source: qm.DatasetRid, channel: qm.Channel}
+	}
+	return channelKey{source: qm.AssetRid, scope: qm.DataScopeName, channel: qm.Channel}
 }
 
 // templateVariable matches a variable reference that interpolation left in place.
@@ -236,10 +269,94 @@ type preparedQuery struct {
 	SQL *sqlutil.Query
 	// Assets is set for preparedQueryEvents queries.
 	Assets []rids.AssetRid
+	// unchecked is the compute query before finishComputeQuery, kept when it runs with its saved
+	// channel type because no lookup gave it one.
+	unchecked *preparedQuery
 }
 
-// prepareQuery turns one raw Grafana query into the runtime shape used by query execution.
-func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.DataQuery) (preparedQuery, *backend.DataResponse) {
+// prepareQueries turns raw Grafana queries into the runtime shape used by query execution, and
+// returns the error response, by RefID, of each query that cannot run. Compute queries share one
+// lookup of their runs and one of the channel types they need.
+func (e *NominalQueryExecution) prepareQueries(ctx context.Context, queries []backend.DataQuery) ([]preparedQuery, map[string]backend.DataResponse) {
+	failed := make(map[string]backend.DataResponse)
+	var prepared, compute []preparedQuery
+	for _, q := range queries {
+		p, response := e.prepareQuery(q)
+		switch {
+		case response != nil:
+			failed[q.RefID] = *response
+		case p.Kind == preparedQueryBatchable:
+			compute = append(compute, p)
+		default:
+			prepared = append(prepared, p)
+		}
+	}
+
+	e.cacheRuns(ctx, compute)
+	var resolved []preparedQuery
+	var lookups []channelKey
+	for _, p := range compute {
+		if p.Model.RunRid != "" {
+			if response := e.resolveRun(ctx, &p.Model); response != nil {
+				failed[p.Query.RefID] = *response
+				continue
+			}
+		}
+		if p.Model.needsTypeLookup() {
+			lookups = append(lookups, p.Model.channelKey())
+		}
+		resolved = append(resolved, p)
+	}
+
+	var types map[channelKey]string
+	if len(lookups) > 0 {
+		types = e.datasource.nominalCatalog.ChannelTypes(ctx, e.config, lookups, false)
+	}
+	for _, p := range resolved {
+		savedType := p.Model.ChannelDataType
+		unchecked := p
+		t := types[p.Model.channelKey()]
+		if t != "" {
+			p.Model.ChannelDataType = t
+		}
+		finished, response := finishComputeQuery(p, savedType)
+		if response != nil {
+			failed[p.Query.RefID] = *response
+			continue
+		}
+		if t == "" {
+			finished.unchecked = &unchecked
+		}
+		prepared = append(prepared, finished)
+	}
+	return prepared, failed
+}
+
+// cacheRuns looks up the uncached runs of queries in one call when there are several, so resolveRun
+// finds them cached.
+func (e *NominalQueryExecution) cacheRuns(ctx context.Context, queries []preparedQuery) {
+	d := e.datasource
+	if d.runService == nil {
+		return
+	}
+	var uncached []string
+	for _, p := range queries {
+		runRid := p.Model.RunRid
+		if _, hit := d.runCache.lookup(runCacheKey(ctx, e.config, runRid)); runRid != "" && !hit && !slices.Contains(uncached, runRid) {
+			uncached = append(uncached, runRid)
+		}
+	}
+	if len(uncached) < 2 {
+		return
+	}
+	for batch := range slices.Chunk(uncached, runBatchSize) {
+		d.cacheRuns(ctx, e.config, batch)
+	}
+}
+
+// prepareQuery parses and validates one raw Grafana query. A compute query still needs its run and
+// channel type, which prepareQueries looks up for all queries at once.
+func (e *NominalQueryExecution) prepareQuery(q backend.DataQuery) (preparedQuery, *backend.DataResponse) {
 	var qm NominalQueryModel
 	if err := json.Unmarshal(q.JSON, &qm); err != nil {
 		response := backend.ErrDataResponse(
@@ -288,22 +405,16 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, fmt.Sprintf("Query validation failed: %v", err))
 		return preparedQuery{}, &response
 	}
+	return preparedQuery{Query: q, Model: qm, Kind: preparedQueryBatchable}, nil
+}
 
-	if qm.RunRid != "" {
-		if response := e.resolveRun(ctx, &qm); response != nil {
-			return preparedQuery{}, response
-		}
-	}
-
-	savedType := qm.ChannelDataType
-	e.inferChannelMetadata(ctx, &qm)
+// finishComputeQuery checks and normalizes a compute query once its run and channel type are known.
+// savedType is the channel type the query was saved with.
+func finishComputeQuery(p preparedQuery, savedType string) (preparedQuery, *backend.DataResponse) {
+	q, qm := p.Query, p.Model
 	if !supportedChannelDataType(qm.ChannelDataType) {
-		typeName, article := strings.ReplaceAll(qm.ChannelDataType, "_", " "), "a"
-		if strings.ContainsAny(typeName[:1], "aeiou") {
-			article = "an"
-		}
 		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
-			fmt.Sprintf("Channel `%s` is %s %s channel. %s", qm.Channel, article, typeName, supportedChannelTypesText))
+			fmt.Sprintf("Channel `%s` is %s channel. %s", qm.Channel, channelTypeName(qm.ChannelDataType), supportedChannelTypesText))
 		return preparedQuery{}, &response
 	}
 	// A dataset variable can switch the source to one where the channel is not a log.
@@ -430,8 +541,8 @@ func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
 // unknown variable, and checks that a log search regex compiles. An ad hoc row the query cannot
 // use is left out with a notice instead, since ad hoc filters reach every panel. A `=` row with no
 // values, for example from a variable with no options, is kept so it matches nothing, while `!=`,
-// `=~` and `!~` rows with no values are dropped. It runs after channel inference so the rules see
-// the inferred type.
+// `=~` and `!~` rows with no values are dropped. It runs after the channel type lookup so the rules
+// see the looked-up type.
 func normalizeTagFilters(qm *NominalQueryModel) error {
 	isLog := qm.ChannelDataType == ChannelDataTypeLog
 	if isLog && qm.LogSearchMode == logSearchRegex && qm.LogSearch != "" {
@@ -577,32 +688,4 @@ func (e *NominalQueryExecution) validateQuery(qm NominalQueryModel) error {
 	}
 
 	return nil
-}
-
-// inferChannelMetadata verifies (or backfills) channel metadata — both data type
-// and unit symbol — against the actual ChannelMetadata returned by SearchChannels.
-//
-// Why this exists:
-//   - ChannelDataType: the frontend-supplied value may be stale when a multi-select
-//     template variable expands $channel to a mix of numeric and string channels;
-//     every expanded query inherits the same saved type.
-//   - ChannelUnit: never persisted on the query (transient runtime field); resolved
-//     here so FieldConfig.Unit can be set at frame-construction time without an
-//     extra round trip.
-//
-// Both lookups ride on the same cached SearchChannels exact-match call.
-func (e *NominalQueryExecution) inferChannelMetadata(ctx context.Context, qm *NominalQueryModel) {
-	if e == nil || e.datasource == nil {
-		return
-	}
-	e.datasource.nominalCatalog.InferChannelMetadata(ctx, e.config, qm)
-}
-
-func applyChannelMetadata(qm *NominalQueryModel, entry channelMetadataCacheEntry) {
-	if entry.channelDataType != "" {
-		qm.ChannelDataType = entry.channelDataType
-	}
-	if entry.unit != "" {
-		qm.ChannelUnit = entry.unit
-	}
 }
