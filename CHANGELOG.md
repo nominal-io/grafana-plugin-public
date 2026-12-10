@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.17.0](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.16.0...nominal-grafana-plugin@0.17.0) (2026-12-10)
+
+
+### Features
+
+* require Grafana 12.4 or later ([#257](https://github.com/nominal-io/grafana-plugin-public/issues/257))
+* sign in to Nominal per Grafana user through Nominal OAuth instead of a shared API key, with sign-in prompts in the query editor and on dashboard panels ([#242](https://github.com/nominal-io/grafana-plugin-public/issues/242), [#243](https://github.com/nominal-io/grafana-plugin-public/issues/243), [#247](https://github.com/nominal-io/grafana-plugin-public/issues/247))
+* query a dataset directly from the new Asset | Dataset switch in the query editor, and list datasets and their channels in dashboard variables ([#268](https://github.com/nominal-io/grafana-plugin-public/issues/268), [#269](https://github.com/nominal-io/grafana-plugin-public/issues/269), [#270](https://github.com/nominal-io/grafana-plugin-public/issues/270))
+* query by run from a Run field in the query editor, list runs in dashboard variables, and shade time outside the run ([#284](https://github.com/nominal-io/grafana-plugin-public/issues/284), [#285](https://github.com/nominal-io/grafana-plugin-public/issues/285), [#286](https://github.com/nominal-io/grafana-plugin-public/issues/286))
+* filter and split Compute queries by tag, with tag variables and ad hoc filters ([#277](https://github.com/nominal-io/grafana-plugin-public/issues/277), [#279](https://github.com/nominal-io/grafana-plugin-public/issues/279), [#280](https://github.com/nominal-io/grafana-plugin-public/issues/280))
+* add a Logs format for SQL queries, with map columns as log labels ([#201](https://github.com/nominal-io/grafana-plugin-public/issues/201), [#202](https://github.com/nominal-io/grafana-plugin-public/issues/202), [#204](https://github.com/nominal-io/grafana-plugin-public/issues/204))
+* filter log queries by args and message ([#278](https://github.com/nominal-io/grafana-plugin-public/issues/278))
+* add an Events mode to annotations ([#259](https://github.com/nominal-io/grafana-plugin-public/issues/259))
+* dynamic dropdown search for template variables ([#96](https://github.com/nominal-io/grafana-plugin-public/issues/96))
+* suggest dashboard variables in the asset and channel pickers ([#265](https://github.com/nominal-io/grafana-plugin-public/issues/265))
+* name the variable behind a templated asset RID that does not resolve ([#266](https://github.com/nominal-io/grafana-plugin-public/issues/266))
+* show LTTB in the aggregation picker ([#248](https://github.com/nominal-io/grafana-plugin-public/issues/248))
+* request Grafana's maxDataPoints for compute queries, up to 10,000 points ([#256](https://github.com/nominal-io/grafana-plugin-public/issues/256))
+* decode bucketed string channels as Arrow, so channels with more than 100 distinct values in range now render ([#253](https://github.com/nominal-io/grafana-plugin-public/issues/253))
+
+
+### Performance
+
+* send value fields as non-nullable when no value is missing, which Grafana 13.4 decodes faster ([#273](https://github.com/nominal-io/grafana-plugin-public/issues/273))
+* build SQL Logs results about 25% faster ([#272](https://github.com/nominal-io/grafana-plugin-public/issues/272))
+* reduce allocations when encoding log args as labels ([#183](https://github.com/nominal-io/grafana-plugin-public/issues/183))
+
+
+### Bug Fixes
+
+* stop the alert rule editor evaluating builder queries in a loop ([#213](https://github.com/nominal-io/grafana-plugin-public/issues/213))
+* stop the query editor from rerunning a saved query when it opens ([#292](https://github.com/nominal-io/grafana-plugin-public/issues/292))
+* keep log scrolling going past a dense millisecond ([#216](https://github.com/nominal-io/grafana-plugin-public/issues/216))
+* align bucketed numeric requests to a fixed grid, so bucket edges stay put when a relative range refreshes ([#251](https://github.com/nominal-io/grafana-plugin-public/issues/251))
+* return exactly max data points rows from bucketed string and numeric queries ([#291](https://github.com/nominal-io/grafana-plugin-public/issues/291))
+* report compute timeouts as a single timed-out request ([#293](https://github.com/nominal-io/grafana-plugin-public/issues/293))
+* return SQL float columns that contain NaN as nullable ([#261](https://github.com/nominal-io/grafana-plugin-public/issues/261))
+* pass on the API status from the channels, assets, datascopes and channel variable routes ([#288](https://github.com/nominal-io/grafana-plugin-public/issues/288))
+* rank the wanted channel first in metadata search ([#153](https://github.com/nominal-io/grafana-plugin-public/issues/153))
+* cache failed channel metadata lookups for 30s ([#192](https://github.com/nominal-io/grafana-plugin-public/issues/192))
+* keep the inactive query mode's API fields out of saved queries ([#217](https://github.com/nominal-io/grafana-plugin-public/issues/217))
+* keep a panic in a catalog lookup or a batch query from stopping the plugin ([#187](https://github.com/nominal-io/grafana-plugin-public/issues/187), [#188](https://github.com/nominal-io/grafana-plugin-public/issues/188))
+* stop logging cancelled requests as errors ([#264](https://github.com/nominal-io/grafana-plugin-public/issues/264))
+
+
+### Chores
+
+* **deps:** update Go to 1.27.4, grafana-plugin-sdk-go to v0.303.3 and other Go dependencies ([#212](https://github.com/nominal-io/grafana-plugin-public/issues/212), [#219](https://github.com/nominal-io/grafana-plugin-public/issues/219), [#239](https://github.com/nominal-io/grafana-plugin-public/issues/239), [#241](https://github.com/nominal-io/grafana-plugin-public/issues/241), [#244](https://github.com/nominal-io/grafana-plugin-public/issues/244), [#245](https://github.com/nominal-io/grafana-plugin-public/issues/245), [#249](https://github.com/nominal-io/grafana-plugin-public/issues/249), [#255](https://github.com/nominal-io/grafana-plugin-public/issues/255), [#260](https://github.com/nominal-io/grafana-plugin-public/issues/260), [#263](https://github.com/nominal-io/grafana-plugin-public/issues/263), [#281](https://github.com/nominal-io/grafana-plugin-public/issues/281), [#282](https://github.com/nominal-io/grafana-plugin-public/issues/282))
+* **deps:** update frontend dependencies, including security updates to brace-expansion and glob ([#221](https://github.com/nominal-io/grafana-plugin-public/issues/221), [#224](https://github.com/nominal-io/grafana-plugin-public/issues/224), [#225](https://github.com/nominal-io/grafana-plugin-public/issues/225), [#226](https://github.com/nominal-io/grafana-plugin-public/issues/226), [#227](https://github.com/nominal-io/grafana-plugin-public/issues/227), [#232](https://github.com/nominal-io/grafana-plugin-public/issues/232), [#235](https://github.com/nominal-io/grafana-plugin-public/issues/235), [#240](https://github.com/nominal-io/grafana-plugin-public/issues/240), [#258](https://github.com/nominal-io/grafana-plugin-public/issues/258), [#275](https://github.com/nominal-io/grafana-plugin-public/issues/275), [#276](https://github.com/nominal-io/grafana-plugin-public/issues/276), [#296](https://github.com/nominal-io/grafana-plugin-public/issues/296))
+
 ## [0.16.0](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.15.0...nominal-grafana-plugin@0.16.0) (2026-10-14)
 
 
@@ -13,15 +63,13 @@
 
 ### Bug Fixes
 
-* **deps:** update go dependencies (non-major) ([#163](https://github.com/nominal-io/grafana-plugin-public/issues/163)) ([d3244bd](https://github.com/nominal-io/grafana-plugin-public/commit/d3244bd4bb23dba4ad32608abae898e9b825f979))
 * quote SQL map entries that Grafana's Extract fields would split ([#194](https://github.com/nominal-io/grafana-plugin-public/issues/194)) ([486397a](https://github.com/nominal-io/grafana-plugin-public/commit/486397ab114c01c98af9f1a59edc5ce7a52b448e))
 * stop Explore crashing when a query editor picker is used ([#182](https://github.com/nominal-io/grafana-plugin-public/issues/182)) ([24a518d](https://github.com/nominal-io/grafana-plugin-public/commit/24a518d40e26388248472ae4363e49a453177330))
 
 
 ### Chores
 
-* **deps:** bump Go to 1.27.2 and golang.org/x/net to v0.61.0 ([#208](https://github.com/nominal-io/grafana-plugin-public/issues/208)) ([25b0e43](https://github.com/nominal-io/grafana-plugin-public/commit/25b0e43d19e9e2f632d067b0aa15439c8340f412))
-* **deps:** bump source-map-js, remove braces, and drop the minimatch override ([#209](https://github.com/nominal-io/grafana-plugin-public/issues/209)) ([a800b87](https://github.com/nominal-io/grafana-plugin-public/commit/a800b877467f425f53024033441fa98c15391262))
+* **deps:** update Go to 1.27.2 and other Go and frontend dependencies ([#163](https://github.com/nominal-io/grafana-plugin-public/issues/163), [#208](https://github.com/nominal-io/grafana-plugin-public/issues/208), [#209](https://github.com/nominal-io/grafana-plugin-public/issues/209))
 
 ## [0.15.0](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.14.0...nominal-grafana-plugin@0.15.0) (2026-09-30)
 
@@ -41,9 +89,6 @@
 * add optional workspace RID to data source settings ([#132](https://github.com/nominal-io/grafana-plugin-public/issues/132)) ([de10b81](https://github.com/nominal-io/grafana-plugin-public/commit/de10b8144f79b64f22ba62092b809b0fe0ced529))
 * allow null labels in SQL time series results ([#173](https://github.com/nominal-io/grafana-plugin-public/issues/173)) ([5c7b4e2](https://github.com/nominal-io/grafana-plugin-public/commit/5c7b4e2f9bb8b2bfaedbc242a586b4a28256bc52))
 * default compute point count and reject requests above 10000 ([#168](https://github.com/nominal-io/grafana-plugin-public/issues/168)) ([fa1d741](https://github.com/nominal-io/grafana-plugin-public/commit/fa1d74146b6a5f765281417a85a53882719e6e79))
-* **deps:** bump brace-expansion override to 5.0.11 ([#175](https://github.com/nominal-io/grafana-plugin-public/issues/175)) ([230b12e](https://github.com/nominal-io/grafana-plugin-public/commit/230b12e643e38db5893efae8db7051954968722a))
-* **deps:** update module github.com/apache/arrow-go/v18 to v18.8.0 ([#133](https://github.com/nominal-io/grafana-plugin-public/issues/133)) ([7804fdd](https://github.com/nominal-io/grafana-plugin-public/commit/7804fdd7e542b6395ee3e5b290bc84be158cd7ae))
-* **deps:** update module github.com/grafana/grafana-plugin-sdk-go to v0.296.5 ([#141](https://github.com/nominal-io/grafana-plugin-public/issues/141)) ([1ac5ccd](https://github.com/nominal-io/grafana-plugin-public/commit/1ac5ccdea88fa55aa24e655781eb00b5f2019ddc))
 * make SQL time series results safe for alert rules ([8c8ce82](https://github.com/nominal-io/grafana-plugin-public/commit/8c8ce8236f7f6549257ba30e5a44fc63397282c3))
 * replace the resource forwarder with explicit handlers ([#144](https://github.com/nominal-io/grafana-plugin-public/issues/144)) ([bd09097](https://github.com/nominal-io/grafana-plugin-public/commit/bd0909725984315e94a9373c8cb63849d16a0b47))
 * report SQL timeouts consistently when gRPC sees the deadline first ([#177](https://github.com/nominal-io/grafana-plugin-public/issues/177)) ([e422839](https://github.com/nominal-io/grafana-plugin-public/commit/e42283992fbbef6f26addd4c178c7e21460a02bf))
@@ -55,10 +100,7 @@
 
 ### Chores
 
-* **deps:** bump google.golang.org/grpc from 1.83.0 to 1.83.1 ([#125](https://github.com/nominal-io/grafana-plugin-public/issues/125)) ([1ce9f09](https://github.com/nominal-io/grafana-plugin-public/commit/1ce9f0911ab674ea7381f62e147a8a59f8c6a350))
-* **deps:** re-pin fast-uri and js-yaml for high severity CVEs ([#128](https://github.com/nominal-io/grafana-plugin-public/issues/128)) ([36f6c75](https://github.com/nominal-io/grafana-plugin-public/commit/36f6c755ed3f3195611ad1aaa39ca9576e73fae8))
-* **deps:** update github.com/nominal-io/nominal-api-go digest to cfbd3ba ([#167](https://github.com/nominal-io/grafana-plugin-public/issues/167)) ([6b3ec58](https://github.com/nominal-io/grafana-plugin-public/commit/6b3ec582bb61cd54127fa6908a20a9e59a46dfe7))
-* update Go toolchain to 1.26.6 ([#121](https://github.com/nominal-io/grafana-plugin-public/issues/121)) ([1d6ed9d](https://github.com/nominal-io/grafana-plugin-public/commit/1d6ed9df8341dc6c512c70196637d86b648daaad))
+* **deps:** update Go to 1.26.6, grafana-plugin-sdk-go to v0.296.5, arrow-go to v18.8.0 and other Go and frontend dependencies ([#121](https://github.com/nominal-io/grafana-plugin-public/issues/121), [#125](https://github.com/nominal-io/grafana-plugin-public/issues/125), [#128](https://github.com/nominal-io/grafana-plugin-public/issues/128), [#133](https://github.com/nominal-io/grafana-plugin-public/issues/133), [#141](https://github.com/nominal-io/grafana-plugin-public/issues/141), [#167](https://github.com/nominal-io/grafana-plugin-public/issues/167), [#175](https://github.com/nominal-io/grafana-plugin-public/issues/175))
 
 ## [0.14.0](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.13.0...nominal-grafana-plugin@0.14.0) (2026-09-01)
 
@@ -79,12 +121,7 @@
 
 ### Chores
 
-* bump nominal-api-go to 2026-05-20 pin for requestId + batchKillRequests ([#109](https://github.com/nominal-io/grafana-plugin-public/issues/109)) ([001b674](https://github.com/nominal-io/grafana-plugin-public/commit/001b67477a99f6961fb7161f9700c5c3e66946a5))
-* re-pin stale dep overrides, prevent validator scan of node_modules ([#114](https://github.com/nominal-io/grafana-plugin-public/issues/114)) ([f2fa60d](https://github.com/nominal-io/grafana-plugin-public/commit/f2fa60d5bf7c0e96a0514c8bb903cc6aeb67e069))
-* remediate dependency vulnerabilities ([#112](https://github.com/nominal-io/grafana-plugin-public/issues/112)) ([09c22cd](https://github.com/nominal-io/grafana-plugin-public/commit/09c22cd229b95679e6ad5f0965179a38306d0025))
-* remediate high and critical dependency vulnerabilities ([#105](https://github.com/nominal-io/grafana-plugin-public/issues/105)) ([90afe62](https://github.com/nominal-io/grafana-plugin-public/commit/90afe62502ef74b0063f15940830b571b1c72e74))
-* update Go toolchain to 1.26.5 ([#104](https://github.com/nominal-io/grafana-plugin-public/issues/104)) ([86a6e96](https://github.com/nominal-io/grafana-plugin-public/commit/86a6e96a0f9949916ecfc46485c41e6cbfd5837b))
-* upgrade Grafana Plugin Go SDK to v0.296.4 and bump dep vulns ([#120](https://github.com/nominal-io/grafana-plugin-public/issues/120)) ([b9b5919](https://github.com/nominal-io/grafana-plugin-public/commit/b9b5919f65d3d3693f4dafae1883896ed30be7f8))
+* **deps:** update Go to 1.26.5, grafana-plugin-sdk-go to v0.296.4 and nominal-api-go, and remediate dependency vulnerabilities ([#104](https://github.com/nominal-io/grafana-plugin-public/issues/104), [#105](https://github.com/nominal-io/grafana-plugin-public/issues/105), [#109](https://github.com/nominal-io/grafana-plugin-public/issues/109), [#112](https://github.com/nominal-io/grafana-plugin-public/issues/112), [#114](https://github.com/nominal-io/grafana-plugin-public/issues/114), [#120](https://github.com/nominal-io/grafana-plugin-public/issues/120))
 
 ## [0.13.0](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.12.2...nominal-grafana-plugin@0.13.0) (2026-07-07)
 
