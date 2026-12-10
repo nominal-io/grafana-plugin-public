@@ -232,7 +232,10 @@ func (d *Datasource) QueryData(ctx context.Context, req *backend.QueryDataReques
 	// UA components live in ctx so any downstream HTTP picks them up; safe to set
 	// before validation because the error short-circuit below performs no I/O.
 	ctx = contextWithPluginRequestIdentity(ctx, req.PluginContext)
-	ctx = withGrafanaUser(ctx, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
+	fromAlert := req.Headers[backend.FromAlertHeaderName] == "true"
+	if !fromAlert {
+		ctx = withGrafanaUser(ctx, req.PluginContext, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
+	}
 	response := backend.NewQueryDataResponse()
 
 	// Check if DataSourceInstanceSettings is available
@@ -258,7 +261,12 @@ func (d *Datasource) QueryData(ctx context.Context, req *backend.QueryDataReques
 		}
 		return response, nil
 	}
-	if err := d.applyOAuthCredential(ctx, config); err != nil {
+	if fromAlert && config.UsesOAuth() {
+		err = errOAuthAlerting
+	} else {
+		err = d.applyOAuthCredential(ctx, config)
+	}
+	if err != nil {
 		for _, q := range req.Queries {
 			response.Responses[q.RefID] = backend.ErrDataResponseWithSource(backend.Status(credentialErrorStatus(err)), backend.ErrorSourceDownstream, err.Error())
 		}
@@ -266,7 +274,7 @@ func (d *Datasource) QueryData(ctx context.Context, req *backend.QueryDataReques
 	}
 
 	execution := newNominalQueryExecution(d, config)
-	execution.fromAlert = req.Headers[backend.FromAlertHeaderName] == "true"
+	execution.fromAlert = fromAlert
 	var version string
 	if ua := req.PluginContext.UserAgent; ua != nil {
 		version = ua.GrafanaVersion()
@@ -285,7 +293,7 @@ func (d *Datasource) QueryData(ctx context.Context, req *backend.QueryDataReques
 // CheckHealth handles health checks sent from Grafana to the plugin.
 func (d *Datasource) CheckHealth(ctx context.Context, req *backend.CheckHealthRequest) (*backend.CheckHealthResult, error) {
 	ctx = contextWithPluginRequestIdentity(ctx, req.PluginContext)
-	ctx = withGrafanaUser(ctx, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
+	ctx = withGrafanaUser(ctx, req.PluginContext, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
 	log.DefaultLogger.Debug("CheckHealth called")
 
 	if req.PluginContext.DataSourceInstanceSettings == nil {
@@ -410,7 +418,7 @@ func parseWorkspaceRid(s string) (*rids.WorkspaceRid, error) {
 // CallResource handles HTTP requests sent to the plugin.
 func (d *Datasource) CallResource(ctx context.Context, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender) error {
 	ctx = contextWithPluginRequestIdentity(ctx, req.PluginContext)
-	ctx = withGrafanaUser(ctx, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
+	ctx = withGrafanaUser(ctx, req.PluginContext, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
 	log.DefaultLogger.Debug("=== CallResource called ===")
 	log.DefaultLogger.Debug("CallResource called", "path", req.Path, "method", req.Method, "url", req.URL)
 	return newNominalResourceHandler(d).Handle(ctx, req, sender)
