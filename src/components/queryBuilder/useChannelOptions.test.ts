@@ -97,7 +97,6 @@ describe('useChannelOptions', () => {
     const { result } = renderHook(() => useChannelOptions(args()));
 
     let options: ChannelOption[] = [];
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       options = await result.current.channelOptions('temp');
     });
@@ -115,7 +114,6 @@ describe('useChannelOptions', () => {
     mockSearchChannels.mockResolvedValue([]);
     const { result } = renderHook(() => useChannelOptions(args()));
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       await result.current.channelOptions('temp');
       await result.current.channelOptions('pressure');
@@ -145,7 +143,6 @@ describe('useChannelOptions', () => {
     const markInteracted = jest.fn();
     const { result } = renderHook(() => useChannelOptions(args({ onChange, markInteracted })));
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     act(() => {
       result.current.selectChannel({ label: 'temp', value: 'temp', dataType: 'numeric' });
     });
@@ -154,7 +151,6 @@ describe('useChannelOptions', () => {
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ channel: 'temp', channelDataType: 'numeric' }));
 
     onChange.mockClear();
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     act(() => {
       result.current.selectChannel({ label: 'manual.channel', value: 'manual.channel' });
     });
@@ -167,7 +163,6 @@ describe('useChannelOptions', () => {
     const { result } = renderHook(() =>
       useChannelOptions(args({ query: makeQuery({ channelDataType: 'log', ...LOG_FILTERS }), onChange }))
     );
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     act(() => {
       result.current.selectChannel({ label: '$channel', value: '$channel' });
     });
@@ -182,13 +177,10 @@ describe('useChannelOptions', () => {
       (q: NominalQuery) => useChannelOptions(args({ query: q, onChange, hasUserInteracted: true })),
       { initialProps: logQuery }
     );
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {});
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     act(() => {
       result.current.selectChannel({ label: 'cpu', value: 'cpu' });
     });
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       rerender(onChange.mock.calls[0][0]);
     });
@@ -203,11 +195,9 @@ describe('useChannelOptions', () => {
     const query = makeQuery({ channel: '$channel', channelDataType: 'numeric', ...LOG_FILTERS });
     const channelResolution = { raw: '$channel', resolved: 'app.logs', hasTemplate: true, isResolved: true };
     const { result } = renderHook(() => useChannelOptions(args({ query, onChange, channelResolution })));
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {});
     expect(result.current.channelDataType).toBe('log');
     expect(onChange).not.toHaveBeenCalled();
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     act(() => {
       result.current.selectChannel({ label: 'cpu', value: 'cpu', dataType: 'numeric' });
     });
@@ -232,9 +222,7 @@ describe('useChannelOptions', () => {
         (next: Record<string, unknown>) => useChannelOptions(args({ query, onChange, channelResolution, ...next })),
         { initialProps: {} }
       );
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       await act(async () => {});
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       await act(async () => rerender({ dataSourceRids: [DATASET_B], hasUserInteracted: true }));
       const written = onChange.mock.calls.at(-1)[0];
       expect(written.channelDataType).toBe(typeOnB);
@@ -250,7 +238,6 @@ describe('useChannelOptions', () => {
     );
 
     let options: ChannelOption[] = [];
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       options = await result.current.channelOptions('');
     });
@@ -280,7 +267,6 @@ describe('useChannelOptions', () => {
 
     // A dashboard variable that switches the scope changes the RIDs after the first list.
     for (const dataSourceRids of [[DATASET_A], [DATASET_B]]) {
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       await act(async () => {
         rerender({ dataSourceRids });
       });
@@ -294,7 +280,6 @@ describe('useChannelOptions', () => {
     const { result } = renderHook(() => useChannelOptions(args()));
 
     let options: ChannelOption[] = [];
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       options = await result.current.channelOptions('temp');
     });
@@ -323,13 +308,11 @@ describe('useChannelOptions', () => {
     const olderRequest = result.current.channelOptions('older');
     const newerRequest = result.current.channelOptions('newer');
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       calls[1].resolve([{ name: 'newer', dataSource: 'ds', description: '', dataType: 'numeric' }]);
       await newerRequest;
     });
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       calls[0].reject(new Error('older failure'));
       await olderRequest;
@@ -355,7 +338,6 @@ describe('useChannelOptions', () => {
     const olderRequest = result.current.channelOptions('old-asset-search');
     rerender({ dataSourceRids: [DATASET_B] });
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       calls[0].reject(new Error('old asset failure'));
       await olderRequest;
@@ -376,7 +358,6 @@ describe('useChannelOptions', () => {
     });
     rerender({ onChange: latestOnChange });
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       resolveSearch([{ name: 'temp', dataSource: 'ds', description: '', dataType: 'numeric' }]);
     });
@@ -391,14 +372,12 @@ describe('useChannelOptions', () => {
       initialProps: { dataSourceRids: [DATASET_A] },
     });
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       await result.current.channelOptions('');
     });
     expect(mockSearchChannels).toHaveBeenLastCalledWith('/api/x', [DATASET_A], '', expect.anything());
 
     rerender({ dataSourceRids: [DATASET_B] });
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       await result.current.channelOptions('');
     });
@@ -438,7 +417,6 @@ describe('useChannelOptions', () => {
         },
       });
 
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       await act(async () => {
         await result.current.channelOptions('');
       });
@@ -458,7 +436,6 @@ describe('useChannelOptions', () => {
     const { result } = renderHook(() => useChannelOptions(args()));
 
     let options: ChannelOption[] = [];
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       options = await result.current.channelOptions(exact);
     });
@@ -475,7 +452,6 @@ describe('useChannelOptions', () => {
     );
 
     let options: ChannelOption[] = [];
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       options = await result.current.channelOptions(exact);
     });
