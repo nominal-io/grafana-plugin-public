@@ -550,15 +550,19 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 		dataset + "/events": api.SeriesDataType_LOG,
 		dataset + "/pose":   api.SeriesDataType_STRUCT,
 		dataset + "/tags":   api.SeriesDataType_STRING_ARRAY,
+		dataset + "/clip":   api.SeriesDataType_VIDEO,
 		dataset + "/flaky":  api.SeriesDataType_STRING,
 		dataset + "/odd":    api.SeriesDataType_DOUBLE,
 	}
 	// The series kind compute accepts for each channel. It rejects any other kind, and every kind for
-	// a channel not listed. It reads pose only through a field.
-	accepts := map[string]string{"state": "enum", "temp": "numeric", "events": "log", "pose": "numeric"}
+	// a channel not listed. It reads pose only through a field and tags only through an element.
+	accepts := map[string]string{"state": "enum", "temp": "numeric", "events": "log", "pose": "numeric", "tags": "enum"}
+	readThrough := map[string]string{"pose": "extractFromStruct", "tags": "select1dArrayIndex"}
 	query := func(channel, saved string) NominalQueryModel {
 		return NominalQueryModel{DatasetRid: dataset, Channel: channel, ChannelDataType: saved}
 	}
+	tagsElement := query("tags", "string")
+	tagsElement.ArrayIndex = "2"
 	poseField := query("pose", "numeric")
 	poseField.StructFieldPath = "meta.span.max"
 	templated := query("flaky", "numeric")
@@ -573,6 +577,7 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 		failedLookups    int               // how many metadata calls fail first
 		cancelAfterFirst bool              // the request ends once the first compute call returns
 		wantErrs         map[string]string // RefID to a part of its error; none means success
+		wantNotices      map[string]string // RefID to the info notice on its first frame
 		wantBatches      []int             // requests in each compute call
 		wantLookups      [][]string
 	}{
@@ -618,9 +623,22 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 		},
 		{
 			name:        "unsupported channel",
-			queries:     []NominalQueryModel{query("tags", "numeric")},
-			wantErrs:    map[string]string{"0": "Channel `tags` is saved as a numeric channel, but it is a string array channel."},
+			queries:     []NominalQueryModel{query("clip", "numeric")},
+			wantErrs:    map[string]string{"0": "Channel `clip` is saved as a numeric channel, but it is a video channel."},
 			wantBatches: []int{1},
+			wantLookups: [][]string{{dataset + "/clip"}},
+		},
+		{
+			name:        "array channel without an index",
+			queries:     []NominalQueryModel{query("tags", "numeric")},
+			wantNotices: map[string]string{"0": "Channel `tags` is an array channel; reading element 0. Set an index to read another."},
+			wantBatches: []int{1, 1},
+			wantLookups: [][]string{{dataset + "/tags"}},
+		},
+		{
+			name:        "array channel with an index",
+			queries:     []NominalQueryModel{tagsElement},
+			wantBatches: []int{1, 1},
 			wantLookups: [][]string{{dataset + "/tags"}},
 		},
 		{
@@ -676,7 +694,7 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 					results[i] = createMockErrorResult(400, "Compute:ChannelHasWrongType")
 					for channel, accepted := range accepts {
 						if kind != accepted || !strings.Contains(node, strconv.Quote(channel)) ||
-							(channel == "pose") != strings.Contains(node, "extractFromStruct") {
+							!strings.Contains(node, readThrough[channel]) {
 							continue
 						}
 						switch kind {
@@ -706,6 +724,19 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 					t.Errorf("%s: error %v, want success", q.RefID, got.Error)
 				case want != "" && (got.Error == nil || !strings.Contains(got.Error.Error(), want) || got.Status != backend.StatusBadRequest):
 					t.Errorf("%s: response %d %v, want a 400 containing %q", q.RefID, got.Status, got.Error, want)
+				}
+				var notices []string
+				for _, f := range got.Frames {
+					if f.Meta != nil {
+						for _, n := range f.Meta.Notices {
+							if n.Severity == data.NoticeSeverityInfo {
+								notices = append(notices, n.Text)
+							}
+						}
+					}
+				}
+				if want := tt.wantNotices[q.RefID]; !slices.Equal(notices, slices.DeleteFunc([]string{want}, func(s string) bool { return s == "" })) {
+					t.Errorf("%s: info notices %q, want %q", q.RefID, notices, want)
 				}
 			}
 			var batches []int
@@ -1992,6 +2023,42 @@ func TestQueryDataNullabilityFollowsGrafanaRequest(t *testing.T) {
 			}
 			if got := a.Frames[0].Fields[1].Nullable(); got != tc.wantNullable {
 				t.Errorf("value field nullable = %v, want %v", got, tc.wantNullable)
+			}
+		})
+	}
+}
+
+// An array channel query without an index reads element 0 and says so, however its type was found.
+func TestQueryDataNotesTheDefaultArrayIndex(t *testing.T) {
+	want := "Channel `joints` is an array channel; reading element 0. Set an index to read another."
+	for _, tt := range []struct {
+		name, index string
+		want        []string
+	}{
+		{"no index", "", []string{want}},
+		{"index 0", "0", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mockService := &mockComputeService{}
+			mockService.batchComputeResponse.Results = []computeapi.ComputeWithUnitsResult{createMockArrowComputeResult([]float64{1})}
+			ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mockService})
+			qm := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "joints", ChannelDataType: ChannelDataTypeDoubleArray, ArrayIndex: tt.index}
+			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{{RefID: "A", JSON: mustMarshal(qm)}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := resp.Responses["A"]
+			if a.Error != nil || len(a.Frames) != 1 {
+				t.Fatalf("response = %v, %d frames; want one frame", a.Error, len(a.Frames))
+			}
+			var got []string
+			if a.Frames[0].Meta != nil {
+				for _, n := range a.Frames[0].Meta.Notices {
+					got = append(got, n.Text)
+				}
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("notices = %q, want %q", got, tt.want)
 			}
 		})
 	}

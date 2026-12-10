@@ -132,9 +132,10 @@ interface PageQuery extends NominalQuery {
     channel?: string;
     dataScopeName?: string;
   };
-  // The struct field path before interpolation, when it holds a variable. It is not a template source: a
-  // variable in the path does not change the channel's type.
+  // The struct field path and the array index before interpolation, when they hold a variable. They are not
+  // template sources: a variable in them does not change the channel's type.
   structFieldPathSource?: string;
+  arrayIndexSource?: string;
 }
 
 const sessions = new Map<string, ScrollSession>();
@@ -816,6 +817,8 @@ export class DataSource
       dataScopeName: getTemplateSrv().replace(query.dataScopeName || '', scopedVars),
       structFieldPath: query.structFieldPath && getTemplateSrv().replace(query.structFieldPath, scopedVars),
       structFieldPathSource: templated(query.structFieldPath),
+      arrayIndex: query.arrayIndex && getTemplateSrv().replace(query.arrayIndex, scopedVars),
+      arrayIndexSource: templated(query.arrayIndex),
       // Always assigned so a copied query with interpolated fields drops it.
       templateSources: Object.values(templateSources).some(Boolean) ? templateSources : undefined,
       tagFilters: rows.length ? rows : undefined,

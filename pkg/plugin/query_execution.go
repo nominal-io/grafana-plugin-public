@@ -440,9 +440,12 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 				continue
 			}
 
-			response := e.transformBatchResult(batchResponse.Results[i], chunkModels[i])
-			if notice := chunkModels[i].Points.Notice; notice != "" && len(response.Frames) > 0 {
-				response.Frames[0].AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: notice})
+			qm := chunkModels[i]
+			response := e.transformBatchResult(batchResponse.Results[i], qm)
+			for _, notice := range []string{qm.Points.Notice, qm.defaultIndexNotice()} {
+				if notice != "" && len(response.Frames) > 0 {
+					response.Frames[0].AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: notice})
+				}
 			}
 			put(chunkStart+i, response)
 		}

@@ -51,6 +51,8 @@ export function useAggregationRun({
     // The mode alone changes nothing while the search is empty.
     query?.logSearch ? [query.logSearch, query.logSearchMode] : null,
     query?.structFieldPath ? [query.structFieldPath, query.structFieldType] : null,
+    // An empty index reads element 0.
+    query?.arrayIndex || '0',
   ]);
   const lastDebouncedRunKeyRef = useRef(runKey);
 

@@ -74,6 +74,10 @@ func TestPrepareQueryIgnoresSavedBuckets(t *testing.T) {
 func TestPrepareQueryAggregationRules(t *testing.T) {
 	ds := withCatalog(&Datasource{})
 	config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+	array := func(dataType, index, source string, aggregations ...string) NominalQueryModel {
+		return NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "joints", ChannelDataType: dataType,
+			ArrayIndex: index, ArrayIndexSource: source, Aggregations: aggregations}
+	}
 
 	tests := []struct {
 		name                  string
@@ -208,6 +212,37 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 			wantPreparedQueryKind: preparedQueryBatchable,
 		},
 		{
+			name:                  "a double array element takes numeric aggregations, at index 0 when none is set",
+			model:                 array("double_array", "", ""),
+			wantAggregations:      []string{AggMean},
+			wantPreparedQueryKind: preparedQueryBatchable,
+		},
+		{
+			name:                  "a string array element skips numeric aggregation validation",
+			model:                 array("string_array", "2", "", "BOGUS"),
+			wantAggregations:      []string{"BOGUS"},
+			wantExplicit:          true,
+			wantPreparedQueryKind: preparedQueryBatchable,
+		},
+		{
+			name:                  "an index variable that resolved is accepted",
+			model:                 array("double_array", "3", "$index"),
+			wantAggregations:      []string{AggMean},
+			wantPreparedQueryKind: preparedQueryBatchable,
+		},
+		{name: "a negative index is rejected", model: array("double_array", "-1", ""), wantErr: "Index is `-1`. The index takes a single whole number, 0 or more."},
+		{name: "a signed index is rejected", model: array("double_array", "+1", ""), wantErr: "Index is `+1`. The index takes a single whole number, 0 or more."},
+		{name: "an index past 32 bits is rejected", model: array("double_array", "2147483648", ""), wantErr: "Index is `2147483648`. The index takes a single whole number, 0 or more."},
+		{name: "the largest 32-bit index is accepted", model: array("double_array", "2147483647", ""), wantAggregations: []string{AggMean}, wantPreparedQueryKind: preparedQueryBatchable},
+		{name: "a fractional index is rejected", model: array("double_array", "1.5", ""), wantErr: "Index is `1.5`. The index takes a single whole number, 0 or more."},
+		{name: "an index with an unknown variable is rejected", model: array("string_array", "$index", ""), wantErr: "No variable named `$index`."},
+		{name: "an empty index variable is named", model: array("double_array", "", "$index"), wantErr: "Index is `$index`, currently empty. Check that variable."},
+		{
+			name:    "a multi-value index variable is rejected",
+			model:   array("double_array", "{1,2}", "$index"),
+			wantErr: "Index is `$index`, currently `{1,2}`. The index takes a single whole number, 0 or more.",
+		},
+		{
 			name:    "query without a source is rejected",
 			model:   NominalQueryModel{},
 			wantErr: "query must have a channel and an asset, run or dataset",
@@ -328,8 +363,9 @@ func TestPrepareQueryChannelType(t *testing.T) {
 		{"numeric channel saved as log rejects a regex row", "temp", "log", source, api.SeriesDataType_DOUBLE, regexRow, "", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
 		{"numeric channel saved as log rejects a message search", "temp", "log", source, api.SeriesDataType_DOUBLE, nil, "error", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
 		{"struct channel saved as numeric needs a field path", "pose", "numeric", channel, api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. Set a field path to read one of its fields."},
-		{"string array channel saved as string is rejected", "tags", "string", channel, api.SeriesDataType_STRING_ARRAY, nil, "", "", "Channel `tags` is a string array channel. This data source can query numeric, string, log and struct channels."},
-		{"unknown channel type is rejected", "blob", "", templateSources{}, api.SeriesDataType_UNKNOWN, nil, "", "", "Channel `blob` is an unknown channel. This data source can query numeric, string, log and struct channels."},
+		{"string array channel saved as string reads an element", "tags", "string", channel, api.SeriesDataType_STRING_ARRAY, nil, "", "string_array", ""},
+		{"video channel is rejected", "clip", "numeric", channel, api.SeriesDataType_VIDEO, nil, "", "", "Channel `clip` is a video channel. This data source can query numeric, string, log, struct and array channels."},
+		{"unknown channel type is rejected", "blob", "", templateSources{}, api.SeriesDataType_UNKNOWN, nil, "", "", "Channel `blob` is an unknown channel. This data source can query numeric, string, log, struct and array channels."},
 		{"saved struct type needs a field path", "pose", "struct", templateSources{}, api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. Set a field path to read one of its fields."},
 	}
 	for _, tt := range tests {
