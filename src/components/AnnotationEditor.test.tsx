@@ -107,7 +107,7 @@ describe('AnnotationEditor', () => {
     renderEditor({ refId: 'Anno', queryType: 'events', assetRid: rid });
 
     await waitFor(() => expect(asset().value).toEqual({ value: rid, label: 'Pump' }));
-    expect(post).toHaveBeenCalledWith('/ds/assets-by-rid', [rid]);
+    expect(post).toHaveBeenCalledWith('/ds/assets-by-rid', [rid], { headers: { 'X-Cache-Skip': 'true' } });
   });
 
   it('does not look up a variable value', () => {
@@ -131,7 +131,7 @@ describe('AnnotationEditor', () => {
 
     const options = await labels().options('va');
 
-    expect(post).toHaveBeenCalledWith('/ds/event-labels', { q: 'va' });
+    expect(post).toHaveBeenCalledWith('/ds/event-labels', { q: 'va' }, { headers: { 'X-Cache-Skip': 'true' } });
     expect(options).toEqual([{ value: 'valve' }, { value: 'pump' }]);
   });
 

@@ -22,7 +22,13 @@ import {
   ToggleFilterAction,
 } from '@grafana/data';
 import { map, Observable } from 'rxjs';
-import { DataSourceWithBackend, getDataSourceSrv, getTemplateSrv, getBackendSrv, config, type VariableInterpolation } from '@grafana/runtime';
+import {
+  DataSourceWithBackend,
+  getDataSourceSrv,
+  getTemplateSrv,
+  config,
+  type VariableInterpolation,
+} from '@grafana/runtime';
 
 import {
   NominalQuery,
@@ -45,6 +51,8 @@ import {
   fetchRunsByRid,
   fetchTags,
   formatRunLabel,
+  noCacheHeaders,
+  post,
   searchDatasets,
   searchRuns,
   tagSearchRange,
@@ -490,7 +498,9 @@ export class DataSource
 
   // Concurrent callers (one per query in a panel) share one request.
   refreshOAuthStatus(): Promise<boolean> {
-    this.oauthStatusRequest ??= this.postResource<{ signedIn: boolean }>(resourceRoutes.oauthStatus)
+    this.oauthStatusRequest ??= this.postResource<{ signedIn: boolean }>(resourceRoutes.oauthStatus, undefined, {
+      headers: noCacheHeaders,
+    })
       .then(
         (response) => response.signedIn,
         () => false
@@ -506,12 +516,14 @@ export class DataSource
   }
 
   async startOAuthSignIn(): Promise<string> {
-    const response = await this.postResource<{ authorizeUrl: string }>(resourceRoutes.oauthStart);
+    const response = await this.postResource<{ authorizeUrl: string }>(resourceRoutes.oauthStart, undefined, {
+      headers: noCacheHeaders,
+    });
     return response.authorizeUrl;
   }
 
   async signOutOAuth(): Promise<void> {
-    await this.postResource(resourceRoutes.oauthLogout);
+    await this.postResource(resourceRoutes.oauthLogout, undefined, { headers: noCacheHeaders });
     this.setOAuthSignedIn(false);
   }
 
@@ -536,7 +548,10 @@ export class DataSource
       return response;
     }
     const returnTo = window.location.pathname + window.location.search;
-    const link = `${config.appSubUrl}${this.url}/${resourceRoutes.oauthLogin}?returnTo=${encodeURIComponent(returnTo)}`;
+    // The nonce makes each link unique, so no cache keyed on the URL can serve one user's redirect to another.
+    // The backend ignores it.
+    const params = new URLSearchParams({ returnTo, n: Math.random().toString(36).slice(2) });
+    const link = `${config.appSubUrl}${this.url}/${resourceRoutes.oauthLogin}?${params}`;
     if (shouldRedirectToLogin(request)) {
       this.navigate(link);
     }
@@ -601,7 +616,7 @@ export class DataSource
         skipAdHocArgs: q.missingArgs,
       };
     });
-    return super.query({ ...request, targets }).pipe(
+    return super.query({ ...request, targets, skipQueryCache: request.skipQueryCache || this.usesOAuth }).pipe(
       map((response) => {
         const repeated = explore && scroll && session.bound === `${newer} ${bound}`;
         session.bound = `${newer} ${bound}`;
@@ -940,7 +955,7 @@ export class DataSource
     const route = entity === 'asset' ? resourceRoutes.assets : resourceRoutes.channelVariables;
     let response: unknown;
     try {
-      response = await getBackendSrv().post(`${this.url}/${route}`, body, { requestId });
+      response = await post(this.url, route, body, requestId);
     } catch (error) {
       throw variableQueryError(error, `${entity}s`);
     }
@@ -1008,12 +1023,7 @@ export class DataSource
 
     let response: unknown;
     try {
-      response = await getBackendSrv().post(
-        `${this.url}/${resourceRoutes.datascopes}`,
-        {
-          assetRid: assetRid,
-        }
-      );
+      response = await post(this.url, resourceRoutes.datascopes, { assetRid: assetRid });
     } catch (error) {
       throw variableQueryError(error, 'data scopes');
     }

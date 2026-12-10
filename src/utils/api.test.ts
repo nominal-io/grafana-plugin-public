@@ -9,6 +9,7 @@ import {
   getSupportedScopeNames,
   getSupportedScopes,
   resolveDataSourceRids,
+  searchRuns,
 } from './api';
 
 const DATASOURCE_URL = '/api/datasources/uid/test/resources';
@@ -22,6 +23,18 @@ jest.mock('@grafana/runtime', () => ({
 
 beforeEach(() => {
   post.mockReset();
+});
+
+describe('resource calls', () => {
+  it("skip Grafana's cache and pass the request ID", async () => {
+    post.mockResolvedValue([]);
+    await searchRuns(DATASOURCE_URL, { searchText: 'a' }, 'r1');
+    expect(post).toHaveBeenCalledWith(
+      `${DATASOURCE_URL}/runs`,
+      { searchText: 'a' },
+      { requestId: 'r1', headers: { 'X-Cache-Skip': 'true' } }
+    );
+  });
 });
 
 const scope = (name: string, dataSource: DataScope['dataSource']): DataScope => ({
@@ -134,10 +147,9 @@ describe('fetchAnyAssetByRid', () => {
   it('calls batch lookup endpoint with correct URL and payload', async () => {
     post.mockResolvedValue({});
     await fetchAnyAssetByRid(DATASOURCE_URL, VALID_RID);
-    expect(post).toHaveBeenCalledWith(
-      `${DATASOURCE_URL}/assets-by-rid`,
-      [VALID_RID]
-    );
+    expect(post).toHaveBeenCalledWith(`${DATASOURCE_URL}/assets-by-rid`, [VALID_RID], {
+      headers: { 'X-Cache-Skip': 'true' },
+    });
   });
 
   it('returns the asset when found with dataScopes', async () => {
@@ -181,7 +193,7 @@ describe('searchChannels', () => {
         dataSourceRids: ['ri.dataset.a'],
         searchText: 'temp',
       },
-      { requestId: 'nominal-channel-options-1' }
+      expect.objectContaining({ requestId: 'nominal-channel-options-1' })
     );
   });
 });
@@ -204,12 +216,17 @@ describe('tag lists', () => {
 
     expect(keys.values).toEqual(['Alpha', 'rack1', 'rack2', 'rack10']);
     expect(values.values).toEqual(keys.values);
-    expect(post).toHaveBeenNthCalledWith(1, `${DATASOURCE_URL}/tag-keys`, source, { requestId: 'tag-keys-1' });
+    expect(post).toHaveBeenNthCalledWith(
+      1,
+      `${DATASOURCE_URL}/tag-keys`,
+      source,
+      expect.objectContaining({ requestId: 'tag-keys-1' })
+    );
     expect(post).toHaveBeenNthCalledWith(
       2,
       `${DATASOURCE_URL}/tag-values`,
       { ...source, key: 'rack' },
-      { requestId: 'tag-values-1' }
+      expect.objectContaining({ requestId: 'tag-values-1' })
     );
   });
 });
