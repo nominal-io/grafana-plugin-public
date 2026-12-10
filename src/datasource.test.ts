@@ -286,7 +286,7 @@ describe('filterQuery', () => {
     })).toBe(false);
   });
 
-  it('keeps complete Nominal and legacy queries', () => {
+  it('keeps complete Nominal queries and drops ones without a source', () => {
     expect(ds.filterQuery({
       refId: 'A',
       assetRid: 'ri.scout.main.asset.1',
@@ -294,10 +294,7 @@ describe('filterQuery', () => {
       dataScopeName: 'default',
     })).toBe(true);
 
-    expect(ds.filterQuery({
-      refId: 'B',
-      queryText: 'legacy query',
-    })).toBe(true);
+    expect(ds.filterQuery({ refId: 'B', queryText: 'legacy query', constant: 6.5 } as NominalQuery)).toBe(false);
   });
 
   it('accepts SQL queries with text and rejects empty ones', () => {
