@@ -854,6 +854,7 @@ describe('channel data type inference effect', () => {
     expect(channelsCall[1]).toEqual({
       dataSourceRids: [LOG_DS_RID],
       searchText: 'app.logs',
+      exactMatch: true,
     });
 
     await waitFor(() => {

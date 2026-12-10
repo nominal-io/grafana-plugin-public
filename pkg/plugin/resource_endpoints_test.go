@@ -84,6 +84,31 @@ func TestHandleChannelsSearch(t *testing.T) {
 		}
 	})
 
+	t.Run("exactMatch narrows the search to names containing the text", func(t *testing.T) {
+		for _, tc := range []struct {
+			searchText, wantFuzzy string
+			exactMatch            bool
+			wantExact             []string
+		}{
+			{searchText: "temperature", wantFuzzy: "temperature"},
+			{searchText: "temperature", wantFuzzy: "temperature", exactMatch: true, wantExact: []string{"temperature"}},
+			// Fuzzy scoring would drop a name without ASCII letters or digits.
+			{searchText: "温度", wantFuzzy: "", exactMatch: true, wantExact: []string{"温度"}},
+		} {
+			mockDS := &mockDatasourceService{}
+			ds := newTestDatasource("https://api.test.com", &mockAuthService{}, mockDS)
+			body, _ := json.Marshal(map[string]any{"dataSourceRids": []string{dsRid}, "searchText": tc.searchText, "exactMatch": tc.exactMatch})
+			resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: "channels", Method: "POST", Body: body})
+			if resp.Status != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body = %s", resp.Status, string(resp.Body))
+			}
+			got := mockDS.searchChannelsRequestSnapshot()
+			if !slices.Equal(got.ExactMatch, tc.wantExact) || got.FuzzySearchText != tc.wantFuzzy {
+				t.Errorf("%q exactMatch=%v: ExactMatch = %v, FuzzySearchText = %q", tc.searchText, tc.exactMatch, got.ExactMatch, got.FuzzySearchText)
+			}
+		}
+	})
+
 	t.Run("rejects non-POST", func(t *testing.T) {
 		ds := newTestDatasource("https://api.test.com", &mockAuthService{}, &mockDatasourceService{})
 		req := &backend.CallResourceRequest{Path: "channels", Method: "GET"}

@@ -121,7 +121,7 @@ export function useChannelOptions({
 
     let cancelled = false;
     const persist = hasUserInteracted || (channelResolution.hasTemplate && !queryRef.current?.channelDataType);
-    searchChannels(datasourceUrl, dataSourceRids, channelResolution.resolved)
+    searchChannels(datasourceUrl, dataSourceRids, channelResolution.resolved, { exactMatch: true })
       .then((channels) => {
         if (cancelled) {
           return;

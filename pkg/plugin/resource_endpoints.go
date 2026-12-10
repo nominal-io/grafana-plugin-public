@@ -28,6 +28,9 @@ import (
 type channelsSearchRequest struct {
 	DataSourceRids []string `json:"dataSourceRids"`
 	SearchText     string   `json:"searchText"`
+	// ExactMatch returns only names that contain SearchText, so looking up one channel
+	// cannot lose it to a page of similarly named channels.
+	ExactMatch bool `json:"exactMatch"`
 }
 
 type channelSearchResult struct {
@@ -83,6 +86,10 @@ func (h *NominalResourceHandler) handleChannelsSearch(ctx context.Context, req *
 	searchChannelsRequest := datasourceapi.SearchChannelsRequest{
 		FuzzySearchText: searchRequest.SearchText,
 		DataSources:     dataSourceRids,
+	}
+	if searchRequest.ExactMatch {
+		searchChannelsRequest.FuzzySearchText = fuzzySearchTextFor(searchRequest.SearchText)
+		searchChannelsRequest.ExactMatch = []string{searchRequest.SearchText}
 	}
 
 	log.DefaultLogger.Debug("Making channels search API call", "dataSourceCount", len(dataSourceRids), "searchTextLength", len(searchRequest.SearchText))
