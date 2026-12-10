@@ -91,6 +91,14 @@
       separateMajorMinor: false
     },
     {
+      // Tool versions set through setup-node inputs have no pinned string
+      // for Renovate to replace, which breaks the whole actions group. Node
+      // is tracked through .nvmrc instead.
+      matchManagers: ["github-actions"],
+      matchDepTypes: ["uses-with"],
+      enabled: false
+    },
+    {
       // Require approval for frontend majors. Grafana packages stay grouped;
       // other majors open as separate PRs.
       matchManagers: ["npm"],
