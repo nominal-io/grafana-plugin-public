@@ -352,8 +352,8 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 		{"string channel saved as numeric", "state", "numeric", api.SeriesDataType_STRING, nil, "", "string", ""},
 		// Tag rules follow the inferred type, not the saved one.
 		{"log channel saved as numeric accepts a regex row", "app.logs", "numeric", api.SeriesDataType_LOG, regexRow, "", "log", ""},
-		{"numeric channel saved as log rejects a regex row", "temp", "log", api.SeriesDataType_DOUBLE, regexRow, "", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
-		{"numeric channel saved as log rejects a message search", "temp", "log", api.SeriesDataType_DOUBLE, nil, "error", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
+		{"numeric channel saved as log rejects a regex row", "temp", "log", api.SeriesDataType_DOUBLE, regexRow, "", "", "Channel `temp` is a numeric channel in this source, but the query's filters were written for a log channel."},
+		{"numeric channel saved as log rejects a message search", "temp", "log", api.SeriesDataType_DOUBLE, nil, "error", "", "Channel `temp` is a numeric channel in this source, but the query's filters were written for a log channel."},
 		{"struct channel saved as numeric keeps its field path", "pose", "numeric", api.SeriesDataType_STRUCT, nil, "", "struct", ""},
 		{"struct channel saved as numeric needs a field path", "pose", "numeric", api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. Set a field path to read one of its fields."},
 		{"struct channel with no saved type needs a field path", "pose", "", api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. Set a field path to read one of its fields."},

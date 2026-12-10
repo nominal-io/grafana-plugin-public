@@ -234,15 +234,25 @@ func (qm NominalQueryModel) tagFiltersContradict() bool {
 
 // uniqueStringConstants returns the values as literal constants, dropping repeats and keeping order.
 func uniqueStringConstants(values []string) []computeapi.StringConstant {
-	constants := make([]computeapi.StringConstant, 0, len(values))
+	unique := uniqueStrings(values)
+	constants := make([]computeapi.StringConstant, len(unique))
+	for i, v := range unique {
+		constants[i] = computeapi.NewStringConstantFromLiteral(v)
+	}
+	return constants
+}
+
+// uniqueStrings drops repeated values, keeping order.
+func uniqueStrings(values []string) []string {
+	unique := make([]string, 0, len(values))
 	seen := make(map[string]bool, len(values))
 	for _, v := range values {
 		if !seen[v] {
 			seen[v] = true
-			constants = append(constants, computeapi.NewStringConstantFromLiteral(v))
+			unique = append(unique, v)
 		}
 	}
-	return constants
+	return unique
 }
 
 // buildDataset selects a saved dataset directly, or an asset's or a run's series

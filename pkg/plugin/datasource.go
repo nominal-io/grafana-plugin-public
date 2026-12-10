@@ -23,6 +23,7 @@ import (
 	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	workspaceapi "github.com/nominal-io/nominal-api-go/security/api/workspace"
 	"github.com/nominal-io/nominal-api-go/timeseries/channelmetadata"
+	computev1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/compute/v1"
 	datasetsv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/datasets/v1"
 	runv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/run/v1"
 	sqlv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/sql/v1"
@@ -102,11 +103,11 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 	}
 
 	// A base URL gRPC cannot use (for example plain http) must not break the Conjure-backed
-	// features, so SQL queries and dataset routes each report it when they are used.
+	// features, so the features that need gRPC each report it when they are used.
 	userAgent := formatUserAgent(userAgentComponentsFromPluginContext(backend.PluginConfigFromContext(ctx)))
 	grpcConn, err := dialNominalGRPC(baseURL, userAgent)
 	if err != nil {
-		log.DefaultLogger.FromContext(ctx).Warn("SQL queries and datasets are unavailable for this data source", "error", err)
+		log.DefaultLogger.FromContext(ctx).Warn("SQL queries, datasets, runs and samples are unavailable for this data source", "error", err)
 	}
 
 	ds := &Datasource{
@@ -126,11 +127,13 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		defaultSQLWorkspace: newTTLCache[string](catalogCacheTTL),
 		runCache:            newTTLCache[*runItem](runCacheTTL),
 		grpcConn:            grpcConn,
+		grpcErr:             err,
 	}
 	if grpcConn != nil {
 		ds.sqlService = sqlv1.NewSqlServiceClient(grpcConn)
 		ds.datasetService = datasetsv1.NewDatasetServiceClient(grpcConn)
 		ds.runService = runv1.NewRunServiceClient(grpcConn)
+		ds.computeGRPC = computev1.NewComputeServiceClient(grpcConn)
 	}
 	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService, ds.channelMetadata)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
@@ -165,9 +168,13 @@ type Datasource struct {
 	sqlService     sqlv1.SqlServiceClient
 	datasetService datasetsv1.DatasetServiceClient
 	runService     runv1.RunServiceClient
+	// computeGRPC serves samples.
+	computeGRPC computev1.ComputeServiceClient
 	// runCache holds runs by RID, or by user and RID in OAuth mode. A run that does not exist is cached as nil.
 	runCache *ttlCache[*runItem]
 	grpcConn *grpc.ClientConn
+	// grpcErr says why grpcConn is nil.
+	grpcErr error
 	// defaultSQLWorkspace caches the default workspace of the API key, or of each user in OAuth mode,
 	// when no Workspace RID is set.
 	defaultSQLWorkspace *ttlCache[string]

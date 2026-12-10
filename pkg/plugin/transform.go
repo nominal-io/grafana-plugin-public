@@ -100,8 +100,8 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 			// The type the query sends no longer matches the channel, usually because the channel's
 			// type changed after the query was saved.
 			if strings.Contains(errType, "ChannelHasWrongType") {
-				fail(fmt.Sprintf("Channel `%s` is not a %s channel. %s If it is one of those, re-select the channel to update its type. (%s)",
-					qm.Channel, cmp.Or(qm.ChannelDataType, ChannelDataTypeNumeric), supportedChannelTypesText, errType))
+				fail(fmt.Sprintf("Channel `%s` is not %s channel. %s If it is one of those, re-select the channel to update its type. (%s)",
+					qm.Channel, channelTypeName(qm.ChannelDataType), supportedChannelTypesText, errType))
 				return nil
 			}
 
