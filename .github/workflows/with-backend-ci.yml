@@ -17,6 +17,12 @@ on:
 permissions:
   contents: read
 
+# Unlike the default shell, `bash` here runs with -o pipefail, so a failing
+# command in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     name: Build, lint and unit tests
@@ -100,9 +106,9 @@ jobs:
         id: metadata
         run: |
           sudo apt-get update && sudo apt-get install -y jq
-          export GRAFANA_PLUGIN_ID=$(cat dist/plugin.json | jq -r .id)
-          export GRAFANA_PLUGIN_VERSION=$(cat dist/plugin.json | jq -r .info.version)
-          export GRAFANA_PLUGIN_ARTIFACT=${GRAFANA_PLUGIN_ID}-${GRAFANA_PLUGIN_VERSION}.zip
+          GRAFANA_PLUGIN_ID=$(jq -er .id dist/plugin.json)
+          GRAFANA_PLUGIN_VERSION=$(jq -er .info.version dist/plugin.json)
+          GRAFANA_PLUGIN_ARTIFACT=${GRAFANA_PLUGIN_ID}-${GRAFANA_PLUGIN_VERSION}.zip
           echo "plugin-id=${GRAFANA_PLUGIN_ID}" >> $GITHUB_OUTPUT
           echo "plugin-version=${GRAFANA_PLUGIN_VERSION}" >> $GITHUB_OUTPUT
           echo "archive=${GRAFANA_PLUGIN_ARTIFACT}" >> $GITHUB_OUTPUT
@@ -149,13 +155,16 @@ jobs:
         with:
           plugin-directory: src
       # The grafana-dev image tag has no matching @grafana/* npm release, so
-      # the API check only covers the released versions.
+      # the API check only covers the released versions, plus the lower bound
+      # of grafanaDependency, which the e2e matrix does not include.
       - name: Select released versions
         id: stable-versions
         env:
           MATRIX: ${{ steps.resolve-versions.outputs.matrix }}
         run: |
-          echo "versions=$(jq -c '[.[] | select(.name == "grafana-enterprise") | .version]' <<< "$MATRIX")" >> "$GITHUB_OUTPUT"
+          floor=$(jq -r .dependencies.grafanaDependency src/plugin.json | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          versions=$(jq -c --arg floor "$floor" '[$floor] + [.[] | select(.name == "grafana-enterprise") | .version] | unique' <<< "$MATRIX")
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
 
   compatibility:
     name: API compatibility (${{ matrix.version }})
@@ -183,24 +192,21 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --prefer-offline
 
-      # Compares the APIs src/module.ts uses between grafanaDependency's lower
-      # bound in src/plugin.json and this version. Levitate exits 1 both when it
-      # finds incompatibilities and when it cannot finish, so only a report of
-      # incompatibilities fails the job.
-      - name: Check API compatibility
+      # Typechecks the plugin against this version's @grafana packages, so the
+      # job fails only when an API the plugin uses changed.
+      - name: Typecheck against this Grafana version
         env:
           VERSION: ${{ matrix.version }}
         run: |
-          min=$(jq -r .dependencies.grafanaDependency src/plugin.json | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-          if npx --yes @grafana/levitate@0.18.0 is-compatible --path src/module.ts \
-            --target "@grafana/data@$VERSION,@grafana/ui@$VERSION,@grafana/runtime@$VERSION,@grafana/schema@$VERSION" \
-            --min-package-version "$min" 2>&1 | tee "$RUNNER_TEMP/levitate.log"; then
-            exit 0
-          fi
-          if grep -q 'not fully compatible' "$RUNNER_TEMP/levitate.log"; then
-            exit 1
-          fi
-          echo "::warning::Levitate exited before finishing, so compatibility with Grafana $VERSION was not checked"
+          pnpm add --save-exact "@grafana/data@$VERSION" "@grafana/ui@$VERSION" "@grafana/runtime@$VERSION" "@grafana/schema@$VERSION"
+          for pkg in data ui runtime schema; do
+            installed=$(jq -r .version "node_modules/@grafana/$pkg/package.json")
+            if [ "$installed" != "$VERSION" ]; then
+              echo "::error::@grafana/$pkg resolved to $installed, not $VERSION"
+              exit 1
+            fi
+          done
+          pnpm run typecheck
 
   playwright-tests:
     needs: [resolve-versions, build]
