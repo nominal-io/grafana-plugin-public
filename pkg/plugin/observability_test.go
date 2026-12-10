@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
-	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	authapi "github.com/nominal-io/nominal-api-go/authentication/api"
+	"github.com/nominal-io/nominal-api-go/io/nominal/event"
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
 	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
@@ -125,40 +125,6 @@ func TestConjureError_InstanceIDFlowsThroughHelpers(t *testing.T) {
 	}
 }
 
-func TestConnectionTestQuery_SurfacesInstanceID(t *testing.T) {
-	const failingInstanceID = "22222222-3333-4444-5555-666666666666"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(conjureErrorBody(failingInstanceID)))
-	}))
-	defer srv.Close()
-
-	conjureClient, err := conjurehttpclient.NewClient(
-		conjurehttpclient.WithBaseURLs([]string{srv.URL}),
-	)
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	ds := withCatalog(&Datasource{
-		authService: authapi.NewAuthenticationServiceV2Client(conjureClient),
-	})
-	exec := &NominalQueryExecution{
-		datasource: ds,
-		config:     &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "x"}},
-	}
-
-	resp := exec.handleConnectionTestQuery(context.Background())
-	if resp.Error == nil {
-		t.Fatal("expected DataResponse.Error, got nil")
-	}
-	wantLabel := "errorInstanceId: " + failingInstanceID
-	if !strings.Contains(resp.Error.Error(), wantLabel) {
-		t.Errorf("DataResponse.Error = %q, missing labeled instance id %q",
-			resp.Error.Error(), wantLabel)
-	}
-}
-
 // TestFormatUserError_StatusOnlyError covers the branch where extractErrorDetails
 // returns a non-zero Status but no Conjure classification fields — e.g. a Conjure
 // werror from a non-Conjure 401 response (proxy auth page, empty body). Before
@@ -169,20 +135,6 @@ func TestFormatUserError_StatusOnlyError(t *testing.T) {
 	want := "Connection test failed: API returned status 401"
 	if got != want {
 		t.Errorf("formatUserError = %q, want %q", got, want)
-	}
-}
-
-func TestInstanceIDFromError_ReadsFromAPIError(t *testing.T) {
-	const id = "abcd1234-5678-90ab-cdef-000000000001"
-	apiErr := newAPIError(http.StatusInternalServerError, []byte(conjureErrorBody(id)))
-	if got := instanceIDFromError(apiErr); got != id {
-		t.Errorf("instanceIDFromError(*apiError) = %q, want %q", got, id)
-	}
-	if got := instanceIDFromError(errors.New("no instance id here")); got != "" {
-		t.Errorf("instanceIDFromError(plain) = %q, want empty", got)
-	}
-	if got := instanceIDFromError(nil); got != "" {
-		t.Errorf("instanceIDFromError(nil) = %q, want empty", got)
 	}
 }
 
@@ -361,6 +313,7 @@ func TestEntryPointsSeedRequestIdentity(t *testing.T) {
 		ds := withCatalog(&Datasource{
 			settings:           settings,
 			authService:        authapi.NewAuthenticationServiceV2Client(conjureClient),
+			eventService:       event.NewEventServiceClient(conjureClient),
 			resourceHTTPClient: &http.Client{Transport: newUserAgentTransport(http.DefaultTransport)},
 		})
 		return ds, settings
@@ -396,7 +349,7 @@ func TestEntryPointsSeedRequestIdentity(t *testing.T) {
 
 		query := backend.DataQuery{
 			RefID: "A",
-			JSON:  []byte(`{"queryType": "connectionTest"}`),
+			JSON:  []byte(`{"queryType": "events", "assetRids": ["ri.scout.main.asset.00000000-0000-0000-0000-000000000001"]}`),
 		}
 		_, err := ds.QueryData(context.Background(), &backend.QueryDataRequest{
 			PluginContext: backend.PluginContext{
