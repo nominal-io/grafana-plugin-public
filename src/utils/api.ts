@@ -54,6 +54,8 @@ export interface Channel {
 
 interface SearchChannelsOptions {
   requestId?: string;
+  /** Return only channels whose names contain searchText, for looking up one channel by name. */
+  exactMatch?: boolean;
 }
 
 /** Data source types that support channel queries */
@@ -162,6 +164,7 @@ export const searchChannels = async (
   const requestBody = {
     dataSourceRids,
     searchText,
+    ...(options.exactMatch && { exactMatch: true }),
   };
   const response = options.requestId
     ? await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.channels}`, requestBody, { requestId: options.requestId })

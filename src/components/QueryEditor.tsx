@@ -286,8 +286,9 @@ function BuilderQueryEditor({
               {source.canSearchChannels && (
                 <InlineField label="Channel" labelWidth={8}>
                   {/*
-                    TODO: add Combobox prefixIcon after bumping @grafana/ui to >=12.3.0;
-                    the current 12.1.0 pin does not include it.
+                    TODO: show the channel type with Combobox prefixIcon. On Grafana 12.4, Icon keeps
+                    drawing its first glyph when the name changes while that SVG is still loading, as
+                    it does when the type is inferred right after the editor opens.
                   */}
                   <Combobox
                     id="nominal-query-channel-picker"

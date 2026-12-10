@@ -225,8 +225,9 @@ function recordPage(
 }
 
 // withLines adds the lines of an earlier page that a frame lacks, by id, keeping lines newest first.
-// Grafana 12.1 and 12.2 ask again for a scroll page that Explore dropped because another data source
-// failed, and the query has moved past that page, so a repeated request sends the page again.
+// Explore drops a scroll page when another data source in the pane fails, but this run has already
+// moved past that page. Explore can later ask for the page again with the same bound, for example
+// after the log order is changed and changed back, so a repeated request sends the page again.
 function withLines(frame: DataFrame, page: DataFrame): DataFrame {
   const rows = (df: DataFrame) => lines(df).map((line, i) => ({ line, row: [df, i] as const }));
   const shown = new Set(lines(frame).map((line) => line.id));
@@ -452,9 +453,7 @@ export class DataSource
     this.variables = new NominalVariableSupport(this);
     this.annotations = {
       QueryEditor: AnnotationEditor,
-      prepareQuery: (anno) => {
-        // Grafana 12.1 loads v2 dashboards without copying query.spec into target; 12.2 and later do.
-        const target: NominalQuery | undefined = anno.target ?? anno.query?.spec;
+      prepareQuery: ({ target }) => {
         if (annotationMode(target) === QUERY_TYPE_EVENTS) {
           return { refId: 'Anno', ...target, queryType: QUERY_TYPE_EVENTS };
         }

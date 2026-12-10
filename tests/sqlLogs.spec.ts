@@ -34,14 +34,13 @@ test('loads an older page of SQL logs in Explore from the line the first page en
   page,
   request,
 }) => {
-  test.setTimeout(60000);
   const ds = await createDataSource({ type: 'nominal-nominalds-datasource', name: `Nominal logs E2E ${Date.now()}` });
   let scrollQuery: { scrollId?: string } | undefined;
   try {
     await page.route('**/api/ds/query*', async (route) => {
       const firstPage = Number(route.request().postDataJSON().to) === TO;
       if (!firstPage) {
-        scrollQuery = route.request().postDataJSON().queries[0];
+        scrollQuery ??= route.request().postDataJSON().queries[0];
       }
       const rows: Array<[number, string, string]> = firstPage
         ? Array.from({ length: 100 }, (_, i) => [TO - i * 1000, `newer line ${i}`, `line-${i}`])
@@ -59,12 +58,16 @@ test('loads an older page of SQL logs in Explore from the line the first page en
       await expect(dialog).toBeHidden({ timeout: 10000 });
     }
 
-    // Grafana 12.1 ignores wheel events under 500 ms apart at the end of the list, so each try waits a second.
+    // Grafana ignores a wheel or scroll at the end of the list within 500 ms of the previous one,
+    // and the load-more row it adds moves the end. Clicking the row avoids waiting out that window.
     await newest.hover();
+    await page.mouse.wheel(0, 3000);
+    await page.getByRole('button', { name: 'Scroll to load more' }).click();
+    // Grafana 13.1 scrolls the list back to the top once the older page renders.
     await expect(async () => {
       await page.mouse.wheel(0, 3000);
       await expect(page.getByText('oldest line')).toBeVisible({ timeout: 1000 });
-    }).toPass({ timeout: 30000 });
+    }).toPass({ timeout: 10000 });
     expect(scrollQuery?.scrollId).toBe('line-99');
   } finally {
     await request.delete(`/api/datasources/uid/${ds.uid}`);

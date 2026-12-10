@@ -162,7 +162,7 @@ describe('AnnotationEditor', () => {
     const onAnnotationChange = jest.fn();
     const props = { onChange, onAnnotationChange, onRunQuery: jest.fn(), datasource, range: undefined };
     const base = { name: 'a', enable: true, iconColor: 'red' };
-    // Grafana 12.1 loads v2 dashboards with the query in query.spec; 12.2+ has no query.
+    // Grafana's annotation editor reads query.spec ahead of target when the annotation has a query object.
     const v2Query = { kind: 'DataQuery', group: 'nominal', spec: sqlTarget };
     const view = render(
       <AnnotationEditor
