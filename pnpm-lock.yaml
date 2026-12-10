@@ -64,8 +64,8 @@ importers:
         specifier: ^8.0.0
         version: 8.2.0(@stylistic/eslint-plugin-ts@2.13.0(eslint@8.57.1)(typescript@5.9.3))(@typescript-eslint/eslint-plugin@8.75.0(@typescript-eslint/parser@8.75.0(eslint@8.57.1)(typescript@5.9.3))(eslint@8.57.1)(typescript@5.9.3))(@typescript-eslint/parser@8.75.0(eslint@8.57.1)(typescript@5.9.3))(eslint-config-prettier@8.10.2(eslint@8.57.1))(eslint-plugin-jsdoc@46.10.1(eslint@8.57.1))(eslint-plugin-react-hooks@4.6.2(eslint@8.57.1))(eslint-plugin-react@7.37.5(eslint@8.57.1))(eslint@8.57.1)(typescript@5.9.3)
       '@grafana/plugin-e2e':
-        specifier: ^2.1.7
-        version: 2.2.3(@playwright/test@1.65.2)
+        specifier: ^4.0.0
+        version: 4.1.1(@playwright/test@1.65.2)
       '@grafana/tsconfig':
         specifier: ^2.0.0
         version: 2.2.0
@@ -546,9 +546,6 @@ packages:
       react: ^18.0.0
       react-dom: ^18.0.0
 
-  '@grafana/e2e-selectors@12.4.13':
-    resolution: {integrity: sha512-K9kIquku1pQ5+g8CS7pm2amdUFBBSS77U7li4DsKflElChYlSbBOari+D7U7B5Q0DapgPsgiEolAjJR+yUyD7w==}
-
   '@grafana/e2e-selectors@12.4.17':
     resolution: {integrity: sha512-XF4cuWZENNQb3IaSH6LKPj9qhc/Ts03M0A8gNFy5xiTJS6HaWBNYJwGG6cbA0WVBR6WOjcMpFGc7YEu2p5xoEQ==}
 
@@ -576,11 +573,15 @@ packages:
     peerDependencies:
       react: '>=18'
 
-  '@grafana/plugin-e2e@2.2.3':
-    resolution: {integrity: sha512-32EHUKOPOs8E+moMewuiDWuvGLOgYdT5ykvziIUrMrl+b5qMmmY4h81D0vLAAL5IiayRFugLpsfo8CB/T7hsBg==}
-    engines: {node: '>=18 <=22'}
+  '@grafana/plugin-e2e@4.1.1':
+    resolution: {integrity: sha512-wKv2dYbfDibBOWlyfBoiyISFeMtCZFnump5OUjkSe1hFvkKyqZ3f7RW3YJBhsZl7ypctEFm0o6DPUME+EYgmiw==}
+    engines: {node: '>=22'}
     peerDependencies:
+      '@axe-core/playwright': ^4.11.1
       '@playwright/test': ^1.52.0
+    peerDependenciesMeta:
+      '@axe-core/playwright':
+        optional: true
 
   '@grafana/react-data-grid@7.0.0-beta.57':
     resolution: {integrity: sha512-v3DuW+TF16Jq5/dNJc0ifReBuknZb4+deB7M+liLMUU8sr2RavguNHpxCk4L/AdqLeXJFGhhqEDUYpeeQm2DzA==}
@@ -5471,12 +5472,6 @@ snapshots:
       - supports-color
       - typescript
 
-  '@grafana/e2e-selectors@12.4.13':
-    dependencies:
-      semver: 7.8.6
-      tslib: 2.8.1
-      typescript: 5.9.2
-
   '@grafana/e2e-selectors@12.4.17':
     dependencies:
       semver: 7.8.6
@@ -5525,12 +5520,9 @@ snapshots:
       - supports-color
       - typescript
 
-  '@grafana/plugin-e2e@2.2.3(@playwright/test@1.65.2)':
+  '@grafana/plugin-e2e@4.1.1(@playwright/test@1.65.2)':
     dependencies:
-      '@grafana/e2e-selectors': 12.4.13
       '@playwright/test': 1.65.2
-      semver: 7.8.6
-      uuid: 11.1.1
       yaml: 2.9.1
 
   '@grafana/react-data-grid@7.0.0-beta.57(react-dom@18.3.1(react@18.3.1))(react@18.3.1)':
