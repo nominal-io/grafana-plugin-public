@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -187,15 +188,17 @@ func TestHandleDatasetsPaging(t *testing.T) {
 
 func TestGRPCRouteErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		service  *fakeDatasetService
-		want     int
-		wantBody string
+		name       string
+		service    *fakeDatasetService
+		want       int
+		wantBody   string
+		wantSource backend.ErrorSource
 	}{
-		{"unauthenticated", &fakeDatasetService{err: status.Error(codes.Unauthenticated, "bad key")}, http.StatusUnauthorized, ""},
-		{"unavailable", &fakeDatasetService{err: status.Error(codes.Unavailable, "down")}, http.StatusBadGateway, ""},
-		{"rejected", &fakeDatasetService{err: status.Error(codes.InvalidArgument, "bad workspace")}, http.StatusBadRequest, "Check the data source configuration"},
-		{"no gRPC connection", nil, http.StatusBadRequest, "https Nominal API base URL"},
+		{"unauthenticated", &fakeDatasetService{err: status.Error(codes.Unauthenticated, "bad key")}, http.StatusUnauthorized, "", backend.ErrorSourceDownstream},
+		{"unavailable", &fakeDatasetService{err: status.Error(codes.Unavailable, "down")}, http.StatusBadGateway, "", backend.ErrorSourceDownstream},
+		{"rejected", &fakeDatasetService{err: status.Error(codes.InvalidArgument, "bad workspace")}, http.StatusBadRequest, "Check the data source configuration", backend.ErrorSourceDownstream},
+		{"failed without a gRPC status", &fakeDatasetService{err: errors.New("decode failed")}, http.StatusInternalServerError, "", backend.ErrorSourcePlugin},
+		{"no gRPC connection", nil, http.StatusBadRequest, "https Nominal API base URL", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ds := newTestDatasource("", &mockAuthService{}, &mockDatasourceService{})
@@ -212,8 +215,8 @@ func TestGRPCRouteErrors(t *testing.T) {
 					&backend.CallResourceRequest{Path: "runs-by-rid", Method: http.MethodPost, Body: []byte(`{"rids":["` + testRunA + `"]}`)})
 			}
 			for _, req := range requests {
-				if resp := callResourceAndCapture(t, ds, req); resp.Status != tc.want || !strings.Contains(string(resp.Body), tc.wantBody) {
-					t.Errorf("%s status = %d, want %d with %q; body = %s", req.Path, resp.Status, tc.want, tc.wantBody, resp.Body)
+				if resp := callResourceAndCapture(t, ds, req); resp.Status != tc.want || !strings.Contains(string(resp.Body), tc.wantBody) || resp.ErrorSource != tc.wantSource {
+					t.Errorf("%s status = %d, source %q, want %d, %q with %q; body = %s", req.Path, resp.Status, resp.ErrorSource, tc.want, tc.wantSource, tc.wantBody, resp.Body)
 				}
 			}
 		})

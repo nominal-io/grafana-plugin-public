@@ -12,6 +12,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	"github.com/palantir/pkg/rid"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -98,6 +99,25 @@ func jsonErrorResponse(sender backend.CallResourceResponseSender, status int, me
 	return jsonMarshalResponse(sender, status, map[string]string{"error": message})
 }
 
+// withErrorSource tags every response sent through it with source, which Grafana uses to tell the plugin's own
+// failures from those of the services it calls.
+func withErrorSource(sender backend.CallResourceResponseSender, source backend.ErrorSource) backend.CallResourceResponseSender {
+	return backend.CallResourceResponseSenderFunc(func(resp *backend.CallResourceResponse) error {
+		resp.ErrorSource = source
+		return sender.Send(resp)
+	})
+}
+
+// nominalErrorResponse replies like jsonErrorResponse for a failed Nominal call. It counts as a downstream error
+// only when Nominal answered with a status; a call that never got an answer stays a plugin error.
+func nominalErrorResponse(sender backend.CallResourceResponseSender, httpStatus int, err error, message string) error {
+	source := backend.ErrorSourcePlugin
+	if grpcStatus, ok := status.FromError(err); extractErrorDetails(err).Status != 0 || ok && grpcStatus.Code() != codes.Unknown {
+		source = backend.ErrorSourceFromHTTPStatus(httpStatus)
+	}
+	return jsonErrorResponse(withErrorSource(sender, source), httpStatus, message)
+}
+
 func decodeResourceJSON(body []byte, sender backend.CallResourceResponseSender, target any, logMessage string) (bool, error) {
 	if err := json.Unmarshal(body, target); err != nil {
 		log.DefaultLogger.Error(logMessage, "error", err)
@@ -120,7 +140,7 @@ func (d *Datasource) loadResourceSettings(ctx context.Context, sender backend.Ca
 		return nil, false, jsonErrorResponse(sender, http.StatusInternalServerError, "Failed to load settings")
 	}
 	if err := d.applyOAuthCredential(ctx, config); err != nil {
-		return nil, false, jsonErrorResponse(sender, credentialErrorStatus(err), err.Error())
+		return nil, false, jsonErrorResponse(withErrorSource(sender, backend.ErrorSourceDownstream), credentialErrorStatus(err), err.Error())
 	}
 	return config, true, nil
 }
@@ -243,7 +263,7 @@ func grpcErrorResponse(ctx context.Context, sender backend.CallResourceResponseS
 	if code == backend.StatusBadRequest {
 		message += ". Check the data source configuration."
 	}
-	return jsonErrorResponse(sender, int(code), message)
+	return nominalErrorResponse(sender, int(code), err, message)
 }
 
 // nominalPostResponse POSTs body to a fixed upstream path under the datasource API
@@ -253,7 +273,7 @@ func (h *NominalResourceHandler) nominalPostResponse(ctx context.Context, sender
 	responseBody, err := h.datasource.nominalCatalog.postNominalJSON(ctx, config, upstreamPath, body)
 	if err != nil {
 		logErrorWithConjureFields("Nominal API request failed", err, "path", upstreamPath)
-		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Nominal API request failed", err))
+		return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Nominal API request failed", err))
 	}
 	return jsonBytesResponse(sender, http.StatusOK, responseBody)
 }
