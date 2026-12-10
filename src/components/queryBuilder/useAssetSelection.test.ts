@@ -30,11 +30,8 @@ const ASSET: Asset = {
     {
       dataScopeName: 'default',
       dataSource: { type: 'dataset', dataset: 'ri.scout.main.dataset.a' },
-      timestampType: 'ABSOLUTE',
-      seriesTags: {},
     },
   ],
-  properties: {},
 };
 
 const ASSET_B: Asset = { ...ASSET, rid: 'ri.scout.main.asset.bbb', title: 'Asset BBB' };

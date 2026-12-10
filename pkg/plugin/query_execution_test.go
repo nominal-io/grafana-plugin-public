@@ -478,7 +478,7 @@ func TestBatchQueryChunksAtSubrequestLimit(t *testing.T) {
 func TestQueryDataInfersMissingStringChannelType(t *testing.T) {
 	assetRid := "ri.scout.main.asset.abc123"
 	dataSourceRid := "ri.scout.main.data-source.ds1"
-	server := newTestAssetServer(t, map[string]SingleAssetResponse{
+	server := newTestAssetServer(t, map[string]assetItem{
 		assetRid: {
 			Rid:   assetRid,
 			Title: "Test Asset",
@@ -510,9 +510,9 @@ func TestQueryDataInfersMissingStringChannelType(t *testing.T) {
 	}
 
 	ds := withCatalog(&Datasource{
-		computeService:     mockCompute,
-		datasourceService:  mockDS,
-		resourceHTTPClient: server.Client(),
+		computeService:    mockCompute,
+		datasourceService: mockDS,
+		assetService:      newTestAssetService(server.URL),
 	})
 
 	timeRange := backend.TimeRange{
@@ -564,7 +564,7 @@ func TestQueryDataInfersMissingStringChannelType(t *testing.T) {
 func TestMixedTypeTemplateVariableWithExplicitAggregations(t *testing.T) {
 	assetRid := "ri.scout.main.asset.abc123"
 	dataSourceRid := "ri.scout.main.data-source.ds1"
-	server := newTestAssetServer(t, map[string]SingleAssetResponse{
+	server := newTestAssetServer(t, map[string]assetItem{
 		assetRid: {
 			Rid:   assetRid,
 			Title: "Test Asset",
@@ -622,9 +622,9 @@ func TestMixedTypeTemplateVariableWithExplicitAggregations(t *testing.T) {
 	}
 
 	ds := withCatalog(&Datasource{
-		computeService:     mockCompute,
-		datasourceService:  mockDS,
-		resourceHTTPClient: server.Client(),
+		computeService:    mockCompute,
+		datasourceService: mockDS,
+		assetService:      newTestAssetService(server.URL),
 	})
 
 	timeRange := backend.TimeRange{
@@ -1259,12 +1259,12 @@ func TestBatchQueryKillPolicy(t *testing.T) {
 		},
 		{
 			name:     "error with HTTP status",
-			err:      &apiError{Status: http.StatusInternalServerError},
+			err:      upstreamError(http.StatusInternalServerError),
 			wantKill: false,
 		},
 		{
 			name:            "context canceled with HTTP status error",
-			err:             &apiError{Status: http.StatusBadRequest},
+			err:             upstreamError(http.StatusBadRequest),
 			cancelMidFlight: true,
 			wantKill:        true,
 		},

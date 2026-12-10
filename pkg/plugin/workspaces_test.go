@@ -72,7 +72,7 @@ func TestCheckHealthWorkspace(t *testing.T) {
 		{"SQL rejects the key", testWorkspaceRid, &mockWorkspaceService{}, denied, backend.HealthStatusOk, "SQL queries will fail: SQL is not enabled for this key"},
 		{"named workspace", testWorkspaceRid, &mockWorkspaceService{displayName: &name}, nil, backend.HealthStatusOk, "Workspace: ITAR"},
 		{"unnamed workspace", testWorkspaceRid, &mockWorkspaceService{}, nil, backend.HealthStatusOk, "Workspace: " + testWorkspaceRid},
-		{"inaccessible workspace", testWorkspaceRid, &mockWorkspaceService{err: &apiError{Status: http.StatusForbidden}}, nil, backend.HealthStatusError, "Workspace not found or not accessible with this API key"},
+		{"inaccessible workspace", testWorkspaceRid, &mockWorkspaceService{err: upstreamError(http.StatusForbidden)}, nil, backend.HealthStatusError, "Workspace not found or not accessible with this API key"},
 		{"workspace lookup timeout", testWorkspaceRid, &mockWorkspaceService{err: context.DeadlineExceeded}, nil, backend.HealthStatusError, "Connection timeout - unable to reach Nominal API"},
 	}
 	for _, tc := range cases {
@@ -85,30 +85,27 @@ func TestCheckHealthWorkspace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result.Status != tc.wantStatus || !strings.HasSuffix(result.Message, tc.wantMessage) {
-				t.Fatalf("got %s %q, want %s ending in %q", result.Status, result.Message, tc.wantStatus, tc.wantMessage)
+			if result.Status != tc.wantStatus || !strings.Contains(result.Message, tc.wantMessage) {
+				t.Fatalf("got %s %q, want %s containing %q", result.Status, result.Message, tc.wantStatus, tc.wantMessage)
 			}
 		})
 	}
 }
 
-// Both asset search routes must reach Nominal with the workspace clause: the
-// template-variable endpoint builds its own body, the query editor's search is posted as sent.
+// Both asset searches must reach Nominal with the workspace clause.
 func TestAssetSearchAppliesWorkspaceFilter(t *testing.T) {
 	text := map[string]interface{}{"type": "searchText", "searchText": "eng"}
 	substring := map[string]interface{}{"type": "exactSubstring", "exactSubstring": "eng"}
 	clause := map[string]interface{}{"type": "workspace", "workspace": testWorkspaceRid}
 	anded, _ := json.Marshal(map[string]interface{}{"type": "and", "and": []interface{}{text, clause}})
 	andedSubstring, _ := json.Marshal(map[string]interface{}{"type": "and", "and": []interface{}{substring, clause}})
-	bare, _ := json.Marshal(clause)
 	cases := []struct {
 		name, path string
 		body       string
 		want       string
 	}{
 		{"assets variable", "assets", `{"searchText":"eng"}`, string(andedSubstring)},
-		{"posted search-assets", "search-assets", `{"query":{"type":"searchText","searchText":"eng"},"pageSize":50}`, string(anded)},
-		{"posted search-assets without query", "search-assets", `{"pageSize":50}`, string(bare)},
+		{"asset picker", "search-assets", `{"searchText":"eng"}`, string(anded)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,7 +114,7 @@ func TestAssetSearchAppliesWorkspaceFilter(t *testing.T) {
 				var body map[string]interface{}
 				json.NewDecoder(r.Body).Decode(&body)
 				gotQuery = body["query"]
-				json.NewEncoder(w).Encode(AssetResponse{})
+				json.NewEncoder(w).Encode(assetSearchPage{})
 			}))
 			defer server.Close()
 

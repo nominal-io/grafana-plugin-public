@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	authapi "github.com/nominal-io/nominal-api-go/authentication/api"
@@ -200,7 +201,6 @@ func TestCallResourceRejectsBadRequests(t *testing.T) {
 		{"assets-by-rid with null body", "assets-by-rid", http.MethodPost, `null`, http.StatusBadRequest},
 		{"assets-by-rid with empty array", "assets-by-rid", http.MethodPost, `[]`, http.StatusBadRequest},
 		{"assets-by-rid with malformed rid", "assets-by-rid", http.MethodPost, `["not-a-rid"]`, http.StatusBadRequest},
-		{"search-assets with null body", "search-assets", http.MethodPost, `null`, http.StatusBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -215,65 +215,125 @@ func TestCallResourceRejectsBadRequests(t *testing.T) {
 	}
 }
 
-func TestAssetEndpointsPostUpstream(t *testing.T) {
-	tests := []struct {
-		name             string
-		path             string
-		body             string
-		upstreamStatus   int
-		upstreamBody     string
-		wantUpstreamPath string
-		wantUpstreamBody string
-		wantBodyContains string
-	}{
-		{"search-assets", "search-assets", `{"query":{"type":"searchText","searchText":"x"},"pageSize":50}`, http.StatusOK, `{"posted":true}`, "/scout/v1/search-assets", `"searchText":"x"`, `{"posted":true}`},
-		{"assets-by-rid with leading slash", "/assets-by-rid", `["ri.scout.test.asset.a"]`, http.StatusOK, `{"posted":true}`, "/scout/v1/asset/multiple", `["ri.scout.test.asset.a"]`, `{"posted":true}`},
-		{"search-assets alias", "scout/v1/search-assets", `{"query":{"type":"searchText","searchText":"x"},"pageSize":50}`, http.StatusOK, `{"posted":true}`, "/scout/v1/search-assets", `"searchText":"x"`, `{"posted":true}`},
-		{"assets-by-rid alias", "scout/v1/asset/multiple", `["ri.scout.test.asset.a"]`, http.StatusOK, `{"posted":true}`, "/scout/v1/asset/multiple", `["ri.scout.test.asset.a"]`, `{"posted":true}`},
-		{"assets-by-rid upstream error status", "assets-by-rid", `["ri.scout.test.asset.a"]`, http.StatusForbidden, `{"errorCode":"PERMISSION_DENIED","errorName":"Default:PermissionDenied","errorInstanceId":"abc-123"}`, "/scout/v1/asset/multiple", `["ri.scout.test.asset.a"]`, "abc-123"},
+// The picker search sends the text to Nominal as a searchText query, best match first, with a fixed
+// page size, and replies with only the asset fields the editor reads. Browser tabs still running the
+// previous frontend send the text under query.
+func TestSearchAssetsRoute(t *testing.T) {
+	datasetRid := "ri.catalog.main.dataset.d1"
+	asset := assetItem{
+		Rid:        "ri.scout.main.asset.a1",
+		Title:      "Test Stand",
+		DataScopes: []AssetDataScope{{DataScopeName: "primary", DataSource: AssetDataSource{Type: "dataset", Dataset: &datasetRid}}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var gotPath, gotMethod, gotAuth, gotCookie, gotBody string
+	upstreamAsset := assetJSON(asset)
+	upstreamAsset["description"] = "not returned"
+	upstreamAsset["properties"] = map[string]string{"site": "north"}
+	wantReply := `{"results":[{"rid":"ri.scout.main.asset.a1","title":"Test Stand","labels":[],` +
+		`"dataScopes":[{"dataScopeName":"primary","dataSource":{"type":"dataset","dataset":"ri.catalog.main.dataset.d1"}}]}]}`
+	wantRequest := `{"pageSize":50,"query":{"searchText":"test stand","type":"searchText"},"sort":{"field":"RELEVANCE","isDescending":true}}`
+
+	for _, tc := range []struct{ name, path, body string }{
+		{"text", "search-assets", `{"searchText":"test stand"}`},
+		{"previous frontend body", "search-assets", `{"query":{"type":"searchText","searchText":"test stand"},"sort":{"field":"CREATED_AT","isDescending":false},"pageSize":10000}`},
+		{"previous route name", "scout/v1/search-assets", `{"searchText":"test stand"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath, gotAuth, gotRequest string
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotPath, gotMethod = r.URL.Path, r.Method
-				gotAuth, gotCookie = r.Header.Get("Authorization"), r.Header.Get("Cookie")
-				b, _ := io.ReadAll(r.Body)
-				gotBody = string(b)
+				var body any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				raw, _ := json.Marshal(body)
+				gotPath, gotAuth, gotRequest = r.URL.Path, r.Header.Get("Authorization"), string(raw)
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(tt.upstreamStatus)
-				w.Write([]byte(tt.upstreamBody))
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{upstreamAsset}})
 			}))
 			defer upstream.Close()
 			ds := newTestDatasource(upstream.URL, &mockAuthService{}, &mockDatasourceService{})
 
-			req := &backend.CallResourceRequest{
-				Path:   tt.path,
-				Method: http.MethodPost,
-				Body:   []byte(tt.body),
-				Headers: map[string][]string{
-					"Cookie":        {"session=secret"},
-					"Authorization": {"Bearer user-token"},
-				},
+			resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: tc.path, Method: http.MethodPost, Body: []byte(tc.body)})
+			if resp.Status != http.StatusOK || string(resp.Body) != wantReply {
+				t.Fatalf("reply = %d %s, want 200 %s", resp.Status, resp.Body, wantReply)
 			}
-			resp := callResourceAndCapture(t, ds, req)
-			if resp.Status != tt.upstreamStatus {
-				t.Fatalf("status = %d, want %d; body = %s", resp.Status, tt.upstreamStatus, string(resp.Body))
+			if gotPath != "/scout/v1/search-assets" || gotRequest != wantRequest || gotAuth != "Bearer test-api-key" {
+				t.Fatalf("upstream got %s %s (auth %q), want %s with the data source API key", gotPath, gotRequest, gotAuth, wantRequest)
 			}
-			if !strings.Contains(string(resp.Body), tt.wantBodyContains) {
-				t.Fatalf("body = %s, want it to contain %s", string(resp.Body), tt.wantBodyContains)
+		})
+	}
+}
+
+// The RID lookup keeps its contract: a RID array in, assets by RID out, and Nominal's error status
+// passed on.
+func TestAssetsByRidRoute(t *testing.T) {
+	const assetRid = "ri.scout.main.asset.a1"
+	found := `{"` + assetRid + `":{"rid":"` + assetRid + `","title":"A","labels":["l1"],"dataScopes":[]}}`
+	for _, tc := range []struct {
+		name, path     string
+		upstreamStatus int
+		upstreamBody   string
+		wantStatus     int
+		wantBody       string
+	}{
+		{"found", "/assets-by-rid", http.StatusOK, found, http.StatusOK, found},
+		{"previous route name", "scout/v1/asset/multiple", http.StatusOK, `{}`, http.StatusOK, `{}`},
+		{"upstream error status", "assets-by-rid", http.StatusForbidden, `{"errorCode":"PERMISSION_DENIED","errorName":"Default:PermissionDenied","errorInstanceId":"00000000-0000-0000-0000-0000000000ab"}`,
+			http.StatusForbidden, `{"error":"Nominal API request failed (errorInstanceId: 00000000-0000-0000-0000-0000000000ab)"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath, gotBody, gotCookie string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotPath, gotBody, gotCookie = r.URL.Path, string(b), r.Header.Get("Cookie")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.upstreamStatus)
+				w.Write([]byte(tc.upstreamBody))
+			}))
+			defer upstream.Close()
+			ds := newTestDatasource(upstream.URL, &mockAuthService{}, &mockDatasourceService{})
+
+			resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{
+				Path: tc.path, Method: http.MethodPost, Body: []byte(`["` + assetRid + `"]`),
+				Headers: map[string][]string{"Cookie": {"session=secret"}},
+			})
+			if resp.Status != tc.wantStatus || string(resp.Body) != tc.wantBody {
+				t.Fatalf("reply = %d %s, want %d %s", resp.Status, resp.Body, tc.wantStatus, tc.wantBody)
 			}
-			if gotPath != tt.wantUpstreamPath || gotMethod != http.MethodPost {
-				t.Fatalf("upstream got %s %s, want POST %s", gotMethod, gotPath, tt.wantUpstreamPath)
+			if gotPath != "/scout/v1/asset/multiple" || gotBody != `["`+assetRid+`"]` || gotCookie != "" {
+				t.Fatalf("upstream got %s %s (cookie %q), want the RIDs and no caller cookie", gotPath, gotBody, gotCookie)
 			}
-			if gotAuth != "Bearer test-api-key" {
-				t.Fatalf("upstream Authorization = %q, want datasource API key", gotAuth)
-			}
-			if gotCookie != "" {
-				t.Fatalf("caller Cookie was forwarded upstream: %q", gotCookie)
-			}
-			if !strings.Contains(gotBody, tt.wantUpstreamBody) {
-				t.Fatalf("upstream body = %s, want it to contain %s", gotBody, tt.wantUpstreamBody)
+		})
+	}
+}
+
+// A search Nominal answers with a server error keeps that status, including after the API client's
+// retries. One that Nominal does not answer before the plugin's deadline gets 504.
+func TestSearchAssetsUpstreamFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		upstream   int // 0 holds the request until the caller gives up
+		wantStatus int
+	}{
+		{"Nominal answers 503", http.StatusServiceUnavailable, http.StatusServiceUnavailable},
+		{"Nominal answers 504", http.StatusGatewayTimeout, http.StatusGatewayTimeout},
+		{"no answer before the deadline", 0, http.StatusGatewayTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.upstream == 0 {
+					<-release
+					return
+				}
+				w.WriteHeader(tc.upstream)
+			}))
+			defer upstream.Close()
+			defer close(release)
+			ds := newTestDatasource(upstream.URL, &mockAuthService{}, &mockDatasourceService{})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			resp := callResourceWithContext(t, ctx, ds, &backend.CallResourceRequest{Path: "search-assets", Method: http.MethodPost, Body: []byte(`{"searchText":"x"}`)})
+			if resp.Status != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", resp.Status, tc.wantStatus, resp.Body)
 			}
 		})
 	}

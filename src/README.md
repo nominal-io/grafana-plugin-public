@@ -27,7 +27,7 @@ Each query uses either **Compute** or **SQL**, chosen with **Query API** in the 
 
 Compute queries follow a three-step pattern:
 
-1. Search for an asset by name, or paste a Nominal resource identifier (RID).
+1. Search for an asset by name, or paste a Nominal resource identifier (RID). The search lists the best title matches first and also finds close spellings; with no text it lists the newest assets.
 2. Pick a data scope from the asset.
 3. Pick a channel from the data scope.
 

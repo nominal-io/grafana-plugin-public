@@ -22,6 +22,7 @@ import (
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	workspaceapi "github.com/nominal-io/nominal-api-go/security/api/workspace"
+	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
 	"github.com/palantir/pkg/rid"
 )
 
@@ -332,7 +333,9 @@ func TestOAuthNominal401EndsTheSignIn(t *testing.T) {
 				w.WriteHeader(tt.upstream)
 			}))
 			t.Cleanup(srv.Close)
-			ds := withCatalog(newOAuthTestDatasource("oauth-rejected", srv.URL, srv.Client()))
+			ds := newOAuthTestDatasource("oauth-rejected", srv.URL, srv.Client())
+			ds.assetService = newTestAssetService(srv.URL, conjurehttpclient.WithTLSConfig(srv.Client().Transport.(*http.Transport).TLSClientConfig))
+			ds = withCatalog(ds)
 			ctx := oauthTestContext("alice")
 			ds.oauthSessions.putSession(oauthUser(ctx), &oauthSession{accessToken: "t1", expiry: time.Now().Add(time.Hour)})
 
@@ -493,7 +496,7 @@ func TestOAuthDefaultWorkspaceIsCachedPerGrafanaAndNominalUser(t *testing.T) {
 func TestOAuthCatalogCachesArePerGrafanaAndNominalUser(t *testing.T) {
 	assetRid := "ri.scout.main.asset.shared"
 	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{
 		assetRid: {Rid: assetRid, DataScopes: []AssetDataScope{
 			{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
 		}},
@@ -507,7 +510,7 @@ func TestOAuthCatalogCachesArePerGrafanaAndNominalUser(t *testing.T) {
 			DataType:   &stringType,
 		}},
 	}}
-	catalog := newNominalCatalog(server.Client(), mockDS)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), mockDS)
 
 	for _, r := range oauthCacheRequests {
 		config := &models.PluginSettings{BaseUrl: server.URL, AuthMode: "oauth", Secrets: &models.SecretPluginSettings{AuthToken: r.token}}
