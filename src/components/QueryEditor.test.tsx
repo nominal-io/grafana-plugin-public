@@ -180,7 +180,6 @@ function latestComboboxProps(testId: string): Record<string, any> | undefined {
 }
 
 async function settleEffects(): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-deprecated
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
@@ -240,14 +239,12 @@ const editor = (query: NominalQuery, props: Partial<React.ComponentProps<typeof 
 );
 
 async function pickOption(testId: string, value: string) {
-  // eslint-disable-next-line @typescript-eslint/no-deprecated
   act(() => latestComboboxProps(testId)!.onChange({ value }));
   await settleEffects();
 }
 
 async function loadOptions(testId: string, text: string): Promise<unknown[]> {
   let options: unknown[] = [];
-  // eslint-disable-next-line @typescript-eslint/no-deprecated
   await act(async () => {
     options = await latestComboboxProps(testId)!.options(text);
   });
@@ -347,12 +344,10 @@ describe('query API selection', () => {
       fireEvent.blur(editor);
     };
     const replace = async (query: NominalQuery) => {
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       act(() => replaceQuery(query));
       await settleEffects();
     };
     const setAggregations = async (values: string[]) => {
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       act(() => lastAggregationProps().onChange(values.map((value) => ({ value }))));
       await settleEffects();
     };
@@ -954,7 +949,6 @@ describe('channel data type inference effect', () => {
     const props = latestComboboxProps('asset-combobox');
     expect(props).toBeDefined();
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       props!.onChange({ value: ASSET_RID_B, label: 'Asset B' });
     });
@@ -989,7 +983,6 @@ describe('channel data type inference effect', () => {
       return captured;
     }))!;
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       props.onChange({ value: 'secondary', label: 'Secondary scope' });
     });
@@ -1013,7 +1006,6 @@ describe('channel data type inference effect', () => {
     const props = latestComboboxProps('channel-combobox');
     expect(props).toBeDefined();
 
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       props!.onChange({ value: 'pressure', label: 'Pressure', dataType: 'numeric' });
     });
@@ -1154,7 +1146,6 @@ describe('dataset source', () => {
     const onChange = await renderEditor({ refId: 'A', queryType: 'compute' } as NominalQuery);
     await pickOption('asset-combobox', ASSET_RID);
     fireEvent.click(screen.getByRole('radio', { name: 'Dataset' }));
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => finishLookup());
     await settleEffects();
     expect(screen.getByRole('radio', { name: 'Dataset' })).toBeChecked();
@@ -1311,9 +1302,7 @@ describe('dataset source', () => {
       expect(screen.queryByText(message)).not.toBeInTheDocument();
 
       await submit(wrongRid);
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       act(() => screen.getByRole('radio', { name: otherSource }).click());
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
       act(() => screen.getByRole('radio', { name: field === 'dataset' ? 'Dataset' : 'Asset | Run' }).click());
       expect(screen.queryByText(message)).not.toBeInTheDocument();
     }
@@ -1334,7 +1323,6 @@ describe('dataset source', () => {
 
   it('keeps no empty data scope when a channel is picked on a dataset query', async () => {
     const onChange = await renderEditor(datasetQuery);
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     act(() =>
       latestComboboxProps('channel-combobox')!.onChange({ value: 'pressure', label: 'pressure', dataType: 'numeric' })
     );
@@ -1393,7 +1381,6 @@ describe('dataset source', () => {
     expect(screen.getByTestId('aggregation-multi-combobox')).toBeInTheDocument();
     await showDataset(DATASET_B);
     expect(screen.getByDisplayValue('Logs (raw)')).toBeInTheDocument();
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => releaseA());
     expect(screen.getByDisplayValue('Logs (raw)')).toBeInTheDocument();
     expect(screen.queryByTestId('aggregation-multi-combobox')).not.toBeInTheDocument();
@@ -1463,7 +1450,6 @@ describe('dataset source', () => {
     const lateSearch = latestComboboxProps('dataset-combobox')!.options('a');
     datasetsTruncated = false;
     await search('ab');
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       resolveSearch({ datasets: Object.values(DATASETS), truncated: true });
       await lateSearch;
@@ -1482,7 +1468,6 @@ describe('dataset source', () => {
     let rejectSearch!: (error: Error) => void;
     post.mockImplementationOnce(() => new Promise((_, reject) => (rejectSearch = reject)));
     const loader = latestComboboxProps('dataset-combobox')!.options;
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       const superseded = loader('a');
       await loader('$dsv');
@@ -1502,7 +1487,6 @@ describe('dataset source', () => {
     post.mockImplementationOnce(() => new Promise((_, reject) => (rejectSearch = reject)));
     const search = latestComboboxProps(`${picker}-combobox`)!.options('a');
     fireEvent.click(screen.getByRole('radio', { name: other }));
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       rejectSearch(new Error('late'));
       await search;
@@ -1608,7 +1592,6 @@ describe('run field', () => {
   ];
   const base = { refId: 'A', queryType: 'compute' } as const;
   const clear = async (testId: string) => {
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     act(() => latestComboboxProps(testId)!.onChange(null));
     await settleEffects();
   };
@@ -1851,7 +1834,6 @@ describe('run field', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /Tags/ }));
     const keyPicker = mockComboboxProps.mock.calls.filter(([props]) => props.placeholder === 'Tag key').at(-1)![0];
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       await keyPicker.options('');
     });
@@ -1885,7 +1867,6 @@ describe('run field', () => {
     expect(requestsTo('channels').at(-1)![1]).toMatchObject({ dataSourceRids: [LOG_DS_RID] });
     fireEvent.click(screen.getByRole('button', { name: /Tags/ }));
     const keyPicker = mockComboboxProps.mock.calls.filter(([props]) => props.placeholder === 'Tag key').at(-1)![0];
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       await keyPicker.options('');
     });
