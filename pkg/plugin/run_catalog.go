@@ -78,7 +78,7 @@ func (d *Datasource) fetchRun(ctx context.Context, config *models.PluginSettings
 	if d.runService == nil {
 		return nil, errNoGRPCService
 	}
-	return d.runCache.get(ctx, runCacheKey(ctx, config, runRid), func(loadCtx context.Context) (*runItem, error) {
+	return d.runCache.get(ctx, newCacheScope(ctx, config), runRid, func(loadCtx context.Context) (*runItem, error) {
 		loadCtx, cancel := grpcContext(loadCtx, config)
 		defer cancel()
 		resp, err := d.runService.GetRun(loadCtx, &runv1.GetRunRequest{Rid: runRid})
@@ -92,18 +92,15 @@ func (d *Datasource) fetchRun(ctx context.Context, config *models.PluginSettings
 	})
 }
 
-func runCacheKey(ctx context.Context, config *models.PluginSettings, runRid string) string {
-	return oauthCacheKey(ctx, config.UsesOAuth(), config.Secrets.AuthToken, runRid)
-}
-
 // runsByRid resolves runs by RID in the order given and leaves out runs that do not exist.
 func (d *Datasource) runsByRid(ctx context.Context, config *models.PluginSettings, req ridsRequest) ([]runItem, error) {
 	if d.runService == nil {
 		return nil, errNoGRPCService
 	}
+	scope := newCacheScope(ctx, config)
 	var uncached []string
 	for _, runRid := range req.Rids {
-		if _, hit := d.runCache.lookup(runCacheKey(ctx, config, runRid)); !hit && !slices.Contains(uncached, runRid) {
+		if _, hit := d.runCache.lookup(scope, runRid); !hit && !slices.Contains(uncached, runRid) {
 			uncached = append(uncached, runRid)
 		}
 	}
@@ -142,6 +139,7 @@ func (d *Datasource) runsByRid(ctx context.Context, config *models.PluginSetting
 // leaves out. GetRuns fails the whole batch when any run is missing or hidden, so a failed batch
 // caches nothing and its runs are left for single lookups.
 func (d *Datasource) cacheRuns(ctx context.Context, config *models.PluginSettings, runRids []string) {
+	scope := newCacheScope(ctx, config)
 	ctx, cancel := grpcContext(ctx, config)
 	defer cancel()
 	resp, err := d.runService.GetRuns(ctx, &runv1.GetRunsRequest{Rids: runRids}, grpc.MaxCallRecvMsgSize(runSearchMaxRecvSize))
@@ -153,7 +151,7 @@ func (d *Datasource) cacheRuns(ctx context.Context, config *models.PluginSetting
 		if run := resp.GetRuns()[runRid]; run != nil {
 			item = newRunItem(run)
 		}
-		d.runCache.store(runCacheKey(ctx, config, runRid), item, nil)
+		d.runCache.store(scope, runRid, item, nil)
 	}
 }
 
@@ -184,6 +182,7 @@ func (d *Datasource) searchRuns(ctx context.Context, config *models.PluginSettin
 		PageSize: runSearchPageSize,
 		Query:    &runv1.SearchQuery{Query: &runv1.SearchQuery_AllOf{AllOf: &runv1.SearchQueryList{Queries: queries}}},
 	}
+	scope := newCacheScope(ctx, config)
 	ctx, cancel := grpcContext(ctx, config)
 	defer cancel()
 	resp, err := d.runService.SearchRuns(ctx, req, grpc.MaxCallRecvMsgSize(runSearchMaxRecvSize))
@@ -193,7 +192,7 @@ func (d *Datasource) searchRuns(ctx context.Context, config *models.PluginSettin
 	items := make([]runItem, 0, len(resp.GetResults()))
 	for _, run := range resp.GetResults() {
 		item := newRunItem(run)
-		d.runCache.store(runCacheKey(ctx, config, item.Rid), item, nil)
+		d.runCache.store(scope, item.Rid, item, nil)
 		items = append(items, *item)
 	}
 	return items, nil

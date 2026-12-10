@@ -127,7 +127,7 @@ func TestResolveSQLWorkspace(t *testing.T) {
 		service := &mockWorkspaceService{defaultWorkspace: &workspaceapi.Workspace{Rid: sqlTestWorkspaceRid(t)}}
 		ds := &Datasource{workspaceService: service, defaultSQLWorkspace: newTTLCache[string](time.Minute)}
 		for range 2 {
-			if got, err := ds.resolveSQLWorkspace(context.Background(), "k"); err != nil || got != testWorkspaceRid {
+			if got, err := ds.resolveSQLWorkspace(context.Background(), &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}}); err != nil || got != testWorkspaceRid {
 				t.Fatalf("resolveSQLWorkspace() = %q, %v; want %q", got, err, testWorkspaceRid)
 			}
 		}
@@ -139,13 +139,13 @@ func TestResolveSQLWorkspace(t *testing.T) {
 		workspace := sqlTestWorkspaceRid(t)
 		service := &mockWorkspaceService{}
 		ds := &Datasource{workspaceRid: &workspace, workspaceService: service}
-		if got, err := ds.resolveSQLWorkspace(context.Background(), "k"); err != nil || got != testWorkspaceRid || service.defaultCalls != 0 {
+		if got, err := ds.resolveSQLWorkspace(context.Background(), &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}}); err != nil || got != testWorkspaceRid || service.defaultCalls != 0 {
 			t.Errorf("resolveSQLWorkspace() = %q, %v after %d lookups; want %q without a lookup", got, err, service.defaultCalls, testWorkspaceRid)
 		}
 	})
 	t.Run("reports a missing default workspace", func(t *testing.T) {
 		ds := &Datasource{workspaceService: &mockWorkspaceService{}, defaultSQLWorkspace: newTTLCache[string](time.Minute)}
-		if _, err := ds.resolveSQLWorkspace(context.Background(), "k"); !errors.Is(err, errNoSQLWorkspace) {
+		if _, err := ds.resolveSQLWorkspace(context.Background(), &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}}); !errors.Is(err, errNoSQLWorkspace) {
 			t.Errorf("resolveSQLWorkspace() error = %v, want errNoSQLWorkspace", err)
 		}
 	})
@@ -158,10 +158,10 @@ func TestResolveSQLWorkspace(t *testing.T) {
 			return &workspaceapi.Workspace{Rid: sqlTestWorkspaceRid(t)}, nil
 		}
 		ds := &Datasource{workspaceService: service, defaultSQLWorkspace: newTTLCache[string](time.Minute)}
-		if _, err := ds.resolveSQLWorkspace(context.Background(), "k"); err == nil {
+		if _, err := ds.resolveSQLWorkspace(context.Background(), &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}}); err == nil {
 			t.Fatal("resolveSQLWorkspace() error = nil on the failed lookup")
 		}
-		if got, err := ds.resolveSQLWorkspace(context.Background(), "k"); err != nil || got != testWorkspaceRid {
+		if got, err := ds.resolveSQLWorkspace(context.Background(), &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}}); err != nil || got != testWorkspaceRid {
 			t.Errorf("resolveSQLWorkspace() after a failure = %q, %v; want %q", got, err, testWorkspaceRid)
 		}
 	})
@@ -172,7 +172,9 @@ func TestResolveSQLWorkspace(t *testing.T) {
 		results := make([]string, 8)
 		var wg sync.WaitGroup
 		for i := range results {
-			wg.Go(func() { results[i], _ = ds.resolveSQLWorkspace(context.Background(), "k") })
+			wg.Go(func() {
+				results[i], _ = ds.resolveSQLWorkspace(context.Background(), &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}})
+			})
 		}
 		time.Sleep(20 * time.Millisecond)
 		close(service.release)
@@ -624,7 +626,7 @@ func TestCheckSQLReportsServiceErrors(t *testing.T) {
 	client := newFakeSQLService(t, &fakeSQLService{catalog: func(context.Context) error { return denied }})
 	workspace := sqlTestWorkspaceRid(t)
 	ds := &Datasource{workspaceRid: &workspace, sqlService: client}
-	if err := ds.checkSQL(context.Background(), bearertoken.Token("k")); err == nil || err.Error() != "SQL is not enabled for this key" {
+	if err := ds.checkSQL(context.Background(), &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}}); err == nil || err.Error() != "SQL is not enabled for this key" {
 		t.Errorf("checkSQL() error = %v, want the SQL service's error", err)
 	}
 }

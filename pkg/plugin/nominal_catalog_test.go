@@ -434,10 +434,10 @@ func TestTTLCacheExpiredEntryReloads(t *testing.T) {
 		return "fresh", nil
 	}
 
-	if got, err := cache.get(context.Background(), "key", load); err != nil || got != "fresh" {
+	if got, err := cache.get(context.Background(), cacheScope{}, "key", load); err != nil || got != "fresh" {
 		t.Fatalf("get after expiry = (%q, %v), want (fresh, nil)", got, err)
 	}
-	if got, err := cache.get(context.Background(), "key", load); err != nil || got != "fresh" {
+	if got, err := cache.get(context.Background(), cacheScope{}, "key", load); err != nil || got != "fresh" {
 		t.Fatalf("get after reload = (%q, %v), want (fresh, nil)", got, err)
 	}
 	if loads != 1 {
@@ -449,9 +449,9 @@ func TestTTLCacheDropsExpiredEntriesOncePerTTL(t *testing.T) {
 	cache := newTTLCache[string](catalogCacheTTL)
 	expired := ttlCacheEntry[string]{expiresAt: time.Now()}
 	cache.entries["old"] = expired
-	cache.store("a", "a", nil)
+	cache.store(cacheScope{}, "a", "a", nil)
 	cache.entries["old again"] = expired
-	cache.store("b", "b", nil)
+	cache.store(cacheScope{}, "b", "b", nil)
 	if got := slices.Sorted(maps.Keys(cache.entries)); !slices.Equal(got, []string{"a", "b", "old again"}) {
 		t.Fatalf("keys = %v, want the first expired entry dropped and the second kept until the next ttl", got)
 	}
@@ -463,7 +463,7 @@ func TestTTLCacheCachesFailureForFailureTTL(t *testing.T) {
 		cache.failureTTL = failedLookupCacheTTL
 		loads := 0
 		get := func() error {
-			_, err := cache.get(context.Background(), "key", func(context.Context) (string, error) {
+			_, err := cache.get(context.Background(), cacheScope{}, "key", func(context.Context) (string, error) {
 				loads++
 				return "", errors.New("upstream down")
 			})
@@ -517,7 +517,7 @@ func TestTTLCacheLoadPanicIsCachedLikeAFailure(t *testing.T) {
 	cache := newTTLCache[string](catalogCacheTTL)
 	cache.failureTTL = failedLookupCacheTTL
 
-	_, err := cache.get(context.Background(), "key", func(context.Context) (string, error) {
+	_, err := cache.get(context.Background(), cacheScope{}, "key", func(context.Context) (string, error) {
 		panic("boom")
 	})
 	if err == nil {
@@ -525,7 +525,7 @@ func TestTTLCacheLoadPanicIsCachedLikeAFailure(t *testing.T) {
 	}
 
 	loaded := false
-	if _, again := cache.get(context.Background(), "key", func(context.Context) (string, error) {
+	if _, again := cache.get(context.Background(), cacheScope{}, "key", func(context.Context) (string, error) {
 		loaded = true
 		return "ok", nil
 	}); loaded || again == nil || again.Error() != err.Error() {

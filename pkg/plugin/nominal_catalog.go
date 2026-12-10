@@ -76,7 +76,8 @@ func newTTLCache[V any](ttl time.Duration) *ttlCache[V] {
 }
 
 // lookup returns the cached result for key if present and not yet expired.
-func (c *ttlCache[V]) lookup(key string) (ttlCacheEntry[V], bool) {
+func (c *ttlCache[V]) lookup(scope cacheScope, key string) (ttlCacheEntry[V], bool) {
+	key = scope.key(key)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
@@ -87,7 +88,8 @@ func (c *ttlCache[V]) lookup(key string) (ttlCacheEntry[V], bool) {
 }
 
 // store caches a load result: a value for ttl, a failure for failureTTL.
-func (c *ttlCache[V]) store(key string, value V, err error) {
+func (c *ttlCache[V]) store(scope cacheScope, key string, value V, err error) {
+	key = scope.key(key)
 	ttl := c.ttl
 	if err != nil {
 		ttl = c.failureTTL
@@ -105,16 +107,16 @@ func (c *ttlCache[V]) store(key string, value V, err error) {
 
 // get returns the cached result for key, coalescing concurrent misses for the
 // same key into one detachedFlight load.
-func (c *ttlCache[V]) get(ctx context.Context, key string, load func(context.Context) (V, error)) (V, error) {
-	if entry, hit := c.lookup(key); hit {
+func (c *ttlCache[V]) get(ctx context.Context, scope cacheScope, key string, load func(context.Context) (V, error)) (V, error) {
+	if entry, hit := c.lookup(scope, key); hit {
 		return entry.value, entry.err
 	}
-	return detachedFlight(ctx, &c.group, key, func(workCtx context.Context) (V, error) {
-		if entry, hit := c.lookup(key); hit {
+	return detachedFlight(ctx, &c.group, scope, key, func(workCtx context.Context) (V, error) {
+		if entry, hit := c.lookup(scope, key); hit {
 			return entry.value, entry.err
 		}
 		v, err := recoverLoad(workCtx, load)
-		c.store(key, v, err)
+		c.store(scope, key, v, err)
 		return v, err
 	})
 }
@@ -122,13 +124,13 @@ func (c *ttlCache[V]) get(ctx context.Context, key string, load func(context.Con
 // detachedFlight runs load once for all concurrent callers with the same key. The load is
 // detached from the callers and bounded by detachedLookupTimeout, and a caller whose context
 // ends stops waiting without canceling it.
-func detachedFlight[V any](ctx context.Context, group *singleflight.Group, key string, load func(context.Context) (V, error)) (V, error) {
+func detachedFlight[V any](ctx context.Context, group *singleflight.Group, scope cacheScope, key string, load func(context.Context) (V, error)) (V, error) {
 	var zero V
 	// Avoid starting detached work for an already-canceled caller.
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	ch := group.DoChan(key, func() (any, error) {
+	ch := group.DoChan(scope.key(key), func() (any, error) {
 		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedLookupTimeout)
 		defer cancel()
 		return recoverLoad(workCtx, load)
@@ -277,7 +279,7 @@ func (c *NominalCatalog) HasSupportedDataSource(asset AssetSearchResult) bool {
 // as nil. The returned value is a copy, so callers may mutate it without affecting
 // the cache or other callers.
 func (c *NominalCatalog) FetchAssetByRid(ctx context.Context, config *models.PluginSettings, assetRid string) (*SingleAssetResponse, error) {
-	asset, err := c.assetCache.get(ctx, oauthCacheKey(ctx, config.UsesOAuth(), config.Secrets.AuthToken, assetRid), func(fetchCtx context.Context) (*SingleAssetResponse, error) {
+	asset, err := c.assetCache.get(ctx, newCacheScope(ctx, config), assetRid, func(fetchCtx context.Context) (*SingleAssetResponse, error) {
 		return c.fetchAssetByRidUncached(fetchCtx, config, assetRid)
 	})
 	if err != nil {
@@ -290,13 +292,11 @@ func (c *NominalCatalog) FetchAssetByRid(ctx context.Context, config *models.Plu
 // fetching the rest in one request. Assets that do not exist are left out. If the request fails,
 // the cached assets are still returned with the error.
 func (c *NominalCatalog) FetchAssetsByRid(ctx context.Context, config *models.PluginSettings, assetRids []string) (map[string]SingleAssetResponse, error) {
-	key := func(assetRid string) string {
-		return oauthCacheKey(ctx, config.UsesOAuth(), config.Secrets.AuthToken, assetRid)
-	}
+	scope := newCacheScope(ctx, config)
 	assets := make(map[string]SingleAssetResponse, len(assetRids))
 	var missing []string
 	for _, assetRid := range assetRids {
-		entry, hit := c.assetCache.lookup(key(assetRid))
+		entry, hit := c.assetCache.lookup(scope, assetRid)
 		switch {
 		case !hit:
 			missing = append(missing, assetRid)
@@ -309,7 +309,7 @@ func (c *NominalCatalog) FetchAssetsByRid(ctx context.Context, config *models.Pl
 	}
 	// Callers asking for the same assets share one request.
 	slices.Sort(missing)
-	fetched, err := detachedFlight(ctx, &c.assetBatches, key(strings.Join(missing, "\x00")), func(loadCtx context.Context) (map[string]SingleAssetResponse, error) {
+	fetched, err := detachedFlight(ctx, &c.assetBatches, scope, strings.Join(missing, "\x00"), func(loadCtx context.Context) (map[string]SingleAssetResponse, error) {
 		fetched, err := c.fetchAssetsByRidUncached(loadCtx, config, missing)
 		if err != nil {
 			return nil, err
@@ -319,7 +319,7 @@ func (c *NominalCatalog) FetchAssetsByRid(ctx context.Context, config *models.Pl
 			if asset, ok := fetched[assetRid]; ok {
 				cached = asset.clone()
 			}
-			c.assetCache.store(key(assetRid), cached, nil)
+			c.assetCache.store(scope, assetRid, cached, nil)
 		}
 		return fetched, nil
 	})
@@ -499,7 +499,7 @@ func (c *NominalCatalog) InferChannelMetadata(ctx context.Context, config *model
 		return c.searchChannelMetadata(lookupCtx, config, sourceRid, dataSourceRids, channel)
 	}
 
-	entry, err := c.channelMetadataCache.get(ctx, oauthCacheKey(ctx, config.UsesOAuth(), config.Secrets.AuthToken, cacheKey), lookup)
+	entry, err := c.channelMetadataCache.get(ctx, newCacheScope(ctx, config), cacheKey, lookup)
 	if err != nil {
 		// Metadata enrichment is best-effort.
 		return
