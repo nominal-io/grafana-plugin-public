@@ -9,7 +9,7 @@ import { useChannelOptions } from './useChannelOptions';
 
 const publish = jest.fn();
 jest.mock('@grafana/runtime', () => ({
-  getTemplateSrv: jest.fn(() => ({ replace: (v: string) => v })),
+  getTemplateSrv: jest.fn(() => ({ replace: (v: string) => v, getVariables: () => [{ name: 'channel' }] })),
   getAppEvents: jest.fn(() => ({ publish })),
 }));
 
@@ -155,6 +155,17 @@ describe('useChannelOptions', () => {
     expect(calls[1][3]).toEqual({ requestId: firstRequestId });
   });
 
+  it('suggests dashboard variables for a $ search without calling the API', async () => {
+    const { result } = renderHook(() => useChannelOptions(args()));
+
+    for (const search of ['$ch', ' $ch']) {
+      await expect(result.current.channelOptions(search)).resolves.toEqual([
+        { value: '$channel', description: 'Dashboard variable' },
+      ]);
+    }
+    expect(mockSearchChannels).not.toHaveBeenCalled();
+  });
+
   it('selectChannel marks interaction and emits channel + dataType', () => {
     const onChange = jest.fn();
     const markInteracted = jest.fn();
@@ -268,6 +279,27 @@ describe('useChannelOptions', () => {
     });
 
     expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('reports an inferred data type through the latest onChange', async () => {
+    let resolveSearch: (channels: Channel[]) => void = () => undefined;
+    mockSearchChannels.mockReturnValue(new Promise((resolve) => (resolveSearch = resolve)));
+    const query = makeQuery({ channel: '$chan' });
+    const channelResolution = { raw: '$chan', resolved: 'temp', hasTemplate: true, isResolved: true };
+    const staleOnChange = jest.fn();
+    const latestOnChange = jest.fn();
+    const { rerender } = renderHook(({ onChange }) => useChannelOptions(args({ query, channelResolution, onChange })), {
+      initialProps: { onChange: staleOnChange },
+    });
+    rerender({ onChange: latestOnChange });
+
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      resolveSearch([{ name: 'temp', dataSource: 'ds', description: '', dataType: 'numeric' }]);
+    });
+
+    expect(staleOnChange).not.toHaveBeenCalled();
+    expect(latestOnChange).toHaveBeenCalledWith(expect.objectContaining({ channelDataType: 'numeric' }));
   });
 
   it('loads channel options against the currently resolved template data scope', async () => {
