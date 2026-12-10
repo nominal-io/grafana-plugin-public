@@ -1,5 +1,5 @@
 import { DataSource } from './datasource';
-import { NominalDataSourceOptions } from './types';
+import { NominalDataSourceOptions, NominalQuery } from './types';
 import {
   CoreApp,
   DataFrame,
@@ -244,6 +244,18 @@ describe('event queries', () => {
     expect(ds.filterQuery({ refId: 'A', queryType: 'events' })).toBe(false);
     expect(ds.filterQuery({ refId: 'A', queryType: 'events', assetRid: ' ' })).toBe(false);
     expect(ds.filterQuery({ refId: 'A', queryType: 'events', assetRid: 'ri.a.1' })).toBe(true);
+  });
+});
+
+describe('template sources', () => {
+  it.each<[Partial<NominalQuery>, object | undefined]>([
+    [{ assetRid: 'ri.scout.main.asset.$id' }, { assetRid: 'ri.scout.main.asset.$id' }],
+    [{ assetRid: 'ri.scout.main.asset.1' }, undefined],
+    [{ queryType: 'sql', rawSql: 'SELECT 1', assetRid: '$asset' }, undefined],
+    [{ assetRid: 'ri.scout.main.asset.1', templateSources: { assetRid: '$asset' } } as Partial<NominalQuery>, undefined],
+  ])('names the variable behind %j', (query, want) => {
+    const copy = createDataSource().applyTemplateVariables({ refId: 'A', ...query }, {});
+    expect((copy as { templateSources?: object }).templateSources).toEqual(want);
   });
 });
 

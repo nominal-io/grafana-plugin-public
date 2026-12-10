@@ -11,6 +11,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
@@ -850,6 +851,26 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 			t.Errorf("expected hint when ChannelDataType is empty, got: %s", errMsg)
 		}
 	})
+
+	const missingRid = "ri.scout.gov-staging.asset.00000000-0000-0000-0000-000000000000"
+	for _, tc := range []struct {
+		name, templateSource, want string
+	}{
+		{"missing literal asset", "", "Asset `" + missingRid + "` not found."},
+		{"missing templated asset", "${asset}", "Asset is `${asset}`, currently `" + missingRid + "`. No asset has that RID. Check that variable."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qm := NominalQueryModel{Channel: "temperature", AssetRid: missingRid}
+			qm.TemplateSources.AssetRid = tc.templateSource
+			resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockErrorResult(404, "Assets:AssetNotFound"), qm)
+			if resp.Error == nil || resp.Error.Error() != tc.want {
+				t.Fatalf("error = %v, want %q", resp.Error, tc.want)
+			}
+			if resp.Status != backend.StatusNotFound || resp.ErrorSource != backend.ErrorSourceDownstream {
+				t.Errorf("status = %v, source = %v, want 404 downstream", resp.Status, resp.ErrorSource)
+			}
+		})
+	}
 
 	t.Run("bare ChannelHasWrongType also gets hint", func(t *testing.T) {
 		result := createMockErrorResult(400, "ChannelHasWrongType")
