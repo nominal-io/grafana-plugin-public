@@ -472,6 +472,21 @@ func TestDisplayNameFromDS(t *testing.T) {
 		}
 	})
 
+	t.Run("a run query's frames carry the run window, open or closed", func(t *testing.T) {
+		end := int64(2000)
+		for _, run := range []*runItem{{Rid: "r", Title: "T", StartMs: 1000, EndMs: &end}, {Rid: "r", Title: "T", StartMs: 1000}} {
+			qm := NominalQueryModel{Channel: "temperature", AssetRid: "ri.nominal.asset.test", Aggregations: []string{AggMean}, Run: run}
+			resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockArrowComputeResult([]float64{1, 2}), qm)
+			want := `{"runWindow":{"rid":"r","startMs":1000,"title":"T"}}`
+			if run.EndMs != nil {
+				want = `{"runWindow":{"endMs":2000,"rid":"r","startMs":1000,"title":"T"}}`
+			}
+			if got := string(mustMarshal(resp.Frames[0].Meta.Custom)); got != want {
+				t.Errorf("custom = %s, want %s", got, want)
+			}
+		}
+	})
+
 	t.Run("LTTB path suffixes the display name like explicit aggregations", func(t *testing.T) {
 		result := computeapi.ComputeWithUnitsResult{
 			ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
@@ -807,17 +822,24 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 		if notices := resp.Frames[0].Meta.Notices; len(notices) != 1 || notices[0].Text != want {
 			t.Errorf("notices = %v, want %q", notices, want)
 		}
+		if got := string(mustMarshal(resp.Frames[0].Meta.Custom)); got != `{"runWindow":{"rid":"ri.scout.main.run.1","startMs":0,"title":"Flight 3"}}` {
+			t.Errorf("custom = %s, want the run window", got)
+		}
 	})
 
 	t.Run("a filter that matches nothing returns an empty frame with a warning", func(t *testing.T) {
-		qm := NominalQueryModel{Channel: "col_1", AssetRid: "ri.nominal.asset.test", DataScopeName: "mavlink",
+		qm := NominalQueryModel{Channel: "col_1", AssetRid: "ri.nominal.asset.test", DataScopeName: "mavlink", Run: &runItem{Rid: "r", Title: "T"},
 			TagFilters: []TagFilter{{Key: "vehicle", Operator: "=", Values: []string{"a"}}}}
 		resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockErrorResult(400, "Compute:SelectSeriesResolvedNoChannels"), qm)
 		if resp.Error != nil || len(resp.Frames) != 1 || len(resp.Frames[0].Fields) != 0 {
 			t.Fatalf("want one fieldless frame, got %+v", resp)
 		}
-		if want, _ := noMatchNotice(qm); len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
-			t.Errorf("notices = %+v, want %+v", resp.Frames[0].Meta.Notices, want)
+		meta := resp.Frames[0].Meta
+		if want, _ := noMatchNotice(qm); len(meta.Notices) != 1 || meta.Notices[0] != want {
+			t.Errorf("notices = %+v, want %+v", meta.Notices, want)
+		}
+		if meta.Custom == nil {
+			t.Error("want the run window")
 		}
 	})
 

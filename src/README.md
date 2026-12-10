@@ -194,6 +194,8 @@ To set the dashboard's time range to a query's run, select **Snap to run** besid
 
 To give a dashboard a link that does the same, add two hidden query variables on this data source, `run_start` with the query `runstart(${run})` and `run_end` with `runend(${run})`, where `run` is a `runs()` variable. Then add a dashboard link with the URL `${__url.path}?from=${run_start}&to=${run_end}` and **Include current template variable values** turned on. Selecting the link sets the time range to the run. The link needs Grafana Scenes: in Grafana 12 with Scenes disabled it opens a "Page not found" page.
 
+When a query uses a run and the panel's time range extends past the run, the panel shades the time outside the run on time series panels. The shading covers the whole panel, including queries in the same panel that do not use a run. If the range misses the run entirely, a time series panel shows Grafana's **Zoom to data** button, which sets the time range to the run, and state timeline and status history panels show "Data does not have a time field" instead of "No data". Panels that read this panel through the **-- Dashboard --** data source also receive the hidden Run window series behind that button, and some panel types, such as bar chart and gauge, then show an error instead of "No data".
+
 Plugin versions without run support ignore a query's run, so a query with an asset and a run reads the whole asset, and run variables stop loading.
 
 ### SQL variable queries

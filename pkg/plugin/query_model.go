@@ -337,6 +337,7 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 		if qm.tagFiltersContradict() {
 			response := noMatchResponse(qm)
 			noteSkippedAdHoc(response, qm)
+			setRunWindow(response.Frames, qm, missed)
 			return preparedQuery{}, &response
 		}
 		if missed {

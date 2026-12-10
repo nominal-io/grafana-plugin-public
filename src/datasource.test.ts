@@ -1248,6 +1248,83 @@ describe('query', () => {
     expect(result.key).toBe('k');
   });
 
+  describe('shades time outside the run', () => {
+    const runFrame = (refId: string, rid: string, startMs: number, endMs?: number, missed?: boolean) =>
+      toDataFrame({
+        refId,
+        meta: { custom: { runWindow: { rid, title: rid, startMs, endMs, missed } } },
+        fields: [{ name: 'time', type: FieldType.time, values: [] }],
+      });
+    const run = async (
+      data: DataFrame[],
+      from: number,
+      to: number,
+      extra: Record<string, unknown> = {},
+      errors?: Array<{ message: string }>
+    ) => {
+      mockBackendQuery.mockReturnValue(of({ data, errors }));
+      const request = { targets: [], range: range(from, to), requestId: 'SQR1', panelPluginId: 'timeseries', ...extra };
+      const { data: out } = await lastValueFrom(createDataSource().query(request as unknown as DataQueryRequest<any>));
+      const values = (name: string, field: string) =>
+        out
+          .filter((f: DataFrame) => f.name === name)
+          .map((f: DataFrame) => f.fields.find((x) => x.name === field)?.values);
+      return {
+        out,
+        starts: values('outside-run', 'time')[0] ?? [],
+        ends: values('outside-run', 'timeEnd')[0] ?? [],
+        windows: values('Run window', 'time'),
+      };
+    };
+    const hit = runFrame('A', 'r1', 100, 200);
+    const miss = runFrame('A', 'r1', 1000, 2000, true);
+    const open = runFrame('A', 'r1', 100);
+    const plain = toDataFrame({ refId: 'A', fields: [{ name: 'time', type: FieldType.time, values: [1] }] });
+
+    it.each([
+      ['both sides of a run inside the range', [hit], 0, 300, [0, 200], [100, 300]],
+      ['the side past a partial overlap', [hit], 150, 300, [200], [300]],
+      ['the whole range on a full miss', [miss], 0, 300, [0], [300]],
+      ['nothing right of an open run', [open], 0, 300, [0], [100]],
+    ])('shades %s', async (_, frames, from, to, starts, ends) => {
+      const result = await run(frames, from, to);
+      expect({ starts: result.starts, ends: result.ends }).toEqual({ starts, ends });
+      expect(result.out[1].meta?.dataTopic).toBe('annotations');
+      expect(result.out[1].refId).toBe('A');
+    });
+
+    it.each([
+      ['a full miss on a time series panel', [miss], {}, [[1000, 2000]], undefined],
+      [
+        'two missed runs as one spanning frame',
+        [miss, runFrame('B', 'r2', 3000, 4000, true)],
+        {},
+        [[1000, 4000]],
+        undefined,
+      ],
+      ['a panel that is not a time series', [miss], { panelPluginId: 'table' }, [], undefined],
+      ['a Mixed sub-request', [miss], { requestId: 'mixed-1-SQR1' }, [], undefined],
+      ['a query whose run overlaps the range', [miss, hit], {}, [], undefined],
+      ['a query without a run', [miss, plain], {}, [], undefined],
+      ['a response with an error', [miss], {}, [], [{ message: 'x' }]],
+    ])('Run window on %s', async (_, frames, extra, want, errors) => {
+      const { out, windows } = await run(frames, 0, 300, extra, errors);
+      expect(windows).toEqual(want);
+      expect(out.some((f: DataFrame) => f.name === 'outside-run')).toBe(true);
+    });
+
+    it('adds one region and one Run window for two queries on the same run', async () => {
+      const { out, windows } = await run([miss, runFrame('B', 'r1', 1000, 2000, true)], 0, 300);
+      expect(out.filter((f) => f.name === 'outside-run')).toHaveLength(1);
+      expect(windows).toHaveLength(1);
+    });
+
+    it('leaves a logs panel and queries without a run alone', async () => {
+      expect((await run([miss], 0, 300, { panelPluginId: 'logs' })).out).toEqual([miss]);
+      expect((await run([plain], 0, 300)).out).toEqual([plain]);
+    });
+  });
+
   describe('continues a log page from its edge line', () => {
     // The scroll sessions live in module state, so each test loads a fresh module.
     let createDataSource: (uid?: string) => DataSource;

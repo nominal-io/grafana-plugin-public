@@ -802,6 +802,21 @@ func TestPrepareRunQueries(t *testing.T) {
 				if isLog := tt.qm.ChannelDataType == ChannelDataTypeLog; isLog != (frame.Meta != nil && frame.Meta.Type == data.FrameTypeLogLines) || (!isLog && len(frame.Fields) != 0) {
 					t.Errorf("frame = %+v, want a log frame for a log query and a fieldless one otherwise", frame)
 				}
+				wantWindow := ""
+				if tt.qm.ChannelDataType != ChannelDataTypeLog {
+					missed := ""
+					if tt.tr == before {
+						missed = `"missed":true,`
+					}
+					wantWindow = `{"runWindow":{"endMs":1700000100000,` + missed + `"rid":"` + testRunA + `","startMs":1700000000250,"title":"Closed"}}`
+				}
+				gotWindow := ""
+				if frame.Meta != nil && frame.Meta.Custom != nil {
+					gotWindow = string(mustMarshal(frame.Meta.Custom))
+				}
+				if gotWindow != wantWindow {
+					t.Errorf("frame custom metadata = %s, want %s", gotWindow, wantWindow)
+				}
 				notices := []string{}
 				if frame.Meta != nil {
 					for _, n := range frame.Meta.Notices {

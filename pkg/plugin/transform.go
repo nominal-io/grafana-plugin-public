@@ -102,10 +102,8 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 				}
 				// The range is clipped to the run, so the channel has no points in the overlap.
 				if qm.Run != nil {
-					frame := data.NewFrame(qm.Channel)
-					frame.AppendNotices(data.Notice{Severity: data.NoticeSeverityWarning, Text: fmt.Sprintf(
-						"Channel %q has no data in data scope %q of run %s for this time range.", qm.Channel, qm.DataScopeName, qm.Run.label())})
-					response = backend.DataResponse{Frames: data.Frames{frame}}
+					response = warningResponse(qm, fmt.Sprintf(
+						"Channel %q has no data in data scope %q of run %s for this time range.", qm.Channel, qm.DataScopeName, qm.Run.label()))
 					return nil
 				}
 				// Usually an asset without the data scope, for example after a $scope variable
@@ -136,7 +134,7 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 			fmt.Sprintf("Failed to process result: %v", err),
 		)
 	}
-
+	setRunWindow(response.Frames, qm, false)
 	return response
 }
 
@@ -324,26 +322,53 @@ func noMatchNotice(qm NominalQueryModel) (data.Notice, bool) {
 	return data.Notice{Severity: data.NoticeSeverityWarning, Text: text}, true
 }
 
-// noMatchResponse is a fieldless frame, which Grafana reads as no data, carrying the warning.
 func noMatchResponse(qm NominalQueryModel) backend.DataResponse {
-	frame := data.NewFrame(qm.Channel)
 	notice, _ := noMatchNotice(qm)
-	frame.AppendNotices(notice)
+	return warningResponse(qm, notice.Text)
+}
+
+// warningResponse is a fieldless frame, which Grafana reads as no data, carrying a warning.
+func warningResponse(qm NominalQueryModel, text string) backend.DataResponse {
+	frame := data.NewFrame(qm.Channel)
+	frame.AppendNotices(data.Notice{Severity: data.NoticeSeverityWarning, Text: text})
 	return backend.DataResponse{Frames: data.Frames{frame}}
+}
+
+// setRunWindow puts the window of a run query's run in the metadata of its numeric and enum frames,
+// where the frontend reads it to shade the time outside the run. missed marks a query whose range
+// lies outside the run. Log frames carry their own metadata.
+func setRunWindow(frames data.Frames, qm NominalQueryModel, missed bool) {
+	if qm.Run == nil || qm.ChannelDataType == ChannelDataTypeLog {
+		return
+	}
+	window := map[string]any{"rid": qm.Run.Rid, "title": qm.Run.Title, "startMs": qm.Run.StartMs}
+	if qm.Run.EndMs != nil {
+		window["endMs"] = *qm.Run.EndMs
+	}
+	if missed {
+		window["missed"] = true
+	}
+	for _, frame := range frames {
+		if frame.Meta == nil {
+			frame.Meta = &data.FrameMeta{}
+		}
+		frame.Meta.Custom = map[string]any{"runWindow": window}
+	}
 }
 
 // runMissResponse answers a query whose range lies outside its run without asking the server. A
 // log query gets an empty log frame so the Logs panel still renders; its notice is left off a
 // scroll page, where an empty page only means the end of the data.
 func runMissResponse(qm NominalQueryModel) backend.DataResponse {
-	notice := data.Notice{Severity: data.NoticeSeverityWarning, Text: fmt.Sprintf("Run %s does not overlap this time range.", qm.Run.label())}
-	isLog := qm.ChannelDataType == ChannelDataTypeLog
-	frame := data.NewFrame(qm.Channel)
-	if isLog {
-		frame = logLinesFrame(qm.Channel, &logLines{})
+	text := fmt.Sprintf("Run %s does not overlap this time range.", qm.Run.label())
+	if qm.ChannelDataType != ChannelDataTypeLog {
+		response := warningResponse(qm, text)
+		setRunWindow(response.Frames, qm, true)
+		return response
 	}
-	if !isLog || !qm.ScrollPage {
-		frame.AppendNotices(notice)
+	frame := logLinesFrame(qm.Channel, &logLines{})
+	if !qm.ScrollPage {
+		frame.AppendNotices(data.Notice{Severity: data.NoticeSeverityWarning, Text: text})
 	}
 	return backend.DataResponse{Frames: data.Frames{frame}}
 }
