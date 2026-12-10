@@ -58,6 +58,19 @@ jobs:
                   args: buildAll
                   workdir: .
 
+            # PR builds have no signing token. Run the signing tool without
+            # one and expect it to stop by asking for the token. Stopping
+            # earlier, for example on an unsupported Node version, would also
+            # fail the release.
+            - name: Check the signing tool runs
+              run: |
+                  output="$(env -u GRAFANA_ACCESS_POLICY_TOKEN -u GRAFANA_API_KEY pnpm run sign 2>&1)" && status=0 || status=$?
+                  echo "$output"
+                  if [ "$status" -eq 0 ] || ! grep -q GRAFANA_ACCESS_POLICY_TOKEN <<<"$output"; then
+                    echo "::error::The signing tool did not stop at the missing token check."
+                    exit 1
+                  fi
+
             - name: Package plugin
               id: package-plugin
               run: |
