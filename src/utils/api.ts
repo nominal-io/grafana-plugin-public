@@ -1,17 +1,11 @@
 import { dateTimeFormat, TimeRange } from '@grafana/data';
-import { getBackendSrv } from '@grafana/runtime';
 import resourceRoutes from '../resourceRoutes.json';
 import { naturalCompare } from './naturalCompare';
 import { HIDDEN_TAG_KEYS, TagFilter } from '../types';
+import type { DataSource as NominalDataSource } from '../datasource';
 
-// Grafana Enterprise and Cloud can cache resource responses per data source, shared by every user. With Nominal
-// sign-in, responses depend on who is signed in. The backend already caches these lookups, so resource calls
-// always skip Grafana's cache.
-export const noCacheHeaders = { 'X-Cache-Skip': 'true' };
-
-/** Posts to one of the data source's resource routes. */
-export const post = <T = any>(datasourceUrl: string, route: string, body: unknown, requestId?: string) =>
-  getBackendSrv().post<T>(`${datasourceUrl}/${route}`, body, { requestId, headers: noCacheHeaders });
+/** What the fetchers below need from the data source. */
+export type ResourceClient = Pick<NominalDataSource, 'uid' | 'resource'>;
 
 /** The plugin backend's own message for a request it rejected, or the fallback. */
 export const badRequestMessage = (error: unknown, fallback: string): string => {
@@ -118,23 +112,23 @@ export const createBasicAsset = (rid: string, title: string): Asset => ({
 });
 
 /** Fetches assets by exact RID, in the order asked. Unknown RIDs are skipped. */
-export const fetchAssetsByRid = async (datasourceUrl: string, rids: string[]): Promise<Asset[]> => {
-  const response = await post(datasourceUrl, resourceRoutes.assetsByRid, rids);
+export const fetchAssetsByRid = async (ds: ResourceClient, rids: string[]): Promise<Asset[]> => {
+  const response = await ds.resource(resourceRoutes.assetsByRid, rids);
   return rids.flatMap((rid) => response?.[rid] ?? []);
 };
 
 /** Fetches a single asset by its exact RID, including assets without supported data scopes. */
-export const fetchAnyAssetByRid = async (datasourceUrl: string, rid: string): Promise<Asset | null> => {
+export const fetchAnyAssetByRid = async (ds: ResourceClient, rid: string): Promise<Asset | null> => {
   if (!rid || !rid.startsWith('ri.')) {
     return null;
   }
 
-  return (await fetchAssetsByRid(datasourceUrl, [rid]))[0] ?? null;
+  return (await fetchAssetsByRid(ds, [rid]))[0] ?? null;
 };
 
 /** Searches all assets, including those without supported data scopes. */
-export const searchAllAssets = async (datasourceUrl: string, searchText: string): Promise<Asset[]> => {
-  const response = await post(datasourceUrl, resourceRoutes.searchAssets, {
+export const searchAllAssets = async (ds: ResourceClient, searchText: string): Promise<Asset[]> => {
+  const response = await ds.resource(resourceRoutes.searchAssets, {
     query: {
       searchText: searchText || '',
       type: 'searchText',
@@ -150,19 +144,19 @@ export const searchAllAssets = async (datasourceUrl: string, searchText: string)
 };
 
 /** Searches assets, returning only those with at least one supported-type dataScope. */
-export const searchAssets = async (datasourceUrl: string, searchText: string): Promise<Asset[]> =>
-  (await searchAllAssets(datasourceUrl, searchText)).filter((asset) => getSupportedScopes(asset).length > 0);
+export const searchAssets = async (ds: ResourceClient, searchText: string): Promise<Asset[]> =>
+  (await searchAllAssets(ds, searchText)).filter((asset) => getSupportedScopes(asset).length > 0);
 
 /** Returns up to 100 event labels matching the text, most used first. */
-export const searchEventLabels = async (datasourceUrl: string, text: string): Promise<string[]> => {
-  const response = await post(datasourceUrl, resourceRoutes.eventLabels, { q: text });
+export const searchEventLabels = async (ds: ResourceClient, text: string): Promise<string[]> => {
+  const response = await ds.resource(resourceRoutes.eventLabels, { q: text });
   return response?.labels ?? [];
 };
 
 /** Searches channels for the given data source RIDs. Returns raw channel objects;
  *  callers are responsible for mapping to their display shape. */
 export const searchChannels = async (
-  datasourceUrl: string,
+  ds: ResourceClient,
   dataSourceRids: string[],
   searchText: string,
   options: SearchChannelsOptions = {}
@@ -175,7 +169,7 @@ export const searchChannels = async (
     searchText,
     ...(options.exactMatch && { exactMatch: true }),
   };
-  const response = await post(datasourceUrl, resourceRoutes.channels, requestBody, options.requestId);
+  const response = await ds.resource(resourceRoutes.channels, requestBody, options.requestId);
   return response?.channels ?? [];
 };
 
@@ -191,23 +185,18 @@ export interface Dataset {
  * `partial` means a later page failed, so the list stopped early.
  */
 export const searchDatasets = async (
-  datasourceUrl: string,
+  ds: ResourceClient,
   searchText: string,
   maxResults?: number,
   requestId?: string
 ): Promise<{ datasets: Dataset[]; truncated: boolean; partial: boolean }> => {
-  const response = await post(
-    datasourceUrl,
-    resourceRoutes.datasets,
-    { searchText: searchText || '', maxResults },
-    requestId
-  );
+  const response = await ds.resource(resourceRoutes.datasets, { searchText: searchText || '', maxResults }, requestId);
   return response ?? { datasets: [], truncated: false, partial: false };
 };
 
 /** Fetches datasets by exact RID. Unknown RIDs are skipped. */
-export const fetchDatasetsByRid = async (datasourceUrl: string, rids: string[]): Promise<Dataset[]> => {
-  const response = await post(datasourceUrl, resourceRoutes.datasetsByRid, { rids });
+export const fetchDatasetsByRid = async (ds: ResourceClient, rids: string[]): Promise<Dataset[]> => {
+  const response = await ds.resource(resourceRoutes.datasetsByRid, { rids });
   return response ?? [];
 };
 
@@ -223,17 +212,17 @@ export interface RunItem {
 
 /** Searches runs, newest start first, at most 500. No assets means every run in the workspace. */
 export const searchRuns = async (
-  datasourceUrl: string,
+  ds: ResourceClient,
   request: { assetRids?: string[]; searchText?: string },
   requestId?: string
 ): Promise<RunItem[]> => {
-  const response = await post(datasourceUrl, resourceRoutes.runs, request, requestId);
+  const response = await ds.resource(resourceRoutes.runs, request, requestId);
   return response ?? [];
 };
 
 /** Fetches runs by exact RID. Unknown or hidden runs are skipped. */
-export const fetchRunsByRid = async (datasourceUrl: string, rids: string[]): Promise<RunItem[]> => {
-  const response = await post(datasourceUrl, resourceRoutes.runsByRid, { rids });
+export const fetchRunsByRid = async (ds: ResourceClient, rids: string[]): Promise<RunItem[]> => {
+  const response = await ds.resource(resourceRoutes.runsByRid, { rids });
   return response ?? [];
 };
 
@@ -280,10 +269,10 @@ export const tagSearchRange = (range?: TimeRange) => {
 
 /** Lists the tag keys, or the values of `search.key`, across the sources' series, sorted naturally. A key list
  *  leaves out the hidden keys. */
-export const fetchTags = async (datasourceUrl: string, search: TagSearch, requestId?: string): Promise<TagList> => {
+export const fetchTags = async (ds: ResourceClient, search: TagSearch, requestId?: string): Promise<TagList> => {
   const forKeys = search.key === undefined;
   const route = forKeys ? resourceRoutes.tagKeys : resourceRoutes.tagValues;
-  const list = await post<TagList>(datasourceUrl, route, search, requestId);
+  const list = await ds.resource<TagList>(route, search, requestId);
   const values = forKeys ? list.values.filter((k) => !HIDDEN_TAG_KEYS.includes(k)) : list.values;
   return { ...list, values: values.sort(naturalCompare) };
 };

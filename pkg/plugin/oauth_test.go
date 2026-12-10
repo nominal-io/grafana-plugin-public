@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -313,6 +314,38 @@ func TestOAuthRefreshesAnExpiringToken(t *testing.T) {
 	}
 	if ds.oauthSessions.getSession(key) != nil {
 		t.Fatal("a session whose refresh token Nominal auth rejected must be dropped")
+	}
+}
+
+// A 401 from Nominal means it no longer accepts the user's token, so the sign-in ends and oauth/status agrees.
+// Other failures keep it.
+func TestOAuthNominal401EndsTheSignIn(t *testing.T) {
+	for _, tt := range []struct {
+		upstream     int
+		wantSignedIn bool
+	}{
+		{http.StatusUnauthorized, false},
+		{http.StatusForbidden, true},
+	} {
+		t.Run(http.StatusText(tt.upstream), func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.upstream)
+			}))
+			t.Cleanup(srv.Close)
+			ds := withCatalog(newOAuthTestDatasource("oauth-rejected", srv.URL, srv.Client()))
+			ctx := oauthTestContext("alice")
+			ds.oauthSessions.putSession(oauthUser(ctx), &oauthSession{accessToken: "t1", expiry: time.Now().Add(time.Hour)})
+
+			resp := callResourceWithContext(t, ctx, ds, &backend.CallResourceRequest{Path: "search-assets", Method: http.MethodPost, Body: []byte(`{}`)})
+			if resp.Status != tt.upstream {
+				t.Fatalf("search-assets returned %d, want %d", resp.Status, tt.upstream)
+			}
+			status := callResourceWithContext(t, ctx, ds, &backend.CallResourceRequest{Path: "oauth/status", Method: http.MethodPost})
+			if want := fmt.Sprintf(`{"signedIn":%t}`, tt.wantSignedIn); string(status.Body) != want {
+				t.Fatalf("oauth/status = %s, want %s", status.Body, want)
+			}
+			startOAuthSignIn(t, ctx, ds)
+		})
 	}
 }
 

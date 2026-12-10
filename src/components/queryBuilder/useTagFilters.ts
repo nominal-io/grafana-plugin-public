@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { DataFrameType, type DataFrame, type ScopedVars, type TimeRange } from '@grafana/data';
 import { getTemplateSrv } from '@grafana/runtime';
 import { HIDDEN_TAG_KEYS, type NominalQuery, type TagFilter } from '../../types';
-import { fetchTags, type TagSearch, type TagSource } from '../../utils/api';
+import { fetchTags, type ResourceClient, type TagSearch, type TagSource } from '../../utils/api';
 import { interpolateTagFilters } from '../../utils/templateValues';
 import { addTagFilterQuery, changeSplitByQuery, changeTagFilterQuery, removeTagFilterQuery } from './queryMutations';
 import { notifyError } from './notifyError';
@@ -12,7 +12,7 @@ import type { PickerOption } from './queryBuilderTypes';
 interface UseTagFiltersArgs {
   query: NominalQuery;
   onChange: (query: NominalQuery) => void;
-  datasourceUrl: string;
+  datasource: ResourceClient;
   /** The source to search, the same object until its values change. Undefined while the source or
    *  channel holds a variable that did not resolve. */
   source: TagSource | undefined;
@@ -62,7 +62,7 @@ function logFrameLabels(series: DataFrame[] | undefined, refId: string): Map<str
 export function useTagFilters({
   query,
   onChange,
-  datasourceUrl,
+  datasource,
   source,
   channel,
   isLog = false,
@@ -144,15 +144,13 @@ export function useTagFilters({
       };
       // Each split key's count is its own picker, so counts run at once do not cancel each other.
       const picker = kind === 'splitValues' ? `${kind}-${splitKey}` : `${kind}-${row}`;
-      const listKey = JSON.stringify([datasourceUrl, search]);
+      const listKey = JSON.stringify([datasource.uid, search]);
       const lists = listsRef.current;
       try {
         // Another picker may already hold the same list.
         let list = [...lists.values()].find((entry) => entry.listKey === listKey)?.list;
         if (!list) {
-          const fetched = fetchTags(datasourceUrl, search, `${backendRequestId}-${picker}`).then(
-            (found) => found.values
-          );
+          const fetched = fetchTags(datasource, search, `${backendRequestId}-${picker}`).then((found) => found.values);
           fetched.catch(() => lists.forEach((entry, p) => entry.list === fetched && lists.delete(p)));
           list = fetched;
         }
@@ -165,7 +163,7 @@ export function useTagFilters({
         return variables;
       }
     },
-    [backendRequestId, datasourceUrl, source, channel, scopedVars, from, to, tagFilters, labels]
+    [backendRequestId, datasource, source, channel, scopedVars, from, to, tagFilters, labels]
   );
 
   const loadKeys = useCallback((searchText: string, row: number) => load(searchText, row, 'keys'), [load]);
@@ -179,7 +177,7 @@ export function useTagFilters({
     async (key: string) => (await loadRef.current('', -1, 'splitValues', key)).length,
     // The range is left out on purpose: the lookup reads the latest through the ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [backendRequestId, datasourceUrl, source, channel, scopedVars, tagFilters, labels]
+    [backendRequestId, datasource, source, channel, scopedVars, tagFilters, labels]
   );
 
   // A lookup that fails after unmount, or after the source, range or rows changed, is not reported.
