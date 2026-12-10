@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	channelmetadataapi "github.com/nominal-io/nominal-api-go/timeseries/channelmetadata/api"
+	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/rid"
 )
@@ -122,7 +124,7 @@ func TestNominalCatalogDataSourceRidsForScopeFiltersExactScope(t *testing.T) {
 	unsupportedRid := "ri.scout.main.data-source.video1"
 	otherRid := "ri.scout.main.data-source.other"
 
-	asset := &SingleAssetResponse{
+	asset := &assetItem{
 		Rid:   "ri.scout.main.asset.asset1",
 		Title: "Test Asset",
 		DataScopes: []AssetDataScope{
@@ -161,7 +163,7 @@ func TestNominalCatalogDataSourceRidsForScopeSupportsExactAndAllScopes(t *testin
 	malformedRid := "not-a-rid"
 	catalog := newNominalCatalog(nil, nil, nil)
 
-	asset := &SingleAssetResponse{
+	asset := &assetItem{
 		Rid:   "ri.scout.main.asset.asset1",
 		Title: "Test Asset",
 		DataScopes: []AssetDataScope{
@@ -190,37 +192,36 @@ func TestNominalCatalogDataSourceRidsForScopeSupportsExactAndAllScopes(t *testin
 	}
 }
 
-func TestNominalCatalogHasSupportedDataSource(t *testing.T) {
+func TestAssetHasSupportedScope(t *testing.T) {
 	datasetRid := "ri.scout.main.data-source.dataset1"
-	catalog := newNominalCatalog(nil, nil, nil)
 
-	supported := AssetSearchResult{
+	supported := assetItem{
 		Rid:   "ri.scout.main.asset.supported",
 		Title: "Supported",
 		DataScopes: []AssetDataScope{
 			{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: &datasetRid}},
 		},
 	}
-	if !catalog.HasSupportedDataSource(supported) {
-		t.Fatal("HasSupportedDataSource(supported) = false, want true")
+	if !supported.hasSupportedScope() {
+		t.Fatal("hasSupportedScope(supported) = false, want true")
 	}
 
-	unsupported := AssetSearchResult{
+	unsupported := assetItem{
 		Rid:   "ri.scout.main.asset.unsupported",
 		Title: "Unsupported",
 		DataScopes: []AssetDataScope{
 			{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "video"}},
 		},
 	}
-	if catalog.HasSupportedDataSource(unsupported) {
-		t.Fatal("HasSupportedDataSource(unsupported) = true, want false")
+	if unsupported.hasSupportedScope() {
+		t.Fatal("hasSupportedScope(unsupported) = true, want false")
 	}
 }
 
 func TestNominalCatalogFetchAssetByRidUsesOwnCache(t *testing.T) {
 	assetRid := "ri.scout.main.asset.cached"
 	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{
 		assetRid: {
 			Rid:   assetRid,
 			Title: "Cached Asset",
@@ -237,7 +238,7 @@ func TestNominalCatalogFetchAssetByRidUsesOwnCache(t *testing.T) {
 			AuthToken: "test-key",
 		},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 
 	first, err := catalog.FetchAssetByRid(context.Background(), config, assetRid)
 	if err != nil {
@@ -261,13 +262,13 @@ func TestNominalCatalogFetchAssetByRidUsesOwnCache(t *testing.T) {
 
 func TestNominalCatalogFetchAssetsByRidFetchesOnlyUncachedAssets(t *testing.T) {
 	cached, uncached, missing := "ri.scout.main.asset.a", "ri.scout.main.asset.b", "ri.scout.main.asset.gone"
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{
 		cached:   {Rid: cached, Title: "A"},
 		uncached: {Rid: uncached, Title: "B"},
 	}, nil)
 	defer server.Close()
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 
 	if _, err := catalog.FetchAssetByRid(context.Background(), config, cached); err != nil {
 		t.Fatalf("FetchAssetByRid returned error: %v", err)
@@ -290,10 +291,11 @@ func TestNominalCatalogFetchAssetsByRidFetchesOnlyUncachedAssets(t *testing.T) {
 func TestNominalCatalogFetchAssetByRidReturnsCopy(t *testing.T) {
 	assetRid := "ri.scout.main.asset.copied"
 	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{
 		assetRid: {
-			Rid:   assetRid,
-			Title: "Copied Asset",
+			Rid:    assetRid,
+			Title:  "Copied Asset",
+			Labels: []string{"label-a"},
 			DataScopes: []AssetDataScope{
 				{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
 			},
@@ -307,7 +309,7 @@ func TestNominalCatalogFetchAssetByRidReturnsCopy(t *testing.T) {
 			AuthToken: "test-key",
 		},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 
 	first, err := catalog.FetchAssetByRid(context.Background(), config, assetRid)
 	if err != nil {
@@ -319,6 +321,7 @@ func TestNominalCatalogFetchAssetByRidReturnsCopy(t *testing.T) {
 
 	// Mutate everything reachable from the returned value; the cache must not see it.
 	first.Title = "mutated"
+	first.Labels[0] = "mutated-label"
 	first.DataScopes[0].DataScopeName = "mutated-scope"
 	*first.DataScopes[0].DataSource.Dataset = "ri.mutated"
 
@@ -331,6 +334,9 @@ func TestNominalCatalogFetchAssetByRidReturnsCopy(t *testing.T) {
 	}
 	if second.Title != "Copied Asset" {
 		t.Fatalf("cached title = %q, want Copied Asset (mutation leaked into cache)", second.Title)
+	}
+	if second.Labels[0] != "label-a" {
+		t.Fatalf("cached label = %q, want label-a (mutation leaked into cache)", second.Labels[0])
 	}
 	if second.DataScopes[0].DataScopeName != "scope-a" {
 		t.Fatalf("cached scope name = %q, want scope-a (mutation leaked into cache)", second.DataScopes[0].DataScopeName)
@@ -346,14 +352,14 @@ func TestNominalCatalogFetchAssetByRidReturnsCopy(t *testing.T) {
 // A not-found asset (a dashboard saved against a since-deleted one) caches as
 // nil, which round-trips through singleflight's any value uncheckable by the compiler.
 func TestNominalCatalogFetchAssetByRidCachesNotFound(t *testing.T) {
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{}, nil)
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{}, nil)
 	defer server.Close()
 
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
 		Secrets: &models.SecretPluginSettings{AuthToken: "test-key"},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 
 	first, err := catalog.FetchAssetByRid(context.Background(), config, "ri.scout.main.asset.missing")
 	if err != nil {
@@ -387,40 +393,10 @@ func TestNominalCatalogFetchAssetByRidSurfacesHTTPError(t *testing.T) {
 			AuthToken: "test-key",
 		},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 
 	if _, err := catalog.FetchAssetByRid(context.Background(), config, "ri.scout.main.asset.missing"); err == nil {
 		t.Fatal("FetchAssetByRid error = nil, want non-nil")
-	}
-}
-
-func TestNominalCatalogFetchAssetByRidRequiresResourceHTTPClient(t *testing.T) {
-	assetRid := "ri.scout.main.asset.requires-client"
-	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid:   assetRid,
-			Title: "Unexpected Asset",
-			DataScopes: []AssetDataScope{
-				{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
-			},
-		},
-	}, nil)
-	defer server.Close()
-
-	config := &models.PluginSettings{
-		BaseUrl: server.URL,
-		Secrets: &models.SecretPluginSettings{
-			AuthToken: "test-key",
-		},
-	}
-	catalog := newNominalCatalog(nil, &mockDatasourceService{}, nil)
-
-	if _, err := catalog.FetchAssetByRid(context.Background(), config, assetRid); err == nil || !strings.Contains(err.Error(), "resource HTTP client is not configured") {
-		t.Fatalf("FetchAssetByRid error = %v, want missing resource HTTP client error", err)
-	}
-	if int(assetFetches.Load()) != 0 {
-		t.Fatalf("asset fetch count = %d, want 0", int(assetFetches.Load()))
 	}
 }
 
@@ -639,7 +615,7 @@ func TestChannelTypesLooksUpUncachedChannelsTogether(t *testing.T) {
 		scopeDataset = "ri.catalog.main.dataset.scope"
 		connection   = "ri.data-source.main.connection.scope"
 	)
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{
 		assetRid: {Rid: assetRid, DataScopes: []AssetDataScope{
 			{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: new(scopeDataset)}},
 			{DataScopeName: "scope-b", DataSource: AssetDataSource{Type: "connection", Connection: new(connection)}},
@@ -653,7 +629,7 @@ func TestChannelTypesLooksUpUncachedChannelsTogether(t *testing.T) {
 		datasetRid + "/frame":   api.SeriesDataType_STRUCT,
 	}}
 	search := &recordingSearch{}
-	catalog := newNominalCatalog(server.Client(), search, metadata)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), search, metadata)
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
 
 	state := channelKey{source: assetRid, scope: "scope-a", channel: "state"}
@@ -765,7 +741,7 @@ func TestChannelTypesUsesCachedAssetsWhenAssetRequestFails(t *testing.T) {
 		scopeDataset = "ri.catalog.main.dataset.scope"
 	)
 	scope := []AssetDataScope{{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: new(scopeDataset)}}}
-	backing, _ := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	backing, _ := newCountingAssetServer(t, map[string]assetItem{
 		cachedAsset:  {Rid: cachedAsset, DataScopes: scope},
 		missingAsset: {Rid: missingAsset, DataScopes: scope},
 	}, nil)
@@ -783,7 +759,7 @@ func TestChannelTypesUsesCachedAssetsWhenAssetRequestFails(t *testing.T) {
 		scopeDataset + "/state": api.SeriesDataType_STRING,
 		datasetRid + "/count":   api.SeriesDataType_INT,
 	}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, metadata)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, metadata)
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
 	if _, err := catalog.FetchAssetByRid(context.Background(), config, cachedAsset); err != nil {
 		t.Fatalf("FetchAssetByRid: %v", err)
@@ -802,10 +778,6 @@ func TestChannelTypesUsesCachedAssetsWhenAssetRequestFails(t *testing.T) {
 	}
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 // An asset request that stalls does not use up the lookup's time: the channels of datasets and of
 // cached assets still get their types.
 func TestChannelTypesLooksUpOtherChannelsWhenAssetRequestStalls(t *testing.T) {
@@ -817,19 +789,21 @@ func TestChannelTypesLooksUpOtherChannelsWhenAssetRequestStalls(t *testing.T) {
 			scopeDataset = "ri.catalog.main.dataset.scope"
 		)
 		var stall atomic.Bool
-		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		assets := newTestAssetService("http://nominal.test", conjurehttpclient.WithInnerMiddleware(conjurehttpclient.MiddlewareFunc(func(r *http.Request, _ http.RoundTripper) (*http.Response, error) {
 			if stall.Load() {
 				<-r.Context().Done()
 				return nil, r.Context().Err()
 			}
-			body := fmt.Sprintf(`{%q:{"rid":%q,"dataScopes":[{"dataScopeName":"default","dataSource":{"type":"dataset","dataset":%q}}]}}`, cachedAsset, cachedAsset, scopeDataset)
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
-		})}
+			body := mustMarshal(map[string]any{cachedAsset: assetJSON(assetItem{Rid: cachedAsset, DataScopes: []AssetDataScope{
+				{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: new(scopeDataset)}},
+			}})})
+			return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}, nil
+		})))
 		metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{
 			scopeDataset + "/state": api.SeriesDataType_STRING,
 			datasetRid + "/label":   api.SeriesDataType_STRING,
 		}}
-		catalog := newNominalCatalog(client, &mockDatasourceService{}, metadata)
+		catalog := newNominalCatalog(assets, &mockDatasourceService{}, metadata)
 		config := &models.PluginSettings{BaseUrl: "http://nominal.test", Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
 		if _, err := catalog.FetchAssetByRid(context.Background(), config, cachedAsset); err != nil {
 			t.Fatalf("FetchAssetByRid: %v", err)
@@ -896,7 +870,7 @@ func TestAssetCacheTTLReusedAcrossRequests(t *testing.T) {
 	assetRid := "ri.scout.main.asset.ttl1"
 	dataSourceRid := "ri.scout.main.data-source.ds1"
 
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{
 		assetRid: {
 			Rid:   assetRid,
 			Title: "Test Asset",
@@ -917,9 +891,9 @@ func TestAssetCacheTTLReusedAcrossRequests(t *testing.T) {
 	}
 
 	ds := withCatalog(&Datasource{
-		computeService:     mockCompute,
-		channelMetadata:    metadata,
-		resourceHTTPClient: server.Client(),
+		computeService:  mockCompute,
+		channelMetadata: metadata,
+		assetService:    newTestAssetService(server.URL),
 	})
 
 	timeRange := backend.TimeRange{
@@ -1028,7 +1002,7 @@ func (c *flightWaitContext) Done() <-chan struct{} {
 }
 
 type assetLookupResult struct {
-	asset *SingleAssetResponse
+	asset *assetItem
 	err   error
 }
 
@@ -1068,7 +1042,7 @@ func TestNominalCatalogFetchAssetByRidSharesFlightWithSurvivingCaller(t *testing
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		blocker.block()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]SingleAssetResponse{
+		_ = json.NewEncoder(w).Encode(map[string]assetItem{
 			assetRid: {Rid: assetRid, Title: "Detached"},
 		})
 	}))
@@ -1078,7 +1052,7 @@ func TestNominalCatalogFetchAssetByRidSharesFlightWithSurvivingCaller(t *testing
 	})
 
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 	var canceled, survivor assetLookupResult
 	runSurvivingCallerScenario(t, blocker,
 		func(ctx context.Context) {
@@ -1106,7 +1080,7 @@ func TestNominalCatalogFetchAssetsByRidSharesFlightWithSurvivingCaller(t *testin
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		blocker.block()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]SingleAssetResponse{assetRids[0]: {Rid: assetRids[0], Title: "B"}})
+		_ = json.NewEncoder(w).Encode(map[string]assetItem{assetRids[0]: {Rid: assetRids[0], Title: "B"}})
 	}))
 	t.Cleanup(func() {
 		blocker.unblock()
@@ -1114,9 +1088,9 @@ func TestNominalCatalogFetchAssetsByRidSharesFlightWithSurvivingCaller(t *testin
 	})
 
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 	var canceledErr, survivorErr error
-	var survivor map[string]SingleAssetResponse
+	var survivor map[string]assetItem
 	runSurvivingCallerScenario(t, blocker,
 		func(ctx context.Context) { _, canceledErr = catalog.FetchAssetsByRid(ctx, config, assetRids) },
 		// The same assets in another order join the same flight.
@@ -1173,11 +1147,12 @@ func TestNominalCatalogFetchAssetByRidSharesFailureAndRetriesAfter(t *testing.T)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if fetches.Add(1) == 1 {
 			blocker.block()
-			http.Error(w, `{"error":"upstream down"}`, http.StatusInternalServerError)
+			// The API client retries a 5xx, so this fails with a status it does not retry.
+			http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]SingleAssetResponse{assetRid: {Rid: assetRid, Title: "Recovered"}})
+		_ = json.NewEncoder(w).Encode(map[string]assetItem{assetRid: {Rid: assetRid, Title: "Recovered"}})
 	}))
 	t.Cleanup(func() {
 		blocker.unblock()
@@ -1185,7 +1160,7 @@ func TestNominalCatalogFetchAssetByRidSharesFailureAndRetriesAfter(t *testing.T)
 	})
 
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
+	catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, nil)
 
 	results := make([]assetLookupResult, callers)
 	var wg sync.WaitGroup
@@ -1261,7 +1236,7 @@ func TestNominalCatalogDoesNotDispatchPreCanceledMiss(t *testing.T) {
 			})
 			metadata := &mockChannelMetadata{}
 			config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-			catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, metadata)
+			catalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{}, metadata)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
@@ -1302,7 +1277,11 @@ func TestAssetSearchQuery(t *testing.T) {
 		{"every word is required", " turbine  north ", map[string]interface{}{"type": "and", "and": []interface{}{substring("turbine"), substring("north")}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _ := json.Marshal(assetSearchQuery(tc.searchText))
+			// Round-trip the query so both sides marshal with sorted keys.
+			var query any
+			raw, _ := json.Marshal(assetSearchQuery(tc.searchText))
+			_ = json.Unmarshal(raw, &query)
+			got, _ := json.Marshal(query)
 			want, _ := json.Marshal(tc.want)
 			if string(got) != string(want) {
 				t.Fatalf("query = %s, want %s", got, want)

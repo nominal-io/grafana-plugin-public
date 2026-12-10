@@ -365,7 +365,7 @@ func TestExecuteSQLQueryReportsWorkspaceLookupErrors(t *testing.T) {
 		wantStatus backend.Status
 		wantMsg    string
 	}{
-		{name: "rejected key", workspaces: &mockWorkspaceService{err: &apiError{Status: http.StatusUnauthorized}}, wantStatus: backend.StatusUnauthorized, wantMsg: "failed to resolve the API key's default workspace: API returned status 401"},
+		{name: "rejected key", workspaces: &mockWorkspaceService{err: upstreamError(http.StatusUnauthorized)}, wantStatus: backend.StatusUnauthorized, wantMsg: "failed to resolve the API key's default workspace: UNAUTHORIZED Default:Unauthorized"},
 		{name: "no default workspace", workspaces: &mockWorkspaceService{}, wantStatus: backend.StatusBadRequest, wantMsg: errNoSQLWorkspace.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -375,8 +375,8 @@ func TestExecuteSQLQueryReportsWorkspaceLookupErrors(t *testing.T) {
 			if response.Status != tc.wantStatus || response.ErrorSource != backend.ErrorSourceDownstream {
 				t.Errorf("status, source = %v, %q; want %v, downstream", response.Status, response.ErrorSource, tc.wantStatus)
 			}
-			if response.Error == nil || response.Error.Error() != tc.wantMsg {
-				t.Errorf("error = %v, want %q", response.Error, tc.wantMsg)
+			if response.Error == nil || !strings.HasPrefix(response.Error.Error(), tc.wantMsg) {
+				t.Errorf("error = %v, want it to start with %q", response.Error, tc.wantMsg)
 			}
 		})
 	}
@@ -438,8 +438,8 @@ func TestExecuteSQLQueryErrors(t *testing.T) {
 			if response.Status != tc.wantStatus || response.ErrorSource != backend.ErrorSourceDownstream {
 				t.Errorf("status, source = %v, %q; want %v, downstream", response.Status, response.ErrorSource, tc.wantStatus)
 			}
-			if response.Error == nil || response.Error.Error() != tc.wantMsg {
-				t.Errorf("error = %v, want %q", response.Error, tc.wantMsg)
+			if response.Error == nil || !strings.HasPrefix(response.Error.Error(), tc.wantMsg) {
+				t.Errorf("error = %v, want it to start with %q", response.Error, tc.wantMsg)
 			}
 			if len(response.Frames) != 1 || response.Frames[0].Meta.ExecutedQueryString == "" {
 				t.Errorf("frames = %v, want one frame with the expanded SQL for the query inspector", response.Frames)
@@ -473,8 +473,8 @@ func TestSQLErrorResponse(t *testing.T) {
 			if response.Status != tc.wantStatus || response.ErrorSource != tc.wantSource {
 				t.Errorf("status, source = %v, %q; want %v, %q", response.Status, response.ErrorSource, tc.wantStatus, tc.wantSource)
 			}
-			if response.Error == nil || response.Error.Error() != tc.wantMsg {
-				t.Errorf("error = %v, want %q", response.Error, tc.wantMsg)
+			if response.Error == nil || !strings.HasPrefix(response.Error.Error(), tc.wantMsg) {
+				t.Errorf("error = %v, want it to start with %q", response.Error, tc.wantMsg)
 			}
 		})
 	}

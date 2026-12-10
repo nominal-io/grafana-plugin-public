@@ -520,7 +520,7 @@ func TestQueryDataLooksUpChannelTypesTogether(t *testing.T) {
 	scope := func(dataset string) []AssetDataScope {
 		return []AssetDataScope{{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: new(dataset)}}}
 	}
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+	server, assetFetches := newCountingAssetServer(t, map[string]assetItem{
 		typeTestAsset1: {Rid: typeTestAsset1, DataScopes: scope(typeTestDataset1)},
 		typeTestAsset2: {Rid: typeTestAsset2, DataScopes: scope(typeTestDataset2)},
 	}, nil)
@@ -532,7 +532,7 @@ func TestQueryDataLooksUpChannelTypesTogether(t *testing.T) {
 		typeTestDataset2 + "/temp":  api.SeriesDataType_DOUBLE,
 	}}
 	compute := newEnumCompute()
-	ds := withCatalog(&Datasource{computeService: compute, channelMetadata: metadata, resourceHTTPClient: server.Client()})
+	ds := withCatalog(&Datasource{computeService: compute, channelMetadata: metadata, assetService: newTestAssetService(server.URL)})
 	queries := []NominalQueryModel{
 		{AssetRid: typeTestAsset1, DataScopeName: "default", Channel: "state", ChannelDataType: "numeric", Aggregations: []string{AggMean, AggMin}},
 		{AssetRid: typeTestAsset1, DataScopeName: "default", Channel: "temp", ChannelDataType: "string"},
@@ -1222,12 +1222,12 @@ func TestBatchQueryKillPolicy(t *testing.T) {
 		},
 		{
 			name:     "error with HTTP status",
-			err:      &apiError{Status: http.StatusInternalServerError},
+			err:      upstreamError(http.StatusInternalServerError),
 			wantKill: false,
 		},
 		{
 			name:            "context canceled with HTTP status error",
-			err:             &apiError{Status: http.StatusBadRequest},
+			err:             upstreamError(http.StatusBadRequest),
 			cancelMidFlight: true,
 			wantKill:        true,
 		},

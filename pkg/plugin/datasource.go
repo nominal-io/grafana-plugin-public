@@ -16,6 +16,7 @@ import (
 	"github.com/nominal-io/nominal-api-go/api/rids"
 	authapi "github.com/nominal-io/nominal-api-go/authentication/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/event"
+	assetservice "github.com/nominal-io/nominal-api-go/scout/assets"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
@@ -113,6 +114,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		settings:            settings,
 		resourceHTTPClient:  resourceHTTPClient,
 		authService:         authapi.NewAuthenticationServiceV2Client(conjureClient),
+		assetService:        assetservice.NewAssetServiceClient(conjureClient),
 		computeService:      computeapi1.NewComputeServiceClient(computeClient),
 		datasourceService:   datasourceservice.NewDataSourceServiceClient(conjureClient),
 		channelMetadata:     channelmetadata.NewChannelMetadataServiceClient(conjureClient),
@@ -131,7 +133,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		ds.datasetService = datasetsv1.NewDatasetServiceClient(grpcConn)
 		ds.runService = runv1.NewRunServiceClient(grpcConn)
 	}
-	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService, ds.channelMetadata)
+	ds.nominalCatalog = newNominalCatalog(ds.assetService, ds.datasourceService, ds.channelMetadata)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
 
 	return ds, nil
@@ -151,6 +153,7 @@ func newConjureClient(baseURL string, params ...conjurehttpclient.ClientParam) (
 type Datasource struct {
 	settings          backend.DataSourceInstanceSettings
 	authService       authapi.AuthenticationServiceV2Client
+	assetService      assetservice.AssetServiceClient
 	computeService    computeapi1.ComputeServiceClient
 	datasourceService datasourceservice.DataSourceServiceClient
 	channelMetadata   channelmetadata.ChannelMetadataServiceClient

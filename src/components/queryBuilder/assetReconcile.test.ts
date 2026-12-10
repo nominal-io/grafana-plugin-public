@@ -7,7 +7,6 @@ const ASSET: Asset = {
   title: 'Asset A',
   labels: [],
   dataScopes: [],
-  properties: {},
 };
 
 function resolution(overrides: Partial<TemplateValueResolution> = {}): TemplateValueResolution {
