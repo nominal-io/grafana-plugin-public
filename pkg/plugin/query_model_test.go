@@ -128,6 +128,16 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 			wantErr: "LTTB cannot be combined",
 		},
 		{
+			name:    "a query without a source fails validation",
+			model:   NominalQueryModel{Channel: "temperature"},
+			wantErr: "Query validation failed",
+		},
+		{
+			name:    "a log search regex that does not compile is rejected",
+			model:   NominalQueryModel{AssetRid: "ri.scout.main.asset.1", Channel: "app.logs", DataScopeName: "default", ChannelDataType: "log", LogSearchMode: logSearchRegex, LogSearch: "("},
+			wantErr: "Log search regex does not compile",
+		},
+		{
 			name: "string channels skip numeric aggregation validation",
 			model: NominalQueryModel{
 				AssetRid:        "ri.scout.main.asset.1",
@@ -189,8 +199,8 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 				if !strings.Contains(prepErr.Error.Error(), tt.wantErr) {
 					t.Fatalf("preparation error = %v, want containing %q", prepErr.Error, tt.wantErr)
 				}
-				if prepErr.Status != backend.StatusBadRequest {
-					t.Errorf("status = %d, want %d", prepErr.Status, backend.StatusBadRequest)
+				if prepErr.Status != backend.StatusBadRequest || prepErr.ErrorSource != backend.ErrorSourceDownstream {
+					t.Errorf("status = %d, source = %v; want %d downstream", prepErr.Status, prepErr.ErrorSource, backend.StatusBadRequest)
 				}
 				return
 			}
@@ -227,6 +237,9 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 		{"log channel saved as numeric accepts a regex row", "app.logs", "numeric", api.SeriesDataType_LOG, regexRow, "", "log", ""},
 		{"numeric channel saved as log rejects a regex row", "temp", "log", api.SeriesDataType_DOUBLE, regexRow, "", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
 		{"numeric channel saved as log rejects a message search", "temp", "log", api.SeriesDataType_DOUBLE, nil, "error", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
+		{"struct channel saved as numeric is rejected", "pose", "numeric", api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. This data source can query numeric, string and log channels."},
+		{"string array channel saved as string is rejected", "tags", "string", api.SeriesDataType_STRING_ARRAY, nil, "", "", "Channel `tags` is a string array channel. This data source can query numeric, string and log channels."},
+		{"unknown channel type is rejected", "blob", "numeric", api.SeriesDataType_UNKNOWN, nil, "", "", "Channel `blob` is an unknown channel. This data source can query numeric, string and log channels."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -280,8 +293,11 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 
 			prepared, prepErr := newTestQueryExecution(ds, config).prepareQuery(context.Background(), query)
 			if tt.wantErr != "" {
-				if prepErr == nil || !strings.Contains(prepErr.Error.Error(), tt.wantErr) {
-					t.Fatalf("response = %v, want error containing %q", prepErr, tt.wantErr)
+				if prepErr == nil || prepErr.Error.Error() != tt.wantErr {
+					t.Fatalf("response = %v, want error %q", prepErr, tt.wantErr)
+				}
+				if prepErr.Status != backend.StatusBadRequest || prepErr.ErrorSource != backend.ErrorSourceDownstream {
+					t.Errorf("status = %d, source = %v; want 400 downstream", prepErr.Status, prepErr.ErrorSource)
 				}
 				return
 			}
@@ -778,6 +794,9 @@ func TestPrepareRunQueries(t *testing.T) {
 				if response == nil || response.Error == nil || !strings.Contains(response.Error.Error(), tt.wantErr) {
 					t.Fatalf("response = %+v, want error containing %q", response, tt.wantErr)
 				}
+				if response.ErrorSource != backend.ErrorSourceDownstream {
+					t.Errorf("source = %v, want downstream", response.ErrorSource)
+				}
 			case tt.wantAsset == "":
 				if response == nil || response.Error != nil || len(response.Frames) != 1 {
 					t.Fatalf("response = %+v, want one frame", response)
@@ -856,7 +875,7 @@ func TestPrepareQueryRunLookupFailureKeepsStatus(t *testing.T) {
 	qm := NominalQueryModel{RunRid: testRunA, Channel: "c", DataScopeName: "s", ChannelDataType: ChannelDataTypeNumeric}
 	q := backend.DataQuery{RefID: "A", JSON: mustMarshal(qm), MaxDataPoints: 100}
 	_, response := newTestQueryExecution(ds, nil).prepareQuery(context.Background(), q)
-	if response == nil || response.Status != backend.StatusBadGateway || response.Error == nil || response.Error.Error() != "Failed to load run: down" {
-		t.Fatalf("response = %+v, want 502 with %q", response, "Failed to load run: down")
+	if response == nil || response.Status != backend.StatusBadGateway || response.ErrorSource != backend.ErrorSourceDownstream || response.Error == nil || response.Error.Error() != "Failed to load run: down" {
+		t.Fatalf("response = %+v, want 502 downstream with %q", response, "Failed to load run: down")
 	}
 }

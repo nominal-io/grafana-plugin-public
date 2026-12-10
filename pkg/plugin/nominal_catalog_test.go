@@ -915,23 +915,31 @@ func TestChannelTypeCacheTTLReusedAcrossRequests(t *testing.T) {
 
 func TestGetChannelDataType(t *testing.T) {
 	tests := []struct {
-		name     string
-		dataType *api.SeriesDataType
-		expected string
+		dataType  *api.SeriesDataType
+		expected  string
+		supported bool
 	}{
-		{"nil dataType returns empty", nil, ""},
-		{"STRING returns string", ptrSeriesDataType(api.SeriesDataType_STRING), "string"},
-		{"STRING_ARRAY returns string", ptrSeriesDataType(api.SeriesDataType_STRING_ARRAY), "string"},
-		{"LOG returns log", ptrSeriesDataType(api.SeriesDataType_LOG), "log"},
-		{"DOUBLE returns numeric", ptrSeriesDataType(api.SeriesDataType_DOUBLE), "numeric"},
+		{nil, "", true},
+		{ptrSeriesDataType(api.SeriesDataType_DOUBLE), "numeric", true},
+		{ptrSeriesDataType(api.SeriesDataType_INT), "numeric", true},
+		{ptrSeriesDataType(api.SeriesDataType_UINT), "numeric", true},
+		{ptrSeriesDataType(api.SeriesDataType_STRING), "string", true},
+		{ptrSeriesDataType(api.SeriesDataType_LOG), "log", true},
+		{ptrSeriesDataType(api.SeriesDataType_STRING_ARRAY), "string_array", false},
+		{ptrSeriesDataType(api.SeriesDataType_DOUBLE_ARRAY), "double_array", false},
+		{ptrSeriesDataType(api.SeriesDataType_STRUCT), "struct", false},
+		{ptrSeriesDataType(api.SeriesDataType_VIDEO), "video", false},
+		{ptrSeriesDataType(api.SeriesDataType_SPATIAL), "spatial", false},
+		{ptrSeriesDataType(api.SeriesDataType_UNKNOWN), "unknown", false},
+		// A type added to the API after this client was generated.
+		{ptrSeriesDataType("HYPERCUBE"), "hypercube", false},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ch := datasourceapi.ChannelMetadata{DataType: tt.dataType}
-			got := getChannelDataType(ch)
-			if got != tt.expected {
-				t.Errorf("getChannelDataType() = %q, want %q", got, tt.expected)
+		t.Run(tt.expected, func(t *testing.T) {
+			got := getChannelDataType(datasourceapi.ChannelMetadata{DataType: tt.dataType})
+			if got != tt.expected || supportedChannelDataType(got) != tt.supported {
+				t.Errorf("getChannelDataType() = %q (supported %v), want %q (supported %v)", got, supportedChannelDataType(got), tt.expected, tt.supported)
 			}
 		})
 	}

@@ -67,23 +67,31 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 		},
 		func(errorResult computeapi.ErrorResult) error {
 			errType := string(errorResult.ErrorType)
+			status := int(errorResult.Code)
+			fail := func(msg string) {
+				response = backend.ErrDataResponseWithSource(backend.Status(status), backend.ErrorSourceDownstream, msg)
+			}
 			if strings.Contains(errType, "AssetNotFound") {
 				msg := fmt.Sprintf("Asset `%s` not found.", qm.AssetRid)
 				if raw := qm.TemplateSources.AssetRid; raw != "" {
 					msg = fmt.Sprintf("Asset is `%s`, currently `%s`. No asset has that RID. Check that variable.", raw, qm.AssetRid)
 				}
-				response = backend.ErrDataResponseWithSource(backend.StatusNotFound, backend.ErrorSourceDownstream, msg)
+				fail(msg)
+				return nil
+			}
+			if hint := throttleMessage(status, errType, !e.config.UsesOAuth()); hint != "" {
+				fail(fmt.Sprintf("%s [channel=%s, reason=%s]", hint, qm.Channel, errType))
+				return nil
+			}
+			// The type the query sends no longer matches the channel, usually because the channel's
+			// type changed after the query was saved.
+			if strings.Contains(errType, "ChannelHasWrongType") {
+				fail(fmt.Sprintf("Channel `%s` is not a %s channel. %s If it is one of those, re-select the channel to update its type. (%s)",
+					qm.Channel, cmp.Or(qm.ChannelDataType, ChannelDataTypeNumeric), supportedChannelTypesText, errType))
 				return nil
 			}
 
 			errMsg := fmt.Sprintf("Compute error: %v (code: %v) [channel=%s, dataType=%s]", errorResult.ErrorType, errorResult.Code, qm.Channel, qm.ChannelDataType)
-
-			// The query's stored type and the channel's actual type disagree.
-			// Re-selecting the channel in the editor refreshes the stored type.
-			if strings.Contains(errType, "ChannelHasWrongType") {
-				errMsg += ". Hint: The channel type in this query doesn't match what the API expects. " +
-					"Re-select the channel from the dropdown to update its type."
-			}
 			// A channel kept across an asset or dataset change may not exist in the new source.
 			// A dataset that does not exist, or that the user cannot read, returns this same error.
 			if strings.Contains(errType, "UnableToResolve") {
@@ -113,10 +121,7 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 				}
 			}
 
-			response = backend.ErrDataResponse(
-				backend.StatusInternal,
-				errMsg,
-			)
+			fail(errMsg)
 			return nil
 		},
 		func(typeName string) error {

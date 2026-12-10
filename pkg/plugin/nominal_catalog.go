@@ -42,7 +42,7 @@ const maxChannelVariables = 5000
 
 // channelMetadataCacheEntry holds a cached channel metadata inference result.
 type channelMetadataCacheEntry struct {
-	channelDataType string // "string", "log", "numeric", or "" for searched-but-not-found / DataType nil
+	channelDataType string // a getChannelDataType value
 	unit            string // raw Nominal canonical unit symbol; "" if Unit was nil or missing
 }
 
@@ -658,19 +658,23 @@ func getChannelUnit(channel datasourceapi.ChannelMetadata) string {
 	return strings.TrimSpace(channel.Unit.Symbol)
 }
 
-// getChannelDataType normalizes the API's SeriesDataType to "string", "log", or "numeric".
-// Returns empty string if the metadata is not available (treated as numeric for backward compatibility).
+// getChannelDataType normalizes the API's SeriesDataType to "numeric", "string" or "log".
+// Any other type, including one added to the API later, comes back as its lowercased name,
+// which supportedChannelDataType rejects. Returns "" when the channel has no type, and an
+// untyped channel is queried as numeric.
 func getChannelDataType(channel datasourceapi.ChannelMetadata) string {
 	if channel.DataType == nil {
 		return ""
 	}
 	switch channel.DataType.Value() {
-	case api.SeriesDataType_STRING, api.SeriesDataType_STRING_ARRAY:
+	case api.SeriesDataType_DOUBLE, api.SeriesDataType_INT, api.SeriesDataType_UINT:
+		return ChannelDataTypeNumeric
+	case api.SeriesDataType_STRING:
 		return ChannelDataTypeString
 	case api.SeriesDataType_LOG:
 		return ChannelDataTypeLog
 	default:
-		return ChannelDataTypeNumeric
+		return strings.ToLower(channel.DataType.String())
 	}
 }
 
