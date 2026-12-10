@@ -23,7 +23,8 @@ import (
 type NominalQueryExecution struct {
 	datasource *Datasource
 	config     *models.PluginSettings
-	fromAlert  bool // the request came from Grafana Alerting
+	fromAlert  bool        // the request came from Grafana Alerting
+	nulls      nullability // which value fields are sent nullable
 }
 
 func newNominalQueryExecution(datasource *Datasource, config *models.PluginSettings) *NominalQueryExecution {
