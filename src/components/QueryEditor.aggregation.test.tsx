@@ -10,14 +10,16 @@ import { AGGREGATION_RUN_DELAY_MS } from './queryBuilder/useNominalQueryBuilder'
 import { structFieldPathError } from './StructField';
 import { arrayIndexError } from './ArrayIndex';
 import { isRunnable } from './queryBuilder/useAggregationRun';
+import { Observable, of, throwError } from 'rxjs';
 
 // Mock Grafana runtime
 const post = jest.fn();
+const fetchMock = jest.fn();
 const publish = jest.fn();
 
 jest.mock('@grafana/runtime', () => ({
   DataSourceWithBackend: class {},
-  getBackendSrv: jest.fn(() => ({ post })),
+  getBackendSrv: jest.fn(() => ({ post, fetch: fetchMock })),
   getAppEvents: jest.fn(() => ({ publish })),
   getTemplateSrv: jest.fn(() => ({ replace: (v: string) => v })),
 }));
@@ -595,5 +597,204 @@ describe('structFieldPathError', () => {
     ['[0][1]', undefined],
   ])('%j gives %j', (path, want) => {
     expect(structFieldPathError(path)).toBe(want);
+  });
+});
+
+describe('Channel sample', () => {
+  beforeAll(setupComboboxEnv);
+
+  beforeEach(() => {
+    post.mockReset();
+    fetchMock.mockReset();
+    publish.mockReset();
+    post.mockImplementation(async (url: string) => (url.endsWith('/assets-by-rid') ? { [ASSET_RID]: ASSET } : {}));
+  });
+
+  const STRUCT = makeQuery({
+    channel: 'pose',
+    channelDataType: 'struct',
+    tagFilters: [{ key: 'site', operator: '=', values: ['a'] }],
+  });
+  const SAMPLE = {
+    time: 1796940628738,
+    value: { 'frame.id': 'base', meta: { span: { max: 73 } }, name: '007', values: [19, 19.1] },
+    truncated: true,
+  };
+
+  function Editor({ initial, onChange = jest.fn() }: { initial: NominalQuery; onChange?: jest.Mock }) {
+    const [query, setQuery] = React.useState(initial);
+    return (
+      <>
+        <QueryEditor
+          query={query}
+          onChange={(next) => {
+            setQuery(next);
+            onChange(next);
+          }}
+          onRunQuery={jest.fn()}
+          datasource={mockDatasource}
+        />
+        <button onClick={() => setQuery({ ...query, channel: 'other' })}>Change channel</button>
+        <button onClick={() => setQuery({ ...query, channel: initial.channel })}>Restore channel</button>
+      </>
+    );
+  }
+
+  const row = (path: string) => screen.getByText(path, { selector: 'span' }).closest('button')!;
+
+  it('loads a sample only on click, and fills the field from a picked row', async () => {
+    fetchMock.mockReturnValue(of({ data: SAMPLE }));
+    const onChange = jest.fn();
+    render(<Editor initial={STRUCT} onChange={onChange} />);
+    await settleInitialEffects();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toMatchObject({
+      method: 'POST',
+      url: '/api/datasources/uid/test/resources/channel-sample',
+      data: {
+        source: { assetRid: ASSET_RID, dataScopeName: 'default' },
+        channel: 'pose',
+        channelDataType: 'struct',
+        tagFilters: [{ key: 'site', operator: '=', values: ['a'] }],
+        from: expect.any(Number),
+        to: expect.any(Number),
+      },
+    });
+    expect(screen.getByText('Latest value')).toBeInTheDocument();
+    expect(screen.getByText(/stop at 1,000 fields/)).toBeInTheDocument();
+    // A key with a dot is picked like any other: the path reads it as nested keys.
+    fireEvent.click(row('frame.id'));
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ structFieldPath: 'frame.id', structFieldType: 'string' })
+    );
+
+    fireEvent.click(row('meta.span.max'));
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ structFieldPath: 'meta.span.max', structFieldType: 'numeric' })
+    );
+    expect(screen.getByRole('textbox', { name: 'Struct field path' })).toHaveValue('meta.span.max');
+    // A numeric-looking string stays a string.
+    fireEvent.click(row('name'));
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ structFieldPath: 'name', structFieldType: 'string' })
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('filters the rows by path', async () => {
+    fetchMock.mockReturnValue(of({ data: SAMPLE }));
+    render(<Editor initial={STRUCT} />);
+    await settleInitialEffects();
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter fields' }), { target: { value: 'VAL' } });
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      expect.stringMatching(/^values\[0\]/),
+      expect.stringMatching(/^values\[1\]/),
+    ]);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter fields' }), { target: { value: 'nothing' } });
+    expect(screen.getByText('No fields match.')).toBeInTheDocument();
+  });
+
+  it('closes on the close button, the toggle, or a channel change', async () => {
+    fetchMock.mockReturnValue(of({ data: SAMPLE }));
+    render(<Editor initial={STRUCT} />);
+    await settleInitialEffects();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close sample' }));
+    expect(screen.queryByText('Latest value')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hide sample' }));
+    expect(screen.queryByText('Latest value')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Change channel' }));
+    expect(screen.queryByText('Latest value')).not.toBeInTheDocument();
+    // Going back to the first channel does not bring its sample back.
+    fireEvent.click(screen.getByRole('button', { name: 'Restore channel' }));
+    expect(screen.queryByText('Latest value')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Show sample' })).toBeInTheDocument();
+  });
+
+  it('drops a load in flight when the channel changes and comes back', async () => {
+    const unsubscribed = jest.fn();
+    fetchMock.mockReturnValue(new Observable(() => unsubscribed));
+    render(<Editor initial={STRUCT} />);
+    await settleInitialEffects();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Change channel' }));
+    expect(unsubscribed).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Restore channel' }));
+    expect(screen.queryByText('Loading the latest value…')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Show sample' })).toBeInTheDocument();
+  });
+
+  it('starts with an empty filter after closing', async () => {
+    fetchMock.mockReturnValue(of({ data: SAMPLE }));
+    render(<Editor initial={STRUCT} />);
+    await settleInitialEffects();
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter fields' }), { target: { value: 'val' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Close sample' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    expect(screen.getByRole('textbox', { name: 'Filter fields' })).toHaveValue('');
+  });
+
+  it('cancels a load in flight', async () => {
+    const unsubscribed = jest.fn();
+    fetchMock.mockReturnValue(new Observable(() => unsubscribed));
+    render(<Editor initial={STRUCT} />);
+    await settleInitialEffects();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    expect(screen.getByText('Loading the latest value…')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(unsubscribed).toHaveBeenCalled();
+    expect(screen.queryByText('Loading the latest value…')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      name: 'an empty range',
+      reply: of({ data: {} }),
+      text: 'No value in this time range. Widen the time range and try again.',
+    },
+    {
+      name: 'an error',
+      reply: throwError(() => ({ status: 429, data: { error: 'Loading a sample failed: read quota used up' } })),
+      text: 'Loading a sample failed: read quota used up',
+    },
+    { name: 'an error with no message', reply: throwError(() => ({ status: 502 })), text: 'Unable to load a sample.' },
+  ])('shows $name inline', async ({ reply, text }) => {
+    fetchMock.mockReturnValue(reply);
+    render(<Editor initial={STRUCT} />);
+    await settleInitialEffects();
+    fireEvent.click(screen.getByRole('button', { name: 'Show sample' }));
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { length: 5, index: '', text: 'Latest value has 5 elements (indices 0 to 4).', past: undefined },
+    { length: 5, index: '7', text: 'Latest value has 5 elements (indices 0 to 4).', past: 'Index 7 is past the end.' },
+    { length: 0, index: '', text: 'Latest value has no elements.', past: 'Index 0 is past the end.' },
+    { length: 1, index: '$i', text: 'Latest value has 1 element (indices 0 to 0).', past: undefined },
+  ])('shows the length $length of an array for index "$index", and closes', async ({ length, index, text, past }) => {
+    fetchMock.mockReturnValue(of({ data: { time: 1, length } }));
+    render(<Editor initial={makeQuery({ channel: 'joints', channelDataType: 'double_array', arrayIndex: index })} />);
+    await settleInitialEffects();
+    fireEvent.click(screen.getByRole('button', { name: 'Show length' }));
+    expect(fetchMock.mock.calls[0][0].data).toMatchObject({ channel: 'joints', channelDataType: 'double_array' });
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.queryByText(/is past the end/)?.textContent).toBe(past);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close sample' }));
+    expect(screen.queryByText(text)).not.toBeInTheDocument();
   });
 });

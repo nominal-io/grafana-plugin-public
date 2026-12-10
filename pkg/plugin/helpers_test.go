@@ -359,6 +359,9 @@ type mockComputeService struct {
 	batchComputeError     error
 	batchComputeErrors    []error
 	singleComputeCalls    int
+	computeRequests       []computeapi1.ComputeNodeRequest
+	// computeFunc, if set, answers Compute calls.
+	computeFunc func(requestArg computeapi1.ComputeNodeRequest) (computeapi.ComputeNodeResponse, error)
 	// batchComputeFunc, if set, replaces the static responses. Use it when call
 	// order is nondeterministic (parallel batches).
 	batchComputeFunc func(requestArg computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error)
@@ -377,6 +380,10 @@ func (m *mockComputeService) Compute(ctx context.Context, authHeader bearertoken
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.singleComputeCalls++
+	m.computeRequests = append(m.computeRequests, requestArg)
+	if m.computeFunc != nil {
+		return m.computeFunc(requestArg)
+	}
 	return computeapi.ComputeNodeResponse{}, nil
 }
 
