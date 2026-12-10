@@ -1,6 +1,6 @@
 module github.com/nominal-io/grafana-plugin-public
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/apache/arrow-go/v18 v18.9.0
@@ -13,8 +13,8 @@ require (
 	github.com/palantir/pkg/safelong v1.4.0
 	github.com/palantir/pkg/uuid v1.4.0
 	golang.org/x/sync v0.25.0
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972
-	google.golang.org/grpc v1.85.0
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb
+	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
 )
 
