@@ -166,20 +166,28 @@ func oauthUser(ctx context.Context) string {
 	return user
 }
 
-// oauthCacheKey scopes a cached Nominal response to the Grafana user and the Nominal user the access token was
-// issued to: its sub, the user RID. A token without one gets entries of its own, keyed by its hash.
-func oauthCacheKey(ctx context.Context, usesOAuth bool, token, key string) string {
-	if !usesOAuth {
-		return key
+// cacheScope is the part of a cache key that keeps one user's cached Nominal responses from another's.
+// Every ttlCache call takes one, so a cache cannot be read or written without choosing its scope.
+type cacheScope struct{ prefix string }
+
+func (s cacheScope) key(key string) string { return s.prefix + key }
+
+// newCacheScope scopes cached responses to the request's credential. With an API key every user shares
+// it, so the scope is empty. With Nominal sign-in it is the Grafana user and the Nominal user the access
+// token was issued to: its sub, the user RID. A token without one gets entries of its own, keyed by its hash.
+// config must already carry the request's credential (applyOAuthCredential).
+func newCacheScope(ctx context.Context, config *models.PluginSettings) cacheScope {
+	if !config.UsesOAuth() {
+		return cacheScope{}
 	}
 	var claims struct {
 		Sub string `json:"sub"`
 	}
-	if !jwtClaims(token, &claims) || claims.Sub == "" {
-		hash := sha256.Sum256([]byte(token))
+	if !jwtClaims(config.Secrets.AuthToken, &claims) || claims.Sub == "" {
+		hash := sha256.Sum256([]byte(config.Secrets.AuthToken))
 		claims.Sub = hex.EncodeToString(hash[:])
 	}
-	return oauthUser(ctx) + "\x00" + claims.Sub + "\x00" + key
+	return cacheScope{prefix: oauthUser(ctx) + "\x00" + claims.Sub + "\x00"}
 }
 
 func (d *Datasource) applyOAuthCredential(ctx context.Context, config *models.PluginSettings) error {

@@ -119,7 +119,6 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		metadataService:     metadata.NewResourceMetadataServiceClient(conjureClient),
 		tagSearchService:    tagapi.NewTagSearchServiceClient(conjureClient),
 		workspaceRid:        workspaceRid,
-		usesOAuth:           config.UsesOAuth(),
 		oauthSessions:       newSessionStore(),
 		defaultSQLWorkspace: newTTLCache[string](catalogCacheTTL),
 		runCache:            newTTLCache[*runItem](runCacheTTL),
@@ -158,7 +157,6 @@ type Datasource struct {
 	tagSearchService  tagapi.TagSearchServiceClient
 
 	workspaceRid   *rids.WorkspaceRid
-	usesOAuth      bool
 	sqlService     sqlv1.SqlServiceClient
 	datasetService datasetsv1.DatasetServiceClient
 	runService     runv1.RunServiceClient
@@ -361,7 +359,7 @@ func (d *Datasource) CheckHealth(ctx context.Context, req *backend.CheckHealthRe
 		}
 		message += ". Workspace: " + name
 	}
-	if err := d.checkSQL(ctxWithTimeout, bearerToken); err != nil {
+	if err := d.checkSQL(ctxWithTimeout, config); err != nil {
 		// Compute queries still work, so a SQL problem is reported without failing the check.
 		return &backend.CheckHealthResult{Status: backend.HealthStatusOk, Message: message + ". SQL queries will fail: " + err.Error()}, nil
 	}
@@ -372,14 +370,14 @@ func (d *Datasource) CheckHealth(ctx context.Context, req *backend.CheckHealthRe
 }
 
 // checkSQL confirms that the SQL service accepts the API key and that SQL queries have a workspace.
-func (d *Datasource) checkSQL(ctx context.Context, token bearertoken.Token) error {
+func (d *Datasource) checkSQL(ctx context.Context, config *models.PluginSettings) error {
 	if d.sqlService == nil {
 		return errNoSQLService
 	}
-	if _, err := d.sqlService.GetSqlCatalog(withBearerToken(ctx, token), &sqlv1.GetSqlCatalogRequest{}); err != nil {
+	if _, err := d.sqlService.GetSqlCatalog(withBearerToken(ctx, bearertoken.Token(config.Secrets.AuthToken)), &sqlv1.GetSqlCatalogRequest{}); err != nil {
 		return errors.New(sqlErrorMessage(status.Convert(err)))
 	}
-	_, err := d.resolveSQLWorkspace(ctx, token)
+	_, err := d.resolveSQLWorkspace(ctx, config)
 	return err
 }
 
