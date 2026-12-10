@@ -825,7 +825,7 @@ describe('channel data type inference effect', () => {
           dataSourceRids: [LOG_DS_RID],
           searchText: 'long.temperature.channel',
         }),
-        { requestId: expect.stringMatching(/^nominal-channel-options-\d+$/) }
+        expect.objectContaining({ requestId: expect.stringMatching(/^nominal-channel-options-\d+$/) })
       );
     });
   });

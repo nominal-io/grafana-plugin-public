@@ -289,6 +289,7 @@ Signing in:
 - Sign-ins are held in the plugin's memory. Restarting Grafana or saving the data source settings signs every user out.
 - An API key saved before switching to OAuth is never sent.
 - Alert rules can't use a data source with Nominal sign-in. Use an API key data source for alerting.
+- Grafana Enterprise and Grafana Cloud can cache query results, shared between users. Queries on a data source with Nominal sign-in, and every lookup the query editor and variables make through the plugin, ask Grafana to skip that cache. Panels that use server-side expressions can't send that request, so keep query caching off for data sources with Nominal sign-in.
 
 ## API Testing
 
