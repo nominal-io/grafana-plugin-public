@@ -17,6 +17,7 @@ import { config, getTemplateSrv, getBackendSrv, type VariableInterpolation } fro
 import { lastValueFrom, of } from 'rxjs';
 
 const mockBackendQuery = jest.fn();
+const mockPostResource = jest.fn();
 
 jest.mock('@grafana/runtime', () => ({
   DataSourceWithBackend: class {
@@ -27,8 +28,16 @@ jest.mock('@grafana/runtime', () => ({
     query(request: unknown) {
       return mockBackendQuery(request);
     }
+    postResource(...args: unknown[]) {
+      return mockPostResource(...args);
+    }
   },
-  getDataSourceSrv: () => ({ getInstanceSettings: (ref: { uid: string }) => ({ uid: ref.uid }) }),
+  getDataSourceSrv: () => ({
+    getInstanceSettings: (ref: { uid: string }) => ({
+      uid: ref.uid,
+      jsonData: { authMode: ref.uid === 'sign-in-uid' ? 'oauth' : undefined },
+    }),
+  }),
   getTemplateSrv: jest.fn(),
   getBackendSrv: jest.fn(),
   config: { appSubUrl: '/grafana', bootData: { user: { authenticatedBy: 'password' } } },
@@ -168,7 +177,9 @@ describe('Explore click-to-filter', () => {
 describe('signed-out OAuth queries', () => {
   const assign = jest.spyOn(DataSource.prototype, 'navigate').mockImplementation(() => {});
   const signedOut: DataQueryResponse = { data: [], errors: [{ refId: 'A', status: 401, message: 'sign in to Nominal' }] };
-  const signInLink = '/grafana/api/datasources/uid/test-uid/resources/oauth/login?returnTo=%2Fd%2Fabc%3ForgId%3D1';
+  const signInLink = expect.stringMatching(
+    /^\/grafana\/api\/datasources\/uid\/test-uid\/resources\/oauth\/login\?returnTo=%2Fd%2Fabc%3ForgId%3D1&n=[0-9a-f-]+$/
+  );
 
   function query(app: string, response = signedOut): Promise<DataQueryResponse> {
     mockBackendQuery.mockReturnValue(of(response));
@@ -192,7 +203,12 @@ describe('signed-out OAuth queries', () => {
 
     expect(assign).toHaveBeenCalledTimes(1);
     expect(assign).toHaveBeenCalledWith(signInLink);
-    expect(response.data[0].meta.notices[0].link).toBe(signInLink);
+    expect(response.data[0].meta.notices[0].link).toEqual(signInLink);
+  });
+
+  it('makes every sign-in link unique', async () => {
+    const [first, second] = await Promise.all([query(CoreApp.Explore), query(CoreApp.Explore)]);
+    expect(first.data[0].meta.notices[0].link).not.toBe(second.data[0].meta.notices[0].link);
   });
 
   it('redirects again only after a query has succeeded in the tab', async () => {
@@ -210,7 +226,7 @@ describe('signed-out OAuth queries', () => {
     try {
       const response = await query(CoreApp.Dashboard);
       expect(assign).not.toHaveBeenCalled();
-      expect(response.data[0].meta.notices[0].link).toBe(signInLink);
+      expect(response.data[0].meta.notices[0].link).toEqual(signInLink);
     } finally {
       config.bootData.user.authenticatedBy = 'password';
     }
@@ -233,6 +249,65 @@ describe('signed-out OAuth queries', () => {
 
     expect(await query(CoreApp.Dashboard, failed)).toEqual(failed);
     expect(assign).not.toHaveBeenCalled();
+  });
+});
+
+describe("Grafana's query and resource cache", () => {
+  const noCache = { headers: { 'X-Cache-Skip': 'true' } };
+  const range = { from: dateTime(0), to: dateTime(10), raw: { from: '', to: '' } };
+  const newDataSource = (authMode?: string) =>
+    new DataSource({
+      uid: `cache-${authMode ?? 'api-key'}`,
+      jsonData: { authMode },
+    } as DataSourceInstanceSettings<NominalDataSourceOptions>);
+
+  it.each([
+    ['Nominal sign-in', 'oauth', true],
+    ['an API key', undefined, false],
+  ])('with %s, queries and resource calls skip the cache: %s', async (_name, authMode, skips) => {
+    const ds = newDataSource(authMode);
+    mockBackendQuery.mockReturnValue(of({ data: [] }));
+    mockBackendSrv.post.mockResolvedValue([]);
+    await lastValueFrom(
+      ds.query({ app: CoreApp.Dashboard, targets: [{ refId: 'A' }], range, requestId: 'R1' } as unknown as DataQueryRequest<any>)
+    );
+    await ds.metricFindQuery('datascopes(ri.scout.main.asset.1)');
+    expect(mockBackendQuery.mock.calls[0][0].skipQueryCache || false).toBe(skips);
+    expect(mockBackendSrv.post.mock.calls[0][2].headers).toEqual(skips ? noCache.headers : undefined);
+  });
+
+  // Grafana sends a mixed panel's scroll pages through the first query's instance.
+  it.each([
+    ['a sign-in query through an API key instance', undefined, ['sign-in-uid'], true],
+    ['API key queries through a sign-in instance', 'oauth', ['api-key-uid'], false],
+    ['API key and sign-in queries together', undefined, ['api-key-uid', 'sign-in-uid'], true],
+  ])('decides the cache skip per query: %s', async (_name, instanceAuthMode, uids, skips) => {
+    mockBackendQuery.mockReturnValue(of({ data: [] }));
+    const targets = uids.map((uid, i) => ({ refId: `${i}`, datasource: { type: 'nominal', uid } }));
+    await lastValueFrom(
+      newDataSource(instanceAuthMode).query({ app: CoreApp.Dashboard, targets, range, requestId: 'R1' } as unknown as DataQueryRequest<any>)
+    );
+    expect(mockBackendQuery.mock.calls[0][0].skipQueryCache || false).toBe(skips);
+  });
+
+  it('keeps skipping the cache for a data source once any instance of it used sign-in', async () => {
+    const settings = (authMode?: string) =>
+      ({ uid: 'cache-switch', jsonData: { authMode } }) as DataSourceInstanceSettings<NominalDataSourceOptions>;
+    new DataSource(settings('oauth'));
+    const older = new DataSource(settings());
+    mockBackendSrv.post.mockResolvedValue([]);
+    await older.metricFindQuery('datascopes(ri.scout.main.asset.1)');
+    expect(mockBackendSrv.post.mock.calls[0][2].headers).toEqual(noCache.headers);
+  });
+
+  it('asks Grafana not to cache the sign-in routes', async () => {
+    const ds = newDataSource('oauth');
+    mockPostResource.mockResolvedValue({ signedIn: true, authorizeUrl: 'https://nominal.test' });
+    await ds.refreshOAuthStatus();
+    await ds.startOAuthSignIn();
+    await ds.signOutOAuth();
+    expect(mockPostResource).toHaveBeenCalledTimes(3);
+    mockPostResource.mock.calls.forEach((call) => expect(call[2]).toEqual(noCache));
   });
 });
 
@@ -789,7 +864,8 @@ describe('metricFindQuery routing', () => {
     await ds.metricFindQuery('datascopes(ri.scout.main.asset.1)');
     expect(mockBackendSrv.post).toHaveBeenCalledWith(
       expect.stringContaining('/datascopes'),
-      expect.objectContaining({ assetRid: 'ri.scout.main.asset.1' })
+      expect.objectContaining({ assetRid: 'ri.scout.main.asset.1' }),
+      expect.anything()
     );
   });
 
@@ -852,7 +928,8 @@ describe('metricFindQuery template variable resolution', () => {
     await ds.metricFindQuery('datascopes(${asset})');
     expect(mockBackendSrv.post).toHaveBeenCalledWith(
       expect.stringContaining('/datascopes'),
-      expect.objectContaining({ assetRid: 'ri.scout.main.asset.resolved' })
+      expect.objectContaining({ assetRid: 'ri.scout.main.asset.resolved' }),
+      expect.anything()
     );
   });
 
@@ -1102,12 +1179,16 @@ describe('metricFindQuery run variables', () => {
     await expect(ds.metricFindQuery(`${fn}($run)`)).resolves.toEqual([
       { text: String(expected), value: String(expected) },
     ]);
-    expect(mockBackendSrv.post).toHaveBeenCalledWith(expect.stringContaining('/runs-by-rid'), { rids: [RUN_A, RUN_B] });
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      expect.stringContaining('/runs-by-rid'),
+      { rids: [RUN_A, RUN_B] },
+      expect.anything()
+    );
   });
 
   it('takes literal run RIDs', async () => {
     await ds.metricFindQuery(`runstart(${RUN_A}, ${RUN_B})`);
-    expect(mockBackendSrv.post).toHaveBeenCalledWith(expect.anything(), { rids: [RUN_A, RUN_B] });
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(expect.anything(), { rids: [RUN_A, RUN_B] }, expect.anything());
   });
 
   it.each([
