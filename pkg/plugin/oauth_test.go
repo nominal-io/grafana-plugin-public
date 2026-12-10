@@ -26,8 +26,8 @@ import (
 )
 
 // grafanaIDToken builds the unsigned part of the ID token Grafana forwards as X-Grafana-Id.
-func grafanaIDToken(aud, identifier string) string {
-	claims, _ := json.Marshal(map[string]string{"aud": aud, "identifier": identifier, "sub": "user:1"})
+func grafanaIDToken(login, identifier string) string {
+	claims, _ := json.Marshal(map[string]string{"aud": "org:1", "identifier": identifier, "username": login, "sub": "user:" + identifier})
 	return "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
 }
 
@@ -37,9 +37,16 @@ func nominalToken(user string, n int) string {
 	return "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
 }
 
-func oauthTestContext(identifier string) context.Context {
-	ctx := withGrafanaUser(context.Background(), grafanaIDToken("org:1", identifier))
-	return sdkconfig.WithGrafanaConfig(ctx, sdkconfig.NewGrafanaCfg(map[string]string{sdkconfig.AppURL: "http://localhost:3000/"}))
+func grafanaPluginContext(orgID int64, login string) backend.PluginContext {
+	return backend.PluginContext{OrgID: orgID, User: &backend.User{Login: login}}
+}
+
+func grafanaConfigContext() context.Context {
+	return sdkconfig.WithGrafanaConfig(context.Background(), sdkconfig.NewGrafanaCfg(map[string]string{sdkconfig.AppURL: "http://localhost:3000/"}))
+}
+
+func oauthTestContext(login string) context.Context {
+	return withGrafanaUser(grafanaConfigContext(), grafanaPluginContext(1, login), grafanaIDToken(login, "uid-"+login))
 }
 
 // fakeNominalAuth serves /oauth/v1/token, answering each grant with respond.
@@ -371,17 +378,25 @@ func TestOAuthModeNeverSendsASavedAPIKey(t *testing.T) {
 	}
 }
 
-func TestOAuthQueryWithoutGrafanaUserIsForbidden(t *testing.T) {
+func TestOAuthQueryWithoutGrafanaLoginIsForbidden(t *testing.T) {
 	ds := newOAuthTestDatasource("oauth-no-user", "https://unused.test", http.DefaultClient)
-	resp, err := ds.QueryData(context.Background(), &backend.QueryDataRequest{
-		PluginContext: backend.PluginContext{DataSourceInstanceSettings: &ds.settings},
-		Queries:       []backend.DataQuery{{RefID: "A"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := resp.Responses["A"]; got.Status != backend.StatusForbidden || !strings.Contains(got.Error.Error(), "Grafana login") {
-		t.Fatalf("expected a Grafana login error, got %d %v", got.Status, got.Error)
+	// Even if a session existed under an empty login and the identifier these requests send, an anonymous viewer
+	// must not reach it.
+	ds.oauthSessions.putSession("1\x00\x000", &oauthSession{accessToken: "t1", expiry: time.Now().Add(time.Hour)})
+	for name, user := range map[string]*backend.User{"no user": nil, "anonymous viewer": {Login: ""}} {
+		t.Run(name, func(t *testing.T) {
+			resp, err := ds.QueryData(context.Background(), &backend.QueryDataRequest{
+				PluginContext: backend.PluginContext{OrgID: 1, User: user, DataSourceInstanceSettings: &ds.settings},
+				Headers:       map[string]string{backend.GrafanaUserSignInTokenHeaderName: grafanaIDToken("", "0")},
+				Queries:       []backend.DataQuery{{RefID: "A"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.Responses["A"]; got.Status != backend.StatusForbidden || !strings.Contains(got.Error.Error(), "Grafana login") {
+				t.Fatalf("expected a Grafana login error, got %d %v", got.Status, got.Error)
+			}
+		})
 	}
 }
 
@@ -406,7 +421,7 @@ func TestOAuthQueryWithoutSignInIsUnauthorized(t *testing.T) {
 func TestOAuthSessionsAreScopedToTheGrafanaOrg(t *testing.T) {
 	ds := newOAuthTestDatasource("oauth-orgs", "https://unused.test", http.DefaultClient)
 	org1 := oauthTestContext("alice")
-	org2 := withGrafanaUser(context.Background(), grafanaIDToken("org:2", "alice"))
+	org2 := withGrafanaUser(context.Background(), grafanaPluginContext(2, "alice"), grafanaIDToken("alice", "uid-alice"))
 	ds.oauthSessions.putSession(oauthUser(org1), &oauthSession{accessToken: "t1", expiry: time.Now().Add(time.Hour)})
 
 	config, err := models.LoadPluginSettings(ds.settings)
@@ -496,27 +511,22 @@ func TestOAuthOriginIsTheNominalAPIOrigin(t *testing.T) {
 	}
 }
 
-func TestOAuthSessionsAreNotInheritedByARecreatedUser(t *testing.T) {
-	ds := newOAuthTestDatasource("oauth-recreated", "https://unused.test", http.DefaultClient)
-	// A recreated user keeps the login, email and numeric ID but gets a new UID.
-	ds.oauthSessions.putSession(oauthUser(oauthTestContext("alice-uid")), &oauthSession{accessToken: "t1", expiry: time.Now().Add(time.Hour)})
-
-	config, err := models.LoadPluginSettings(ds.settings)
-	if err != nil {
-		t.Fatal(err)
+func TestOAuthSessionsAreKeyedOnTheGrafanaLogin(t *testing.T) {
+	auth := &fakeNominalAuth{respond: func(url.Values) (int, string) {
+		return http.StatusOK, `{"access_token":"alice-nominal-token","expires_in":3600}`
+	}}
+	srv := auth.start(t)
+	ds := newOAuthTestDatasource("oauth-login-key", srv.URL, srv.Client())
+	alice := grafanaPluginContext(1, "alice")
+	call := func(pCtx backend.PluginContext, idToken string, req *backend.CallResourceRequest) *backend.CallResourceResponse {
+		req.PluginContext = pCtx
+		if idToken != "" {
+			req.Headers = map[string][]string{backend.GrafanaUserSignInTokenHeaderName: {idToken}}
+		}
+		return callResourceWithContext(t, grafanaConfigContext(), ds, req)
 	}
-	if err := ds.applyOAuthCredential(oauthTestContext("recreated-alice-uid"), config); err != errSignInRequired {
-		t.Fatalf("a recreated user must not get alice's token, got %v", err)
-	}
-}
-
-func TestOAuthUserComesFromTheForwardedIDToken(t *testing.T) {
-	ds := newOAuthTestDatasource("oauth-id-token", "https://unused.test", http.DefaultClient)
-	ds.oauthSessions.putSession(oauthUser(oauthTestContext("alice")), &oauthSession{accessToken: "t1", expiry: time.Now().Add(time.Hour)})
-	status := func(idToken string) bool {
-		resp := callResourceWithContext(t, context.Background(), ds, &backend.CallResourceRequest{
-			Path: "oauth/status", Method: http.MethodPost, Headers: map[string][]string{backend.GrafanaUserSignInTokenHeaderName: {idToken}},
-		})
+	signedIn := func(pCtx backend.PluginContext, idToken string) bool {
+		resp := call(pCtx, idToken, &backend.CallResourceRequest{Path: "oauth/status", Method: http.MethodPost})
 		var body struct {
 			SignedIn bool `json:"signedIn"`
 		}
@@ -526,13 +536,81 @@ func TestOAuthUserComesFromTheForwardedIDToken(t *testing.T) {
 		return body.SignedIn
 	}
 
-	if !status(grafanaIDToken("org:1", "alice")) {
-		t.Fatal("alice's forwarded ID token should find her sign-in")
-	}
-	for _, idToken := range []string{"", "not-a-jwt", grafanaIDToken("org:1", "")} {
-		if status(idToken) {
-			t.Fatalf("ID token %q must not identify alice", idToken)
+	signIn := func(pCtx backend.PluginContext, idToken string) {
+		resp := call(pCtx, idToken, &backend.CallResourceRequest{Path: "oauth/start", Method: http.MethodPost})
+		var start struct {
+			AuthorizeURL string `json:"authorizeUrl"`
 		}
+		if err := json.Unmarshal(resp.Body, &start); err != nil {
+			t.Fatal(err)
+		}
+		authorizeURL, err := url.Parse(start.AuthorizeURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp = call(pCtx, idToken, &backend.CallResourceRequest{
+			Path: "oauth/callback", Method: http.MethodGet, URL: "oauth/callback?" + url.Values{"code": {"c"}, "state": {authorizeURL.Query().Get("state")}}.Encode(),
+		})
+		if resp.Status != http.StatusOK {
+			t.Fatalf("callback returned %d: %s", resp.Status, resp.Body)
+		}
+	}
+	aliceToken := grafanaIDToken("alice", "1")
+	signIn(alice, aliceToken)
+
+	for _, tc := range []struct {
+		name     string
+		pCtx     backend.PluginContext
+		idToken  string
+		signedIn bool
+	}{
+		{"alice", alice, aliceToken, true},
+		{"alice without an ID token", alice, "", false},
+		{"a new user who took over alice's login", alice, grafanaIDToken("alice", "7"), false},
+		{"another user sending alice's ID token", grafanaPluginContext(1, "mallory"), aliceToken, false},
+		{"alice in another org", grafanaPluginContext(2, "alice"), aliceToken, false},
+		{"anonymous viewer", grafanaPluginContext(1, ""), grafanaIDToken("", "0"), false},
+		{"no Grafana user", backend.PluginContext{OrgID: 1}, aliceToken, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := signedIn(tc.pCtx, tc.idToken); got != tc.signedIn {
+				t.Fatalf("signedIn = %v, want %v", got, tc.signedIn)
+			}
+		})
+	}
+
+	for name, req := range map[string]struct {
+		pCtx    backend.PluginContext
+		idToken string
+	}{
+		"an anonymous viewer":     {grafanaPluginContext(1, ""), grafanaIDToken("", "0")},
+		"a user with no ID token": {alice, ""},
+	} {
+		resp := call(req.pCtx, req.idToken, &backend.CallResourceRequest{Path: "oauth/start", Method: http.MethodPost})
+		if resp.Status != http.StatusForbidden {
+			t.Fatalf("%s starting sign-in got %d: %s", name, resp.Status, resp.Body)
+		}
+	}
+
+	// Alert queries never use a sign-in, even with the ID token of a signed-in user.
+	for _, pCtx := range []backend.PluginContext{grafanaPluginContext(1, "grafana_scheduler"), alice} {
+		pCtx.DataSourceInstanceSettings = &ds.settings
+		resp, err := ds.QueryData(context.Background(), &backend.QueryDataRequest{
+			PluginContext: pCtx,
+			Headers:       map[string]string{backend.FromAlertHeaderName: "true", backend.GrafanaUserSignInTokenHeaderName: aliceToken},
+			Queries:       []backend.DataQuery{{RefID: "A"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.Responses["A"]; got.Status != backend.StatusBadRequest || !strings.Contains(got.Error.Error(), "Alert rules") || got.ErrorSource != backend.ErrorSourceDownstream {
+			t.Fatalf("an alert query as %q got %d %v (%s)", pCtx.User.Login, got.Status, got.Error, got.ErrorSource)
+		}
+	}
+
+	call(alice, aliceToken, &backend.CallResourceRequest{Path: "oauth/logout", Method: http.MethodPost})
+	if signedIn(alice, aliceToken) {
+		t.Fatal("alice should be signed out after logout")
 	}
 }
 
