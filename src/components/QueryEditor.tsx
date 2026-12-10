@@ -385,9 +385,6 @@ const FIELD_API = {
   splitByTags: QUERY_TYPE_COMPUTE,
   logSearch: QUERY_TYPE_COMPUTE,
   logSearchMode: QUERY_TYPE_COMPUTE,
-  templateVariables: QUERY_TYPE_COMPUTE,
-  queryText: QUERY_TYPE_COMPUTE,
-  constant: QUERY_TYPE_COMPUTE,
   rawSql: QUERY_TYPE_SQL,
   format: QUERY_TYPE_SQL,
 } satisfies Record<
@@ -400,7 +397,7 @@ const ownedBy = (api: QueryAPI) => (key: string) => FIELD_API[key as keyof typeo
 // Fields a saved query can hold that the editor drops on the next edit: ones NominalQuery no longer has, and
 // templateSources, which a query copied from a panel carries. It names the panel's variables for the RIDs as
 // copied, so it is wrong once a RID field changes.
-const DISCARDED_FIELDS = ['assetInputMethod', 'buckets', 'templateSources'];
+const DISCARDED_FIELDS = ['assetInputMethod', 'buckets', 'constant', 'queryText', 'templateSources', 'templateVariables'];
 const isDiscarded = (key: string) => DISCARDED_FIELDS.includes(key);
 
 // A field whose value is undefined was already removed, so it is not moved or restored.

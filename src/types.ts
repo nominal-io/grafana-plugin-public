@@ -49,13 +49,6 @@ export interface NominalQuery extends DataQuery {
   eventTypes?: string[];
   eventLabels?: string[];
   assetRids?: string[];
-
-  // Template variables support
-  templateVariables?: Record<string, any>;
-
-  // Legacy support
-  queryText?: string;
-  constant?: number;
 }
 
 export const isDatasetQuery = (q?: Partial<NominalQuery>) => Boolean(q?.datasetRid?.trim());
@@ -135,24 +128,6 @@ WHERE dataset_rid = '<dataset-rid>'
 ORDER BY ts DESC
 LIMIT 500`;
 
-export interface DataPoint {
-  Time: number;
-  Value: number;
-}
-
-export interface DataSourceResponse {
-  datapoints: DataPoint[];
-}
-
-/**
- * Nominal timestamp with nanosecond precision
- */
-export interface NominalTimestamp {
-  seconds: number;
-  nanos: number;
-  picos?: number | null;
-}
-
 /**
  * These are options configured for each DataSource instance
  */
@@ -171,11 +146,6 @@ export interface NominalSecureJsonData {
   apiKey?: string;
   oauthClientSecret?: string;
 }
-
-// Legacy type aliases for backward compatibility
-export type MyQuery = NominalQuery;
-export type MyDataSourceOptions = NominalDataSourceOptions;
-export type MySecureJsonData = NominalSecureJsonData;
 
 export type VariableQueryMode = 'catalog' | 'sql';
 

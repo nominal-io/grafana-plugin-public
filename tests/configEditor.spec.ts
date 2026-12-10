@@ -1,5 +1,5 @@
 import { test, expect } from '@grafana/plugin-e2e';
-import { MyDataSourceOptions, MySecureJsonData } from '../src/types';
+import { NominalDataSourceOptions, NominalSecureJsonData } from '../src/types';
 
 async function dismissWhatsNewModal(page: any) {
   const dialog = page.getByRole('dialog', { name: /what's new in grafana/i });
@@ -40,7 +40,7 @@ test('"Save & test" should fail when configuration has invalid API key', async (
   request,
   page,
 }) => {
-  const ds = await readProvisionedDataSource<MyDataSourceOptions, MySecureJsonData>({ fileName: 'datasources.yml' });
+  const ds = await readProvisionedDataSource<NominalDataSourceOptions, NominalSecureJsonData>({ fileName: 'datasources.yml' });
   const configPage = await createDataSourceConfigPage({ type: ds.type });
   await page.getByLabel('Base URL').fill(ds.jsonData.baseUrl ?? 'https://api.gov.nominal.io');
   await page.keyboard.press('Tab');
@@ -63,7 +63,7 @@ test('"Save & test" should fail when configuration is missing API key', async ({
   request,
   page,
 }) => {
-  const ds = await readProvisionedDataSource<MyDataSourceOptions, MySecureJsonData>({ fileName: 'datasources.yml' });
+  const ds = await readProvisionedDataSource<NominalDataSourceOptions, NominalSecureJsonData>({ fileName: 'datasources.yml' });
   const configPage = await createDataSourceConfigPage({ type: ds.type });
   await page.getByLabel('Base URL').fill(ds.jsonData.baseUrl ?? 'https://api.gov.nominal.io');
   await page.keyboard.press('Tab');
