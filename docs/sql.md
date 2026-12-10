@@ -165,9 +165,6 @@ Limits:
   held back there do not show.
 - In Explore, changing the log order does not run the query again. Change the
   `ORDER BY` to match and run it.
-- In Explore on Grafana 12.3 and later, when another data source in the pane
-  fails on a scroll page, Explore asks for no further page, so scrolling ends
-  there.
 - In a dashboard, the filter buttons in the Logs panel's log details have no
   effect on SQL queries.
 - In a dashboard Logs panel that mixes data sources, Grafana sends every scroll

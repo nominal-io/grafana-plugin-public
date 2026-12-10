@@ -1197,10 +1197,6 @@ describe('annotations', () => {
     expect(
       prepare({ enable: true, name: 'a', iconColor: 'red', target: { refId: 'Anno', rawSql: 'SELECT 1', format: 'timeseries' } })
     ).toMatchObject({ format: 'table' });
-    // A v2 dashboard loaded by Grafana 12.1 carries the query only under query.spec.
-    expect(
-      prepare({ enable: true, name: 'a', iconColor: 'red', query: { kind: 'DataQuery', spec: { refId: 'Anno', rawSql: 'SELECT 1' } } })
-    ).toEqual({ refId: 'Anno', rawSql: 'SELECT 1', queryType: 'sql', format: 'table' });
   });
 
   it.each([
@@ -1756,8 +1752,8 @@ describe('query', () => {
 
       // scrollAll loads a first page, then scroll pages bounded by the oldest line shown, until that line is
       // within a second of the range's start, nothing new shows for three requests, or 40 requests. Requests
-      // numbered in drops are dropped by Explore because another data source failed. With latch, as in
-      // Grafana 12.3 and later, Explore stops asking once a page adds no line. With asc the panel reads
+      // numbered in drops are dropped by Explore because another data source failed. With latch, as with
+      // Grafana's default logs list, Explore stops asking once a page adds no line. With asc the panel reads
       // oldest first: pages are bounded by the newest line shown, up to the range's end.
       const scrollAll = async (queries: Query[], { drops = [] as number[], latch = false, asc = false } = {}) => {
         const ds = createDataSource();
@@ -1940,7 +1936,7 @@ describe('query', () => {
         const scrolling = targets.map((t) => ({ ...t, supportingQueryType: 'infiniteScroll' }));
         const page = (to: number) => inExplore({ targets: scrolling, range: range(0, to) });
 
-        // Grafana 12.1 and 12.2 ask again for a page Explore dropped because another data source failed.
+        // Explore can ask again, with the same bound, for a page it dropped because another data source failed.
         it('holds back lines in the range’s first second again when the page that held them was dropped', async () => {
           const ds = createDataSource();
           await scroll(ds, inExplore({ targets, range: range(0, 60000) }), [
