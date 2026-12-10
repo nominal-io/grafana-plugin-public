@@ -192,9 +192,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --prefer-offline
 
-      # Typechecks the plugin against this version's @grafana packages, so the
-      # job fails only when an API the plugin uses changed.
-      - name: Typecheck against this Grafana version
+      # Typechecks and unit tests the plugin against this version's @grafana
+      # packages, so the job fails only when an API the plugin uses changed.
+      # Grafana below 13.2 ships React 18, so those versions test under it.
+      - name: Typecheck and test against this Grafana version
         env:
           VERSION: ${{ matrix.version }}
         run: |
@@ -206,7 +207,12 @@ jobs:
               exit 1
             fi
           done
+          if [ "$(printf '%s\n' "$VERSION" 13.2.0 | sort -V | head -1)" != 13.2.0 ]; then
+            pnpm add --save-exact react@18.3.1 react-dom@18.3.1
+            pnpm add -D @types/react@^18.3.0 @types/react-dom@^18.3.0
+          fi
           pnpm run typecheck
+          pnpm run test:ci
 
   playwright-tests:
     needs: [resolve-versions, build]
