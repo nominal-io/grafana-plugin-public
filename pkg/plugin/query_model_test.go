@@ -566,7 +566,9 @@ func TestNormalizeTagFilters(t *testing.T) {
 		rows     []TagFilter
 		search   string
 		mode     string
+		split    []string
 		wantRows []TagFilter
+		wantKeys []string
 		wantErr  string
 	}{
 		{name: "no rows", dataType: ChannelDataTypeNumeric, rows: nil, wantRows: []TagFilter{}},
@@ -581,6 +583,9 @@ func TestNormalizeTagFilters(t *testing.T) {
 		{name: "regex on numeric", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=~", []string{"a.*"}}}, wantErr: "Tag filter `site` uses `=~`, which only log queries support. Use `=` with several values instead."},
 		{name: "dollar sign in value", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}, wantRows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}},
 		{name: "unresolved variable in key", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"${key}", "=", []string{"a"}}}, wantErr: "Tag key `${key}` has no value."},
+		{name: "unresolved variable in split key", dataType: ChannelDataTypeString, split: []string{"site", "$key"}, wantErr: "No variable named `$key`."},
+		{name: "blank split keys dropped", dataType: ChannelDataTypeNumeric, split: []string{"", " ", "site"}, wantRows: []TagFilter{}, wantKeys: []string{"site"}},
+		{name: "log ignores split keys", dataType: ChannelDataTypeLog, split: []string{"$key"}, wantRows: []TagFilter{}, wantKeys: []string{"$key"}},
 		{name: "log accepts every operator", dataType: ChannelDataTypeLog, rows: []TagFilter{{"a", "=", []string{"x", "y"}}, {"b", "!=", []string{"x"}}, {"c", "=~", []string{"a.*"}}, {"d", "!~", []string{"a.*"}}}, wantRows: []TagFilter{{"a", "=", []string{"x", "y"}}, {"b", "!=", []string{"x"}}, {"c", "=~", []string{"a.*"}}, {"d", "!~", []string{"a.*"}}}},
 		{name: "log regex that does not compile", dataType: ChannelDataTypeLog, rows: []TagFilter{{"site", "=~", []string{"a("}}}, wantErr: "Tag filter `site` regex does not compile: error parsing regexp"},
 		{name: "regex rows without values dropped", dataType: ChannelDataTypeLog, rows: []TagFilter{{"a", "=~", nil}, {"b", "!~", nil}}, wantRows: []TagFilter{}},
@@ -593,7 +598,7 @@ func TestNormalizeTagFilters(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			qm := NominalQueryModel{ChannelDataType: tt.dataType, TagFilters: tt.rows, LogSearch: tt.search, LogSearchMode: tt.mode}
+			qm := NominalQueryModel{ChannelDataType: tt.dataType, TagFilters: tt.rows, LogSearch: tt.search, LogSearchMode: tt.mode, SplitByTags: tt.split}
 			err := normalizeTagFilters(&qm)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -606,6 +611,9 @@ func TestNormalizeTagFilters(t *testing.T) {
 			}
 			if !reflect.DeepEqual(qm.TagFilters, tt.wantRows) {
 				t.Errorf("TagFilters = %v, want %v", qm.TagFilters, tt.wantRows)
+			}
+			if !reflect.DeepEqual(qm.SplitByTags, tt.wantKeys) {
+				t.Errorf("SplitByTags = %v, want %v", qm.SplitByTags, tt.wantKeys)
 			}
 		})
 	}

@@ -374,7 +374,7 @@ func TestContradictoryTagFiltersAreNoDataWithoutARequest(t *testing.T) {
 			}
 			a := resp.Responses["A"].Frames[0]
 			if tt.wantEmpty {
-				if want := noMatchNotice(filtered); sent != 1 || len(a.Fields) != 0 || len(a.Meta.Notices) != 1 || a.Meta.Notices[0] != want {
+				if want, _ := noMatchNotice(filtered); sent != 1 || len(a.Fields) != 0 || len(a.Meta.Notices) != 1 || a.Meta.Notices[0] != want {
 					t.Errorf("sent %d, fields %d, notices %+v, want 1 sent, no fields, [%+v]", sent, len(a.Fields), a.Meta, want)
 				}
 			} else if sent != 2 {
@@ -639,8 +639,8 @@ func TestMixedTypeTemplateVariableWithExplicitAggregations(t *testing.T) {
 	if kind := seriesKind(t, numericSeries.Input); kind != "numeric" {
 		t.Errorf("expected numeric series, got kind %q", kind)
 	}
-	if !isArrowFormat(numericSeries.OutputFormat, computeapi.OutputFormat_ARROW_V3) {
-		t.Errorf("expected numeric request with ARROW_V3 output format, got %v", numericSeries.OutputFormat)
+	if !isArrowFormat(numericSeries.OutputFormat, computeapi.OutputFormat_ARROW_V4) {
+		t.Errorf("expected numeric request with ARROW_V4 output format, got %v", numericSeries.OutputFormat)
 	}
 
 	// The string query (state) gets an enum request in Arrow format.
@@ -1326,7 +1326,7 @@ func TestBatchQueryStopsChunkingAfterCancel(t *testing.T) {
 
 func TestPanicInOneResultTransformAffectsOnlyItsQuery(t *testing.T) {
 	realDecode := decodeArrowBucketedNumeric
-	decodeArrowBucketedNumeric = func(computeapi.ArrowPlot, []aggColumnSpec) ([]AggregationSeries, error) {
+	decodeArrowBucketedNumeric = func(computeapi.ArrowPlot, []aggColumnSpec, int) ([]seriesGroup, int, error) {
 		panic("arrow decode exploded")
 	}
 	t.Cleanup(func() { decodeArrowBucketedNumeric = realDecode })

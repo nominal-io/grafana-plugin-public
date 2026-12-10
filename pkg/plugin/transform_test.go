@@ -2,6 +2,9 @@ package plugin
 
 import (
 	"bytes"
+	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -122,6 +125,15 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 			wantValues: []string{"run", "run"},
 		},
 		{
+			name: "single-sample bucket at its sample's time",
+			body: createTestArrowBucketedEnum([]enumRow{
+				{ts: 10, first: 3, hist: []enumCount{{"idle", 1}}},
+				{ts: 20, first: 11, hist: []enumCount{{"run", 2}}},
+			}),
+			wantTimes:  []int64{3, 20},
+			wantValues: []string{"idle", "run"},
+		},
+		{
 			name:       "several record batches",
 			body:       createTestArrowBucketedEnum([]enumRow{row(10, enumCount{"a", 1})}, []enumRow{row(20, enumCount{"b", 1})}),
 			wantTimes:  []int64{10, 20},
@@ -136,12 +148,12 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 		{
 			name:    "missing histogram column",
 			body:    createTestArrowBucketedNumeric([]int64{10}, []float64{1}, nil),
-			wantErr: "missing end_bucket_timestamp, histogram or last_value",
+			wantErr: "missing end_bucket_timestamp, histogram, last_value or first_timestamp",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			times, values, err := extractArrowBucketedEnum(computeapi.ArrowPlot{ArrowBinary: tt.body})
+			result, _, err := decodeArrowGroups(tt.body, newEnumDecoder, 0)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
@@ -152,11 +164,11 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 				t.Fatal(err)
 			}
 			gotTimes := []int64{}
-			for _, tm := range times {
+			for _, tm := range result[0].TimePoints {
 				gotTimes = append(gotTimes, tm.UnixNano())
 			}
-			if !slices.Equal(gotTimes, tt.wantTimes) || !slices.Equal(values, tt.wantValues) {
-				t.Errorf("got %v %v, want %v %v", gotTimes, values, tt.wantTimes, tt.wantValues)
+			if !slices.Equal(gotTimes, tt.wantTimes) || !slices.Equal(result[0].StringValues, tt.wantValues) {
+				t.Errorf("got %v %v, want %v %v", gotTimes, result[0].StringValues, tt.wantTimes, tt.wantValues)
 			}
 		})
 	}
@@ -211,10 +223,10 @@ func TestTransformArrowBucketedNumericResponse(t *testing.T) {
 	if result.IsEnum {
 		t.Error("expected IsEnum=false for Arrow bucketed numeric")
 	}
-	if len(result.AggSeries) != 1 {
-		t.Fatalf("expected 1 AggSeries, got %d", len(result.AggSeries))
+	if len(result.Groups[0].AggSeries) != 1 {
+		t.Fatalf("expected 1 AggSeries, got %d", len(result.Groups[0].AggSeries))
 	}
-	series := result.AggSeries[0]
+	series := result.Groups[0].AggSeries[0]
 	if series.Name != "mean" {
 		t.Errorf("AggSeries[0].Name = %q, want %q", series.Name, "mean")
 	}
@@ -249,8 +261,8 @@ func TestTransformArrowMultiAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(result.AggSeries) != 3 {
-		t.Fatalf("expected 3 AggSeries, got %d", len(result.AggSeries))
+	if len(result.Groups[0].AggSeries) != 3 {
+		t.Fatalf("expected 3 AggSeries, got %d", len(result.Groups[0].AggSeries))
 	}
 
 	expected := []struct {
@@ -263,7 +275,7 @@ func TestTransformArrowMultiAggregation(t *testing.T) {
 		{"max", 2.0, 4.0},
 	}
 	for i, exp := range expected {
-		s := result.AggSeries[i]
+		s := result.Groups[0].AggSeries[i]
 		if s.Name != exp.name {
 			t.Errorf("AggSeries[%d].Name = %q, want %q", i, s.Name, exp.name)
 		}
@@ -299,12 +311,12 @@ func TestTransformArrowFirstLastPoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(result.AggSeries) != 2 {
-		t.Fatalf("expected 2 AggSeries, got %d", len(result.AggSeries))
+	if len(result.Groups[0].AggSeries) != 2 {
+		t.Fatalf("expected 2 AggSeries, got %d", len(result.Groups[0].AggSeries))
 	}
 
 	// FIRST_POINT series
-	first := result.AggSeries[0]
+	first := result.Groups[0].AggSeries[0]
 	if first.Name != "first" {
 		t.Errorf("AggSeries[0].Name = %q, want %q", first.Name, "first")
 	}
@@ -320,7 +332,7 @@ func TestTransformArrowFirstLastPoint(t *testing.T) {
 	}
 
 	// LAST_POINT series
-	last := result.AggSeries[1]
+	last := result.Groups[0].AggSeries[1]
 	if last.Name != "last" {
 		t.Errorf("AggSeries[1].Name = %q, want %q", last.Name, "last")
 	}
@@ -404,12 +416,12 @@ func TestTransformArrowMixedAggWithFirstPoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(result.AggSeries) != 2 {
-		t.Fatalf("expected 2 AggSeries, got %d", len(result.AggSeries))
+	if len(result.Groups[0].AggSeries) != 2 {
+		t.Fatalf("expected 2 AggSeries, got %d", len(result.Groups[0].AggSeries))
 	}
 
 	// MEAN uses shared end_bucket_timestamp
-	meanSeries := result.AggSeries[0]
+	meanSeries := result.Groups[0].AggSeries[0]
 	if meanSeries.Name != "mean" {
 		t.Errorf("AggSeries[0].Name = %q, want %q", meanSeries.Name, "mean")
 	}
@@ -418,7 +430,7 @@ func TestTransformArrowMixedAggWithFirstPoint(t *testing.T) {
 	}
 
 	// FIRST_POINT uses its own first_timestamp
-	firstSeries := result.AggSeries[1]
+	firstSeries := result.Groups[0].AggSeries[1]
 	if firstSeries.Name != "first" {
 		t.Errorf("AggSeries[1].Name = %q, want %q", firstSeries.Name, "first")
 	}
@@ -655,18 +667,6 @@ func TestFieldConfigForNumeric(t *testing.T) {
 	}
 }
 
-func TestFieldConfigForEnum(t *testing.T) {
-	// Enum frames never carry a unit, regardless of what ChannelUnit holds.
-	qm := &NominalQueryModel{Channel: "engine_state", ChannelUnit: "Cel"}
-	got := fieldConfigForEnum(qm)
-	if got.Unit != "" {
-		t.Errorf("fieldConfigForEnum must not set Unit, got %q", got.Unit)
-	}
-	if got.DisplayNameFromDS != "engine_state" {
-		t.Errorf("DisplayNameFromDS = %q, want %q", got.DisplayNameFromDS, "engine_state")
-	}
-}
-
 func TestErrorMessageFormatPreservation(t *testing.T) {
 	ds := withCatalog(&Datasource{})
 
@@ -804,7 +804,7 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 		if resp.Error != nil || len(resp.Frames) != 1 || len(resp.Frames[0].Fields) != 0 {
 			t.Fatalf("want one fieldless frame, got %+v", resp)
 		}
-		if want := noMatchNotice(qm); len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
+		if want, _ := noMatchNotice(qm); len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
 			t.Errorf("notices = %+v, want %+v", resp.Frames[0].Meta.Notices, want)
 		}
 	})
@@ -827,13 +827,13 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 	})
 }
 
-// Grafana's state timeline shows "No data" only for a response with no frames. Tag filters that
-// match nothing are the exception: their warning needs a frame to ride on.
+// Grafana's state timeline shows "No data" only for a response with no frames. Tag filters or split
+// keys that match nothing are the exception: their warning needs a frame to ride on.
 func TestEmptyComputeResultsReturnNoFrames(t *testing.T) {
 	arrowNumeric := func(arrow []byte) computeapi.ComputeWithUnitsResult {
-		return computeapi.ComputeWithUnitsResult{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
-			computeapi.NewComputeNodeResponseFromArrowNumeric(computeapi.ArrowPlot{ArrowBinary: arrow}))}
+		return arrowResult(computeapi.NewComputeNodeResponseFromArrowNumeric(computeapi.ArrowPlot{ArrowBinary: arrow}))
 	}
+	split := []string{"vehicle"}
 	tests := []struct {
 		name     string
 		result   computeapi.ComputeWithUnitsResult
@@ -846,10 +846,14 @@ func TestEmptyComputeResultsReturnNoFrames(t *testing.T) {
 			NominalQueryModel{Aggregations: []string{AggMin, AggMax}, ExplicitAggregations: true}, false},
 		{"lttb with no points", arrowNumeric(createTestArrowRawNumeric([]int64{}, []float64{})), NominalQueryModel{Aggregations: []string{AggLTTB}}, false},
 		{"bucketed enum with no rows", createMockEnumComputeResult(), NominalQueryModel{ChannelDataType: "string"}, false},
-		{"nil enum point", computeapi.ComputeWithUnitsResult{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
-			computeapi.NewComputeNodeResponseFromEnumPoint(nil))}, NominalQueryModel{ChannelDataType: "string"}, false},
+		{"nil enum point", arrowResult(computeapi.NewComputeNodeResponseFromEnumPoint(nil)), NominalQueryModel{ChannelDataType: "string"}, false},
 		{"mean with no buckets and tag filters", createMockArrowComputeResult([]float64{}), NominalQueryModel{Aggregations: []string{AggMean}}, true},
 		{"enum with no rows and tag filters", createMockEnumComputeResult(), NominalQueryModel{ChannelDataType: "string"}, true},
+		{"split without groups", arrowResult(groupedArm()), NominalQueryModel{Aggregations: []string{AggMean}, SplitByTags: split}, false},
+		{"split where every group is empty", arrowResult(groupedArm(
+			lttbGroup(map[string]string{"vehicle": "a"}, []int64{}, []float64{}),
+			lttbGroup(map[string]string{"vehicle": "b"}, []int64{}, []float64{}),
+		)), NominalQueryModel{Aggregations: []string{AggLTTB}, SplitByTags: split}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -861,7 +865,8 @@ func TestEmptyComputeResultsReturnNoFrames(t *testing.T) {
 			if resp.Error != nil {
 				t.Fatalf("unexpected error: %v", resp.Error)
 			}
-			if !tt.filtered {
+			want, noMatch := noMatchNotice(tt.qm)
+			if !noMatch {
 				if len(resp.Frames) != 0 {
 					t.Fatalf("got %d frames, want none", len(resp.Frames))
 				}
@@ -870,9 +875,493 @@ func TestEmptyComputeResultsReturnNoFrames(t *testing.T) {
 			if len(resp.Frames) != 1 || resp.Frames[0].Name != "speed" || len(resp.Frames[0].Fields) != 0 {
 				t.Fatalf("want one fieldless speed frame, got %v", resp.Frames)
 			}
-			if want := noMatchNotice(tt.qm); len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
+			if len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
 				t.Errorf("notices = %+v, want [%+v]", resp.Frames[0].Meta.Notices, want)
 			}
 		})
+	}
+}
+
+func TestNoMatchNoticeText(t *testing.T) {
+	filters := []TagFilter{{Key: "vehicle", Operator: "=", Values: []string{"a"}}}
+	split := []string{"site", "unit"}
+	for _, tc := range []struct {
+		qm   NominalQueryModel
+		want string
+	}{
+		{
+			NominalQueryModel{Channel: "speed", DatasetRid: "ri.catalog.main.dataset.abc", SplitByTags: split},
+			`No data for channel "speed" with split by site, unit. Check the split keys and the time range.`,
+		},
+		{
+			NominalQueryModel{Channel: "speed", AssetRid: "ri.nominal.asset.test", DataScopeName: "mavlink", TagFilters: filters, SplitByTags: split},
+			`No data for channel "speed" in data scope "mavlink" with the tag filters vehicle = a and split by site, unit. Check the filters, the split keys, the data scope and the time range.`,
+		},
+	} {
+		if got, _ := noMatchNotice(tc.qm); got.Text != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func arrowResult(response computeapi.ComputeNodeResponse) computeapi.ComputeWithUnitsResult {
+	return computeapi.ComputeWithUnitsResult{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(response)}
+}
+
+// groupedNumericFixture has groups c, a, b in stream order, two rows each, with mean and max.
+func groupedNumericFixture(grouping *testGrouping) []byte {
+	return createTestArrowMultiAggGrouped(nil,
+		[]int64{100, 200, 100, 200, 100, 200},
+		map[string][]float64{"mean": {1, 2, 3, 4, 5, 6}, "max": {10, 20, 30, 40, 50, 60}},
+		nil, grouping)
+}
+
+var groupedTags = []string{`{"site":"c"}`, `{"site":"c"}`, `{"site":"a"}`, `{"site":"a"}`, `{"site":"b"}`, `{"site":"b"}`}
+
+// transformFrames transforms a successful response and fails the test on an error.
+func transformFrames(t *testing.T, response computeapi.ComputeNodeResponse, qm NominalQueryModel) data.Frames {
+	t.Helper()
+	resp := newTestQueryExecution(&Datasource{}, nil).transformBatchResult(arrowResult(response), qm)
+	if resp.Error != nil {
+		t.Fatalf("unexpected error: %v", resp.Error)
+	}
+	return resp.Frames
+}
+
+func TestGroupedNumericResponse(t *testing.T) {
+	qm := NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean, AggMax}, ExplicitAggregations: true}
+	for _, dictionary := range []bool{true, false} {
+		t.Run(fmt.Sprintf("dictionary=%v", dictionary), func(t *testing.T) {
+			plot := computeapi.ArrowPlot{ArrowBinary: groupedNumericFixture(&testGrouping{tags: groupedTags, dictionary: dictionary})}
+			frames := transformFrames(t, computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(plot), qm)
+			type want struct {
+				name   string
+				labels data.Labels
+				values []float64
+			}
+			// Groups sort by their labels, and each group lists its aggregations in request order.
+			wants := []want{
+				{"temp (mean) site=a", data.Labels{"site": "a", aggregationLabel: "mean"}, []float64{3, 4}},
+				{"temp (max) site=a", data.Labels{"site": "a", aggregationLabel: "max"}, []float64{30, 40}},
+				{"temp (mean) site=b", data.Labels{"site": "b", aggregationLabel: "mean"}, []float64{5, 6}},
+				{"temp (max) site=b", data.Labels{"site": "b", aggregationLabel: "max"}, []float64{50, 60}},
+				{"temp (mean) site=c", data.Labels{"site": "c", aggregationLabel: "mean"}, []float64{1, 2}},
+				{"temp (max) site=c", data.Labels{"site": "c", aggregationLabel: "max"}, []float64{10, 20}},
+			}
+			if len(frames) != len(wants) {
+				t.Fatalf("got %d frames, want %d", len(frames), len(wants))
+			}
+			for i, w := range wants {
+				frame := frames[i]
+				value := frame.Fields[1]
+				var got []float64
+				for j := 0; j < value.Len(); j++ {
+					got = append(got, *value.At(j).(*float64))
+				}
+				if frame.Name != w.name || value.Config.DisplayNameFromDS != w.name || !maps.Equal(value.Labels, w.labels) || !slices.Equal(got, w.values) {
+					t.Errorf("frame %d = %q %v %v (display %q), want %q %v %v", i, frame.Name, value.Labels, got, value.Config.DisplayNameFromDS, w.name, w.labels, w.values)
+				}
+				if frame.Meta == nil || frame.Meta.Type != data.FrameTypeTimeSeriesMulti || frame.Meta.TypeVersion != (data.FrameTypeVersion{0, 1}) {
+					t.Errorf("frame %d meta = %+v, want timeseries-multi 0.1", i, frame.Meta)
+				}
+			}
+		})
+	}
+}
+
+func TestEmptyTagsRenderLikeNoTagsColumn(t *testing.T) {
+	qm := NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean, AggMax}, ExplicitAggregations: true}
+	render := func(grouping *testGrouping) []string {
+		plot := computeapi.ArrowPlot{ArrowBinary: groupedNumericFixture(grouping)}
+		frames := transformFrames(t, computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(plot), qm)
+		out := make([]string, len(frames))
+		for i, frame := range frames {
+			b, err := data.FrameToJSON(frame, data.IncludeAll)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[i] = string(b)
+		}
+		return out
+	}
+	want := render(nil)
+	if got := render(&testGrouping{tags: slices.Repeat([]string{`{}`}, 6)}); !slices.Equal(got, want) {
+		t.Errorf("frames with empty tags:\n%v\nwant:\n%v", got, want)
+	}
+}
+
+func TestGroupedNumericSingleAggregationHasNoAggregationLabel(t *testing.T) {
+	plot := computeapi.ArrowPlot{ArrowBinary: createTestArrowMultiAggGrouped(nil, []int64{100, 200}, map[string][]float64{"mean": {1, 2}}, nil,
+		&testGrouping{tags: []string{`{"site":"a","unit":"1"}`, `{"site":"a","unit":"1"}`}})}
+	frames := transformFrames(t, computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(plot),
+		NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean}, ExplicitAggregations: true})
+	if len(frames) != 1 {
+		t.Fatalf("got %v", frames)
+	}
+	if labels := frames[0].Fields[1].Labels; !maps.Equal(labels, data.Labels{"site": "a", "unit": "1"}) || frames[0].Name != "temp (mean) site=a unit=1" {
+		t.Errorf("labels = %v, name = %q", labels, frames[0].Name)
+	}
+}
+
+func TestSplitTagNamedLikeAggregationLabelKeepsItsValue(t *testing.T) {
+	tags := []string{`{"nominal.aggregation":"front"}`, `{"nominal.aggregation":"front"}`}
+	plot := computeapi.ArrowPlot{ArrowBinary: createTestArrowMultiAggGrouped(nil, []int64{100, 200},
+		map[string][]float64{"mean": {1, 2}, "max": {3, 4}}, nil, &testGrouping{tags: tags})}
+	frames := transformFrames(t, computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(plot),
+		NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean, AggMax}, ExplicitAggregations: true})
+	if len(frames) != 2 {
+		t.Fatalf("got %v", frames)
+	}
+	for i, name := range []string{"temp (mean) nominal.aggregation=front", "temp (max) nominal.aggregation=front"} {
+		frame := frames[i]
+		if labels := frame.Fields[1].Labels; frame.Name != name || !maps.Equal(labels, data.Labels{aggregationLabel: "front"}) {
+			t.Errorf("frame %d = %q %v, want %q with the tag's value", i, frame.Name, labels, name)
+		}
+	}
+}
+
+func TestV4TableWithoutTagsMatchesV3(t *testing.T) {
+	ts := []int64{100, 200, 300}
+	qm := NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean}}
+	decode := func(columns map[string][]float64) data.Frames {
+		plot := computeapi.ArrowPlot{ArrowBinary: createTestArrowMultiAgg(ts, columns)}
+		return transformFrames(t, computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(plot), qm)
+	}
+	v3 := decode(map[string][]float64{"mean": {1, 2, 3}})
+	v4 := decode(map[string][]float64{"mean": {1, 2, 3}, "global_min": {0, 0, 0}, "global_max": {9, 9, 9}})
+	if !reflect.DeepEqual(v3, v4) {
+		t.Errorf("V4 frames differ from V3:\n%v\n%v", v3[0].Fields, v4[0].Fields)
+	}
+	if v4[0].Meta != nil {
+		t.Errorf("ungrouped frame meta = %+v, want nil", v4[0].Meta)
+	}
+}
+
+func TestGroupSpanningRecordBatches(t *testing.T) {
+	qm := NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean, AggMax}, ExplicitAggregations: true}
+	decode := func(batchRows []int64) data.Frames {
+		plot := computeapi.ArrowPlot{ArrowBinary: groupedNumericFixture(&testGrouping{tags: groupedTags, dictionary: true, batchRows: batchRows})}
+		return transformFrames(t, computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(plot), qm)
+	}
+	// Group a starts in the first batch and ends in the second.
+	whole := decode(nil)
+	for _, batchRows := range [][]int64{{3, 3}, {1, 4, 1}, {1, 1, 1, 1, 1, 1}} {
+		if !reflect.DeepEqual(whole, decode(batchRows)) {
+			t.Errorf("batches %v differ from one batch", batchRows)
+		}
+	}
+}
+
+func TestGroupedEnumResponse(t *testing.T) {
+	rows := func(tags string, ts int64, values ...string) []enumRow {
+		var out []enumRow
+		for i, v := range values {
+			out = append(out, enumRow{ts: ts + int64(i)*10, hist: []enumCount{{v, 1}}, tags: tags})
+		}
+		return out
+	}
+	// Group a spans the two batches.
+	binary := createTestArrowBucketedEnum(
+		append(rows(`{"site":"b"}`, 100, "on", "off"), rows(`{"site":"a"}`, 100, "idle")...)[:3],
+		rows(`{"site":"a"}`, 110, "idle2"),
+	)
+	frames := transformFrames(t, computeapi.NewComputeNodeResponseFromArrowBucketedEnum(computeapi.ArrowPlot{ArrowBinary: binary}),
+		NominalQueryModel{Channel: "mode"})
+	if len(frames) != 2 {
+		t.Fatalf("got %d frames, want 2", len(frames))
+	}
+	for i, w := range []struct {
+		name   string
+		labels data.Labels
+		values []string
+	}{
+		{"mode site=a", data.Labels{"site": "a"}, []string{"idle", "idle2"}},
+		{"mode site=b", data.Labels{"site": "b"}, []string{"on", "off"}},
+	} {
+		frame := frames[i]
+		value := frame.Fields[1]
+		var got []string
+		for j := 0; j < value.Len(); j++ {
+			got = append(got, value.At(j).(string))
+		}
+		if frame.Name != w.name || value.Config.DisplayNameFromDS != w.name || !maps.Equal(value.Labels, w.labels) || !slices.Equal(got, w.values) {
+			t.Errorf("frame %d = %q %v %v, want %q %v %v", i, frame.Name, value.Labels, got, w.name, w.labels, w.values)
+		}
+		if frame.Meta == nil || frame.Meta.Type != data.FrameTypeTable || frame.Meta.PreferredVisualization != data.VisTypeTable {
+			t.Errorf("frame %d meta = %+v, want the table meta", i, frame.Meta)
+		}
+	}
+}
+
+func groupedArm(groups ...computeapi.GroupedComputeNodeResponse) computeapi.ComputeNodeResponse {
+	return computeapi.NewComputeNodeResponseFromGrouped(computeapi.GroupedComputeNodeResponses{Responses: groups})
+}
+
+func lttbGroup(tags map[string]string, ts []int64, values []float64) computeapi.GroupedComputeNodeResponse {
+	return computeapi.GroupedComputeNodeResponse{
+		Grouping: computeapi.NewGroupingFromTagsWithValues(tags),
+		Response: computeapi.NewComputeNodeResponseFromArrowNumeric(computeapi.ArrowPlot{ArrowBinary: createTestArrowRawNumeric(ts, values)}),
+	}
+}
+
+func TestGroupedArmWithEmptyTagsRendersLikeUngrouped(t *testing.T) {
+	qm := NominalQueryModel{Channel: "temp", Aggregations: []string{AggLTTB}}
+	ts, values := []int64{100, 200}, []float64{1, 2}
+	plain := computeapi.NewComputeNodeResponseFromArrowNumeric(computeapi.ArrowPlot{ArrowBinary: createTestArrowRawNumeric(ts, values)})
+	got := transformFrames(t, groupedArm(lttbGroup(map[string]string{}, ts, values)), qm)
+	if want := transformFrames(t, plain, qm); !reflect.DeepEqual(got, want) {
+		t.Errorf("grouped frames with empty tags differ from ungrouped:\n%v\n%v", got[0].Meta, want[0].Meta)
+	}
+}
+
+func TestGroupedArmSortsGroupsByLabels(t *testing.T) {
+	tests := []struct {
+		name   string
+		groups []map[string]string
+		want   []string
+	}{
+		// Groups sort by their labels (rig first), and names list key=value pairs in key order.
+		{"by label key", []map[string]string{{"site": "b", "rig": "1"}, {"site": "a", "rig": "2"}}, []string{"temp rig=1 site=b", "temp rig=2 site=a"}},
+		{"numbers by value", []map[string]string{{"rig": "10"}, {"rig": "2"}, {"rig": "1"}, {"rig": "11"}}, []string{"temp rig=1", "temp rig=2", "temp rig=10", "temp rig=11"}},
+		{"numbers inside text", []map[string]string{{"rig": "r10"}, {"rig": "R2"}, {"rig": "r02b"}}, []string{"temp rig=R2", "temp rig=r02b", "temp rig=r10"}},
+		// After equal digit runs, the string with nothing left sorts first, whatever its total length.
+		{"padded numbers with suffixes", []map[string]string{{"rig": "2x"}, {"rig": "02a"}, {"rig": "002"}}, []string{"temp rig=002", "temp rig=02a", "temp rig=2x"}},
+		{"padded numbers with suffixes reversed", []map[string]string{{"rig": "002"}, {"rig": "02a"}, {"rig": "2x"}}, []string{"temp rig=002", "temp rig=02a", "temp rig=2x"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var groups []computeapi.GroupedComputeNodeResponse
+			for i, tags := range tt.groups {
+				groups = append(groups, lttbGroup(tags, []int64{100}, []float64{float64(i)}))
+			}
+			var names []string
+			for _, f := range transformFrames(t, groupedArm(groups...), NominalQueryModel{Channel: "temp", Aggregations: []string{AggLTTB}}) {
+				names = append(names, f.Name)
+			}
+			if !slices.Equal(names, tt.want) {
+				t.Errorf("frame names = %v, want %v", names, tt.want)
+			}
+		})
+	}
+}
+
+func TestZeroGroupsReturnNoFrames(t *testing.T) {
+	empty := createTestArrowMultiAggGrouped(nil, nil, map[string][]float64{"mean": {}}, nil, &testGrouping{})
+	for name, response := range map[string]computeapi.ComputeNodeResponse{
+		"table with tags and no rows": computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(computeapi.ArrowPlot{ArrowBinary: empty}),
+		"grouped arm without groups":  groupedArm(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			frames := transformFrames(t, response, NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean}})
+			if len(frames) != 0 {
+				t.Fatalf("want no frames, got %v", frames)
+			}
+		})
+	}
+}
+
+func TestMalformedGroupingFailsTheQuery(t *testing.T) {
+	tests := []struct {
+		name     string
+		grouping testGrouping
+		want     string
+	}{
+		{"tags not JSON", testGrouping{tags: slices.Repeat([]string{"site=a"}, 6)}, "not a JSON object of strings"},
+		{"tags not an object", testGrouping{tags: slices.Repeat([]string{`["a"]`}, 6)}, "not a JSON object of strings"},
+		{"tags with a non-string value", testGrouping{tags: slices.Repeat([]string{`{"site":1}`}, 6)}, "not a JSON object of strings"},
+		{"tags null", testGrouping{tags: slices.Repeat([]string{`null`}, 6)}, "not a JSON object of strings"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plot := computeapi.ArrowPlot{ArrowBinary: groupedNumericFixture(&tt.grouping)}
+			resp := newTestQueryExecution(&Datasource{}, nil).transformBatchResult(arrowResult(computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(plot)),
+				NominalQueryModel{Channel: "temp", Aggregations: []string{AggMean, AggMax}})
+			if resp.Error == nil || !strings.Contains(resp.Error.Error(), tt.want) {
+				t.Fatalf("want error containing %q, got %v (frames %d)", tt.want, resp.Error, len(resp.Frames))
+			}
+		})
+	}
+}
+
+// splitResponses builds the two shapes of a split result with n single-point groups, s{n-1} down to s0 in stream order.
+func splitResponses(n int) map[string]computeapi.ComputeNodeResponse {
+	serial := func(i int) string { return fmt.Sprintf("s%d", n-1-i) }
+	var tags []string
+	var times []int64
+	var means []float64
+	var groups []computeapi.GroupedComputeNodeResponse
+	for i := 0; i < n; i++ {
+		tags = append(tags, fmt.Sprintf(`{"serial":%q}`, serial(i)))
+		times = append(times, 100)
+		means = append(means, float64(i))
+		groups = append(groups, lttbGroup(map[string]string{"serial": serial(i)}, []int64{100}, []float64{float64(i)}))
+	}
+	table := createTestArrowMultiAggGrouped(nil, times, map[string][]float64{"mean": means, "min": means, "max": means}, nil, &testGrouping{tags: tags})
+	return map[string]computeapi.ComputeNodeResponse{
+		"bucketed": computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(computeapi.ArrowPlot{ArrowBinary: table}),
+		"lttb":     groupedArm(groups...),
+	}
+}
+
+func TestSplitGroupLimit(t *testing.T) {
+	one := "Split by serial returned %d tag combinations. Showing the first 500. Add a filter to narrow the split."
+	three := "Split by serial returned %d tag combinations. Showing the first 166, 498 series across 3 aggregations. Add a filter to narrow the split."
+	tests := []struct {
+		name       string
+		groups     int
+		fromAlert  bool
+		aggs       []string
+		wantGroups int
+		wantNotice string // a format taking the group count, or empty for none
+	}{
+		{"above the limit", 501, false, []string{AggMean}, 500, one},
+		{"at the limit", 500, false, []string{AggMean}, 500, ""},
+		{"alert keeps every group", 501, true, []string{AggMean}, 501, ""},
+		{"three aggregations above the limit", 167, false, []string{AggMean, AggMin, AggMax}, 166, three},
+		{"three aggregations at the limit", 166, false, []string{AggMean, AggMin, AggMax}, 166, ""},
+		{"three aggregations as an alert", 167, true, []string{AggMean, AggMin, AggMax}, 167, ""},
+	}
+	for _, shape := range []string{"bucketed", "lttb"} {
+		for _, tt := range tests {
+			if shape == "lttb" && len(tt.aggs) > 1 {
+				continue
+			}
+			t.Run(shape+"/"+tt.name, func(t *testing.T) {
+				qm := NominalQueryModel{Channel: "temp", SplitByTags: []string{"serial"}, Aggregations: tt.aggs, ExplicitAggregations: len(tt.aggs) > 1}
+				if shape == "lttb" {
+					qm.Aggregations = []string{AggLTTB}
+				}
+				exec := newTestQueryExecution(&Datasource{}, nil)
+				exec.fromAlert = tt.fromAlert
+				resp := exec.transformBatchResult(arrowResult(splitResponses(tt.groups)[shape]), qm)
+				if resp.Error != nil {
+					t.Fatal(resp.Error)
+				}
+				if want := tt.wantGroups * len(qm.Aggregations); len(resp.Frames) != want {
+					t.Fatalf("got %d frames, want %d", len(resp.Frames), want)
+				}
+				if tt.wantGroups < tt.groups {
+					last := resp.Frames[len(resp.Frames)-1].Fields[1].Labels["serial"]
+					if want := fmt.Sprintf("s%d", tt.wantGroups-1); last != want {
+						t.Errorf("last kept serial = %q, want %s", last, want)
+					}
+				}
+				var got string
+				if meta := resp.Frames[0].Meta; meta != nil && len(meta.Notices) > 0 {
+					got = meta.Notices[0].Text
+					if meta.Notices[0].Severity != data.NoticeSeverityWarning {
+						t.Errorf("severity = %v, want warning", meta.Notices[0].Severity)
+					}
+				}
+				want := ""
+				if tt.wantNotice != "" {
+					want = fmt.Sprintf(tt.wantNotice, tt.groups)
+				}
+				if got != want {
+					t.Errorf("notice = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestGroupsPastTheLimitAreNotDecoded(t *testing.T) {
+	const groups = 5000
+	tags := make([]string, groups)
+	times := make([]int64, groups)
+	for i := range tags {
+		tags[i] = fmt.Sprintf(`{"serial":"s%d"}`, i)
+		times[i] = 100
+	}
+	// Records of 1000 rows put the limit in the middle of the stream.
+	table := createTestArrowMultiAggGrouped(nil, times, map[string][]float64{"mean": make([]float64, groups)}, nil,
+		&testGrouping{tags: tags, dictionary: true, batchRows: slices.Repeat([]int64{1000}, 5)})
+	specs := []aggColumnSpec{aggColumnSpecFromEnum(AggMean)}
+
+	opened := 0
+	decoded, total, err := decodeArrowGroups(table, func() batchDecoder {
+		opened++
+		return newNumericDecoder(specs)
+	}, maxSplitSeries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded) != maxSplitSeries || opened != maxSplitSeries || total != groups {
+		t.Errorf("decoded %d groups with %d decoders, total %d; want %d groups, %d decoders, total %d", len(decoded), opened, total, maxSplitSeries, maxSplitSeries, groups)
+	}
+	serials := make([]string, len(decoded))
+	for i, g := range decoded {
+		serials[i] = g.Labels["serial"]
+	}
+	slices.SortFunc(serials, naturalCompare)
+	if serials[0] != "s0" || serials[maxSplitSeries-1] != "s499" {
+		t.Errorf("kept serials run from %s to %s, want s0 to s499", serials[0], serials[maxSplitSeries-1])
+	}
+}
+
+// A capped query keeps the groups an uncapped one lists first, though the service orders groups by
+// its own comparison of the tags JSON.
+func TestCappedSplitKeepsTheFirstGroupsOfTheUncappedResult(t *testing.T) {
+	var serials []string
+	for i := 0; i < 600; i++ {
+		serials = append(serials, fmt.Sprintf("SN%d", i), fmt.Sprintf("sn%d", i))
+	}
+	slices.Sort(serials) // byte order differs from natural order: SN10 < SN2, SN9 < sn0
+	var tags []string
+	var times []int64
+	var values []float64
+	var groups []computeapi.GroupedComputeNodeResponse
+	for i, serial := range serials {
+		tags = append(tags, fmt.Sprintf(`{"serial":%q}`, serial))
+		times = append(times, 100)
+		values = append(values, float64(i))
+		groups = append(groups, lttbGroup(map[string]string{"serial": serial}, []int64{100}, []float64{float64(i)}))
+	}
+	table := createTestArrowMultiAggGrouped(nil, times, map[string][]float64{"mean": values}, nil, &testGrouping{tags: tags})
+	shapes := map[string]struct {
+		response computeapi.ComputeNodeResponse
+		agg      string
+	}{
+		"bucketed": {computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(computeapi.ArrowPlot{ArrowBinary: table}), AggMean},
+		"lttb":     {groupedArm(groups...), AggLTTB},
+	}
+	for name, shape := range shapes {
+		t.Run(name, func(t *testing.T) {
+			qm := NominalQueryModel{Channel: "temp", SplitByTags: []string{"serial"}, Aggregations: []string{shape.agg}}
+			names := func(fromAlert bool) []string {
+				exec := newTestQueryExecution(&Datasource{}, nil)
+				exec.fromAlert = fromAlert
+				resp := exec.transformBatchResult(arrowResult(shape.response), qm)
+				var out []string
+				for _, f := range resp.Frames {
+					out = append(out, f.Name)
+				}
+				return out
+			}
+			all, capped := names(true), names(false)
+			if len(all) != len(serials) || !slices.Equal(capped, all[:maxSplitSeries]) {
+				t.Errorf("capped frames = %v, want the first %d of %v", capped[:3], maxSplitSeries, all[:3])
+			}
+		})
+	}
+}
+
+func TestLTTBResponsesPastTheLimitAreNotTransformed(t *testing.T) {
+	var groups []computeapi.GroupedComputeNodeResponse
+	for i := 0; i < maxSplitSeries; i++ {
+		groups = append(groups, lttbGroup(map[string]string{"serial": fmt.Sprintf("s%d", i)}, []int64{100}, []float64{1}))
+	}
+	// This response is the last in label order, and would fail to decode if it were transformed.
+	groups = append([]computeapi.GroupedComputeNodeResponse{{
+		Grouping: computeapi.NewGroupingFromTagsWithValues(map[string]string{"serial": "s500"}),
+		Response: computeapi.NewComputeNodeResponseFromArrowNumeric(computeapi.ArrowPlot{ArrowBinary: []byte("not arrow")}),
+	}}, groups...)
+	qm := NominalQueryModel{Channel: "temp", SplitByTags: []string{"serial"}, Aggregations: []string{AggLTTB}}
+	frames := transformFrames(t, groupedArm(groups...), qm)
+	if len(frames) != maxSplitSeries {
+		t.Fatalf("got %d frames, want %d", len(frames), maxSplitSeries)
+	}
+	if n := frames[0].Meta.Notices; len(n) != 1 || !strings.Contains(n[0].Text, "returned 501 tag combinations") {
+		t.Errorf("notices = %v, want one counting 501 groups", n)
 	}
 }

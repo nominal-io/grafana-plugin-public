@@ -605,6 +605,53 @@ func TestLiveNominalTagFilters(t *testing.T) {
 		})
 	}
 
+	// Split by vehicle gives one frame per vehicle, labeled with it, holding only its values.
+	for _, tc := range []struct {
+		name         string
+		aggregations []string
+	}{{"SplitBucketed", nil}, {"SplitLTTB", []string{AggLTTB}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := NominalQueryModel{
+				DatasetRid:   dataset.Rid.String(),
+				Channel:      "speed",
+				Aggregations: tc.aggregations,
+				SplitByTags:  []string{"vehicle"},
+			}
+			response := pollLiveQuery(t, ds, liveQueryRequest(settings, query, tagRange, 100), func(responses backend.Responses) error {
+				response := responses["A"]
+				if response.Error != nil || len(response.Frames) < 2 || len(liveNominalValues(t, response)) == 0 {
+					return fmt.Errorf("%d frames, error: %v", len(response.Frames), response.Error)
+				}
+				return nil
+			})["A"]
+			if len(response.Frames) != 2 {
+				t.Fatalf("split by vehicle returned %d frames, want 2", len(response.Frames))
+			}
+			for _, vehicle := range []string{"a", "b"} {
+				var frame *data.Frame
+				for _, candidate := range response.Frames {
+					if len(candidate.Fields) > 1 && candidate.Fields[1].Labels["vehicle"] == vehicle {
+						frame = candidate
+					}
+				}
+				if frame == nil {
+					t.Fatalf("no frame labeled vehicle=%s", vehicle)
+				}
+				wantSpeeds := liveNominalTagSpeeds(rows, vehicle, true)
+				low, high := wantSpeeds[0], wantSpeeds[len(wantSpeeds)-1]
+				got := liveNominalValues(t, backend.DataResponse{Frames: data.Frames{frame}})
+				if len(got) == 0 {
+					t.Errorf("vehicle %s frame has no values", vehicle)
+				}
+				for _, value := range got {
+					if value < low || value > high {
+						t.Errorf("vehicle %s value %v is outside its range [%v, %v]", vehicle, value, low, high)
+					}
+				}
+			}
+		})
+	}
+
 	// searchTagRoute calls a tag route until its values include every wanted one, since a new
 	// dataset's tags may not be searchable yet.
 	searchTagRoute := func(t *testing.T, path string, body map[string]any, want []string) []string {

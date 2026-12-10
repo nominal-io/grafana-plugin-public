@@ -35,13 +35,12 @@ export function useAggregationRun({
   const onRunQueryRef = useRef(onRunQuery);
   onRunQueryRef.current = onRunQuery;
 
-  // Track aggregations, tag filters and the log search by normalized value (not array identity) so a
-  // content-identical array arriving as a new reference (e.g. Grafana re-cloning query targets) doesn't
-  // schedule a redundant rerun. Empty aggregations normalize to DEFAULT_AGGREGATIONS; empty filter
-  // rows do not count.
+  // The fields a debounced rerun follows, compared by value so a content-identical copy (Grafana
+  // re-clones query targets) does not rerun. Rows without values and blank split keys do not count.
   const runKey = JSON.stringify([
     getAggregationValue(query?.aggregations),
     usedTagFilters(query?.tagFilters),
+    (query?.splitByTags ?? []).filter((key) => key.trim()),
     // The mode alone changes nothing while the search is empty.
     query?.logSearch ? [query.logSearch, query.logSearchMode] : null,
   ]);
@@ -55,7 +54,7 @@ export function useAggregationRun({
     }
   }, [query?.datasetRid, query?.assetRid, query?.channel, query?.dataScopeName]);
 
-  // Debounced re-run on aggregation and tag filter changes - coalesces rapid edits into a single requery.
+  // Debounced rerun when the run key changes; coalesces rapid edits into one query.
   useEffect(() => {
     if (runKey === lastDebouncedRunKeyRef.current) {
       return;

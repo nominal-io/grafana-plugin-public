@@ -337,9 +337,13 @@ func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 		return `{"type":"and","and":{"left":` + left + `,"right":` + right + `}}`
 	}
 	assetDataset := filtered(assetInput, tagSet("in", "DATA_SCOPE", "alpha"))
-	selectTags := func(arm, channel, dataset string) string {
+	selectTags := func(arm, channel, dataset string, keys ...string) string {
+		literals := make([]string, len(keys))
+		for i, key := range keys {
+			literals[i] = `{"type":"literal","literal":"` + key + `"}`
+		}
 		return `{"type":"selectTags","selectTags":{"input":{"type":"` + arm + `","` + arm + `":{
-			"name":{"type":"literal","literal":"` + channel + `"},"dataset":` + dataset + `}},"tagKeys":[]}}`
+			"name":{"type":"literal","literal":"` + channel + `"},"dataset":` + dataset + `}},"tagKeys":[` + strings.Join(literals, ",") + `]}}`
 	}
 
 	numericPath := []string{"input", "numeric", "timeShift", "input"}
@@ -354,28 +358,33 @@ func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 		want       string
 		datasetRid string
 		tagFilters []TagFilter
+		splitBy    []string
 	}{
-		{"numeric bucketed", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", assetDataset), "", nil},
-		{"numeric LTTB", "temp", ChannelDataTypeNumeric, []string{AggLTTB}, []string{"input", "numeric"}, selectTags("selectNumeric", "temp", assetDataset), "", nil},
-		{"string", "mode", ChannelDataTypeString, nil, []string{"input", "enum", "timeShift", "input"}, selectTags("selectEnum", "mode", assetDataset), "", nil},
-		{"log", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), "", nil},
-		{"dataset", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", savedDataset), "ri.catalog.main.dataset.test", nil},
+		{"numeric bucketed", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", assetDataset), "", nil, nil},
+		{"numeric LTTB", "temp", ChannelDataTypeNumeric, []string{AggLTTB}, []string{"input", "numeric"}, selectTags("selectNumeric", "temp", assetDataset), "", nil, nil},
+		{"string", "mode", ChannelDataTypeString, nil, []string{"input", "enum", "timeShift", "input"}, selectTags("selectEnum", "mode", assetDataset), "", nil, nil},
+		{"log", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), "", nil, nil},
+		{"dataset", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", savedDataset), "ri.catalog.main.dataset.test", nil, nil},
 		{"asset with two tag rows", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
 			filtered(assetInput, and(tagSet("in", "DATA_SCOPE", "alpha"), and(tagSet("in", "site", "a", "b"), tagSet("notIn", "unit", "x"))))), "",
-			[]TagFilter{{"site", "=", []string{"a", "b", "a"}}, {"unit", "!=", []string{"x"}}}},
+			[]TagFilter{{"site", "=", []string{"a", "b", "a"}}, {"unit", "!=", []string{"x"}}}, nil},
 		{"asset with one tag row", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
 			filtered(assetInput, and(tagSet("in", "DATA_SCOPE", "alpha"), tagSet("in", "elevation_m", "15.0")))), "",
-			[]TagFilter{{"elevation_m", "=", []string{"15.0"}}}},
+			[]TagFilter{{"elevation_m", "=", []string{"15.0"}}}, nil},
 		{"dataset with a not-in row", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
 			filtered(savedDataset, tagSet("notIn", "site", "a"))), "ri.catalog.main.dataset.test",
-			[]TagFilter{{"site", "!=", []string{"a"}}}},
+			[]TagFilter{{"site", "!=", []string{"a"}}}, nil},
 		{"log with tag rows leaves the dataset unfiltered", "events", ChannelDataTypeLog, nil, []string{"input", "log", "filter", "input"}, selectTags("selectLogs", "events", assetDataset), "",
-			[]TagFilter{{"site", "=", []string{"a"}}}},
+			[]TagFilter{{"site", "=", []string{"a"}}}, nil},
+		{"numeric bucketed split by tags, repeats dropped", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp", assetDataset, "site", "unit"), "", nil, []string{"site", "unit", "site"}},
+		{"numeric LTTB split by tags", "temp", ChannelDataTypeNumeric, []string{AggLTTB}, []string{"input", "numeric"}, selectTags("selectNumeric", "temp", assetDataset, "site"), "", nil, []string{"site"}},
+		{"string split by tags", "mode", ChannelDataTypeString, nil, []string{"input", "enum", "timeShift", "input"}, selectTags("selectEnum", "mode", assetDataset, "site"), "", nil, []string{"site"}},
+		{"log ignores split keys", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), "", nil, []string{"site"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			qm := NominalQueryModel{AssetRid: "ri.nominal.asset.test", Channel: tt.channel, ChannelDataType: tt.dataType, Aggregations: tt.aggregations, DataScopeName: "alpha", DatasetRid: tt.datasetRid, TagFilters: tt.tagFilters}
+			qm := NominalQueryModel{AssetRid: "ri.nominal.asset.test", Channel: tt.channel, ChannelDataType: tt.dataType, Aggregations: tt.aggregations, DataScopeName: "alpha", DatasetRid: tt.datasetRid, TagFilters: tt.tagFilters, SplitByTags: tt.splitBy}
 
 			node := jsonValue(t, seriesPlanFor(qe, qm))
 			for _, key := range tt.path {
@@ -457,7 +466,7 @@ func TestBuildSeriesPlanArrowFormat(t *testing.T) {
 	ds := withCatalog(&Datasource{})
 	qe := newTestQueryExecution(ds, nil)
 
-	t.Run("numeric path sets ARROW_V3 and NumericOutputFields", func(t *testing.T) {
+	t.Run("numeric path sets ARROW_V4 and NumericOutputFields", func(t *testing.T) {
 		qm := NominalQueryModel{
 			AssetRid:        "ri.nominal.asset.123",
 			Channel:         "temperature",
@@ -468,8 +477,8 @@ func TestBuildSeriesPlanArrowFormat(t *testing.T) {
 		}
 		plan := seriesPlanFor(qe, qm)
 
-		if !isArrowFormat(plan.OutputFormat, computeapi.OutputFormat_ARROW_V3) {
-			t.Errorf("outputFormat = %v, want ARROW_V3", plan.OutputFormat)
+		if !isArrowFormat(plan.OutputFormat, computeapi.OutputFormat_ARROW_V4) {
+			t.Errorf("outputFormat = %v, want ARROW_V4", plan.OutputFormat)
 		}
 		if plan.NumericOutputFields == nil || len(*plan.NumericOutputFields) == 0 {
 			t.Errorf("expected numericOutputFields to be set, got %v", plan.NumericOutputFields)
@@ -484,8 +493,8 @@ func TestBuildSeriesPlanArrowFormat(t *testing.T) {
 			Points:        pointBudget{Count: 1000},
 			Aggregations:  []string{AggMean},
 		}
-		if plan := seriesPlanFor(qe, qm); !isArrowFormat(plan.OutputFormat, computeapi.OutputFormat_ARROW_V3) {
-			t.Errorf("outputFormat = %v, want ARROW_V3 for default numeric path", plan.OutputFormat)
+		if plan := seriesPlanFor(qe, qm); !isArrowFormat(plan.OutputFormat, computeapi.OutputFormat_ARROW_V4) {
+			t.Errorf("outputFormat = %v, want ARROW_V4 for default numeric path", plan.OutputFormat)
 		}
 	})
 
@@ -541,8 +550,8 @@ func TestBuildSeriesPlanLTTBUsesRawNumericPoints(t *testing.T) {
 		Points: pointBudget{Count: 500},
 	}
 	plan := seriesPlanFor(qe, qm)
-	if !isArrowFormat(plan.OutputFormat, computeapi.OutputFormat_ARROW_V3) {
-		t.Fatalf("LTTB must request ARROW_V3: %+v", plan.OutputFormat)
+	if !isArrowFormat(plan.OutputFormat, computeapi.OutputFormat_ARROW_V4) {
+		t.Fatalf("LTTB must request ARROW_V4: %+v", plan.OutputFormat)
 	}
 	if plan.Buckets != nil || plan.NumericOutputFields != nil {
 		t.Fatalf("LTTB must not request buckets or output fields: %+v", plan)

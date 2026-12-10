@@ -143,8 +143,8 @@ func BenchmarkEnumResponse(b *testing.B) {
 					b.Fatal(err)
 				}
 				res, err := exec.transformNominalResponseFromClient(resp, NominalQueryModel{})
-				if err != nil || len(res.StringValues) != n {
-					b.Fatalf("got %d values, err %v; want %d", len(res.StringValues), err, n)
+				if err != nil || len(res.Groups) != 1 || len(res.Groups[0].StringValues) != n {
+					b.Fatalf("got %d groups, err %v; want 1 group of %d values", len(res.Groups), err, n)
 				}
 				benchmarkSinkTransformResult = res
 			}

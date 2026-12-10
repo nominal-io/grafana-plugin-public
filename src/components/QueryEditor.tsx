@@ -299,7 +299,7 @@ function BuilderQueryEditor({
           )}
 
           {source.complete && query?.channel && (
-            <TagSection filters={query.tagFilters ?? []} model={tagFilters} />
+            <TagSection filters={query.tagFilters ?? []} splitKeys={query.splitByTags ?? []} model={tagFilters} />
           )}
           {source.complete && query?.channel && tagFilters.isLog && (
             <LogSearch query={query} onChange={onChangeIfChanged} />
@@ -333,6 +333,7 @@ const FIELD_API = {
   channelDataType: QUERY_TYPE_COMPUTE,
   aggregations: QUERY_TYPE_COMPUTE,
   tagFilters: QUERY_TYPE_COMPUTE,
+  splitByTags: QUERY_TYPE_COMPUTE,
   logSearch: QUERY_TYPE_COMPUTE,
   logSearchMode: QUERY_TYPE_COMPUTE,
   templateVariables: QUERY_TYPE_COMPUTE,

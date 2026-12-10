@@ -31,6 +31,9 @@ export interface NominalQuery extends DataQuery {
   // Rows are validated when the query runs, so a half-filled row can be saved.
   tagFilters?: TagFilter[];
 
+  // Tag keys to return one series per value combination of. Numeric and string channels only.
+  splitByTags?: string[];
+
   // Log channels only. A message search, as text or an RE2 pattern; absent mode means contains.
   logSearch?: string;
   logSearchMode?: LogSearchMode;
@@ -62,6 +65,9 @@ export const isRegexOperator = (operator: TagFilterOperator) => operator === '=~
 
 /** The label every log line carries for its channel. It is not a tag. */
 const NOMINAL_CHANNEL_LABEL = 'nominal.channel';
+
+/** The most series a split query returns to a dashboard. */
+export const MAX_SPLIT_SERIES = 500;
 
 /** Tag keys the pickers never offer. A typed key is still accepted. */
 export const HIDDEN_TAG_KEYS = [

@@ -4,7 +4,7 @@ import { getTemplateSrv } from '@grafana/runtime';
 import { HIDDEN_TAG_KEYS, type NominalQuery, type TagFilter } from '../../types';
 import { fetchTagKeys, fetchTagValues, type TagSearchSource, type TagSource } from '../../utils/api';
 import { interpolateTagFilters } from '../../utils/templateValues';
-import { addTagFilterQuery, changeTagFilterQuery, removeTagFilterQuery } from './queryMutations';
+import { addTagFilterQuery, changeSplitByQuery, changeTagFilterQuery, removeTagFilterQuery } from './queryMutations';
 import { notifyError } from './notifyError';
 import { dashboardVariableOptions } from './variableOptions';
 import type { PickerOption } from './queryBuilderTypes';
@@ -23,12 +23,20 @@ interface UseTagFiltersArgs {
   series?: DataFrame[];
   scopedVars?: ScopedVars;
   range?: TimeRange;
+  /** The frames each split group produces: the number of aggregations, or 1 for string and LTTB queries. */
+  seriesPerGroup?: number;
 }
 
 export interface TagFilterModel {
   isLog: boolean;
+  seriesPerGroup: number;
   loadKeys: (searchText: string, row: number) => Promise<PickerOption[]>;
   loadValues: (searchText: string, row: number) => Promise<PickerOption[]>;
+  /** Keys to split by. The query's filters do not narrow them, since a split can use a filtered key. */
+  loadSplitKeys: (searchText: string) => Promise<PickerOption[]>;
+  /** How many values a split key has among the series the filters keep. Zero when the key cannot be looked up. */
+  countSplitValues: (key: string) => Promise<number>;
+  changeSplitBy: (keys: string[]) => void;
   addRow: () => void;
   removeRow: (row: number) => void;
   changeRow: (row: number, patch: Partial<TagFilter>) => void;
@@ -61,6 +69,7 @@ export function useTagFilters({
   series,
   scopedVars,
   range,
+  seriesPerGroup = 1,
 }: UseTagFiltersArgs): TagFilterModel {
   const requestIdRef = useRef(0);
   // The last fetched list of each picker and everything that determined it. Typing filters the list in memory.
@@ -91,13 +100,21 @@ export function useTagFilters({
   }, [isLog, series, query.refId, source, channel]);
 
   const load = useCallback(
-    async (searchText: string, row: number, forKeys: boolean): Promise<PickerOption[]> => {
+    async (
+      searchText: string,
+      row: number,
+      kind: 'keys' | 'values' | 'splitKeys' | 'splitValues',
+      splitKey = ''
+    ): Promise<PickerOption[]> => {
       const requestId = ++requestIdRef.current;
-      const variables = dashboardVariableOptions(searchText);
-      const rows = tagFilters ?? [];
-      const valuesKey = rows[row] && getTemplateSrv().replace(rows[row].key, scopedVars);
+      // A count of split values has no use for variable options.
+      const variables = kind === 'splitValues' ? [] : dashboardVariableOptions(searchText);
+      const forKeys = kind === 'keys' || kind === 'splitKeys';
+      const rows = kind === 'splitKeys' ? [] : tagFilters ?? [];
+      const keyToResolve = kind === 'splitValues' ? splitKey : rows[row]?.key;
+      const valuesKey = keyToResolve && getTemplateSrv().replace(keyToResolve, scopedVars);
       // A key list leaves out the keys other rows use.
-      const taken = new Set(forKeys ? rows.filter((_, i) => i !== row).map((f) => f.key) : []);
+      const taken = new Set(kind === 'keys' ? rows.filter((_, i) => i !== row).map((f) => f.key) : []);
       const withVariables = (found: string[]) => [
         ...found
           .filter((v) => !taken.has(v) && v.toLowerCase().includes(searchText.toLowerCase()))
@@ -124,9 +141,9 @@ export function useTagFilters({
         from,
         to,
       };
-      const kind = forKeys ? 'keys' : 'values';
-      const picker = `${kind}-${row}`;
-      const listKey = JSON.stringify([datasourceUrl, kind, forKeys ? undefined : valuesKey, search]);
+      // Each split key's count is its own picker, so counts run at once do not cancel each other.
+      const picker = kind === 'splitValues' ? `${kind}-${splitKey}` : `${kind}-${row}`;
+      const listKey = JSON.stringify([datasourceUrl, forKeys ? undefined : valuesKey, search]);
       const lists = listsRef.current;
       try {
         // Another picker may already hold the same list.
@@ -150,8 +167,19 @@ export function useTagFilters({
     [backendRequestId, datasourceUrl, source, channel, scopedVars, from, to, tagFilters, labels]
   );
 
-  const loadKeys = useCallback((searchText: string, row: number) => load(searchText, row, true), [load]);
-  const loadValues = useCallback((searchText: string, row: number) => load(searchText, row, false), [load]);
+  const loadKeys = useCallback((searchText: string, row: number) => load(searchText, row, 'keys'), [load]);
+  const loadValues = useCallback((searchText: string, row: number) => load(searchText, row, 'values'), [load]);
+  const loadSplitKeys = useCallback((searchText: string) => load(searchText, -1, 'splitKeys'), [load]);
+  // A count follows the source, channel and filters, not the range, so a refresh that moves the range
+  // does not look the values up again.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const countSplitValues = useCallback(
+    async (key: string) => (await loadRef.current('', -1, 'splitValues', key)).length,
+    // The range is left out on purpose: the lookup reads the latest through the ref.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [backendRequestId, datasourceUrl, source, channel, scopedVars, tagFilters, labels]
+  );
 
   // A lookup that fails after unmount, or after the source, range or rows changed, is not reported.
   useEffect(
@@ -163,8 +191,12 @@ export function useTagFilters({
 
   return {
     isLog,
+    seriesPerGroup,
     loadKeys,
     loadValues,
+    loadSplitKeys,
+    countSplitValues,
+    changeSplitBy: useCallback((keys: string[]) => onChange(changeSplitByQuery(query, keys)), [onChange, query]),
     addRow: useCallback(() => onChange(addTagFilterQuery(query)), [onChange, query]),
     removeRow: useCallback((row: number) => onChange(removeTagFilterQuery(query, row)), [onChange, query]),
     changeRow: useCallback(

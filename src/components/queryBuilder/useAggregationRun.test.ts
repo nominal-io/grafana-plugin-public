@@ -155,6 +155,8 @@ describe('useAggregationRun', () => {
         runs: 1,
       },
       { name: 'removing a row without values', from: { tagFilters: [{ ...row, values: [] }] }, to: {}, runs: 0 },
+      { name: 'a split key', from: {}, to: { splitByTags: ['vehicle'] }, runs: 1 },
+      { name: 'only blank split keys', from: {}, to: { splitByTags: [' '] }, runs: 0 },
       { name: 'a new log search', from: {}, to: { logSearch: 'x' }, runs: 1 },
       { name: 'a log search mode change with no search', from: {}, to: { logSearchMode: 'regex' as const }, runs: 0 },
     ])('reruns after the debounce for $name: $runs', ({ from, to, runs }) => {

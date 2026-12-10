@@ -92,6 +92,60 @@ describe('useTagFilters', () => {
     expect((await model.loadKeys('zo', 1)).map((o) => o.value)).toEqual(['zone']);
   });
 
+  it('counts the values of a split key under the filters, and skips an unresolved variable key', async () => {
+    mockFetchTagValues.mockResolvedValue(Array.from({ length: 501 }, (_, i) => `v${i}`));
+    const model = setup();
+    expect(await model.countSplitValues('serial')).toBe(501);
+    expect(mockFetchTagValues).toHaveBeenCalledWith(
+      '/api/x',
+      expect.objectContaining({ tagFilters: [query.tagFilters![0]] }),
+      'serial',
+      expect.any(String)
+    );
+
+    mockFetchTagValues.mockClear();
+    expect(await model.countSplitValues('$missing')).toBe(0);
+    expect(mockFetchTagValues).not.toHaveBeenCalled();
+  });
+
+  it('counts several split keys at once without one lookup cancelling another', async () => {
+    // Like Grafana, a request cancels the one in flight with the same request ID.
+    const inFlight = new Map<string, () => void>();
+    mockFetchTagValues.mockImplementation((_url, _source, key, requestId = '') => {
+      inFlight.get(requestId)?.();
+      return new Promise((resolve, reject) => {
+        inFlight.set(requestId, () => reject(new Error('cancelled')));
+        setTimeout(() => resolve(key === 'a' ? ['1'] : ['1', '2']));
+      });
+    });
+    const model = setup();
+    expect(await Promise.all([model.countSplitValues('a'), model.countSplitValues('b')])).toEqual([1, 2]);
+  });
+
+  it('keeps the count lookup when only the range moves, and uses the newest range', async () => {
+    const { result, rerender } = render();
+    const before = result.current.countSplitValues;
+    const moved = { ...range, from: dateTime(3000), to: dateTime(4000) } as TimeRange;
+    rerender({ range: moved });
+    expect(result.current.countSplitValues).toBe(before);
+    await result.current.countSplitValues('serial');
+    expect(mockFetchTagValues).toHaveBeenCalledWith(
+      '/api/x',
+      expect.objectContaining({ from: 3000, to: 4000 }),
+      'serial',
+      expect.any(String)
+    );
+
+    rerender({ range: moved, channel: 'other' });
+    expect(result.current.countSplitValues).not.toBe(before);
+  });
+
+  it('offers a key a filter uses when choosing keys to split by, and sends no filters', async () => {
+    const options = await setup().loadSplitKeys('');
+    expect(options.map((o) => o.value)).toEqual(['stage', 'unit', 'zone', '$unit']);
+    expect(mockFetchTagKeys.mock.calls[0][1]).toMatchObject({ channel: 'temp', tagFilters: [] });
+  });
+
   it('asks for the values of the row key', async () => {
     const options = await setup().loadValues('tw', 0);
     expect(mockFetchTagValues).toHaveBeenCalledWith(
@@ -200,6 +254,7 @@ describe('useTagFilters', () => {
   it('shares one key list between pickers that send the same search', async () => {
     const unused = [{ key: '', operator: '=' as const, values: [] }];
     const { result, rerender } = render({ rows: unused });
+    await result.current.loadSplitKeys('');
     await result.current.loadKeys('', 0);
     expect(mockFetchTagKeys).toHaveBeenCalledTimes(1);
 
@@ -215,10 +270,10 @@ describe('useTagFilters', () => {
       { key: '', operator: '=' as const, values: [] },
     ];
     const model = setup({ rows });
-    const first = await model.loadKeys('', 0);
+    const split = await model.loadSplitKeys('');
     const second = await model.loadKeys('', 1);
     expect(mockFetchTagKeys).toHaveBeenCalledTimes(1);
-    expect(first.map((o) => o.value)).toContain('stage');
+    expect(split.map((o) => o.value)).toContain('stage');
     expect(second.map((o) => o.value)).not.toContain('stage');
   });
 
