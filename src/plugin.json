@@ -8,6 +8,7 @@
   "alerting": true,
   "annotations": true,
   "backend": true,
+  "multiValueFilterOperators": true,
   "executable": "gpx_nominal_ds",
   "info": {
     "description": "Nominal datasource plugin for Grafana - connect to Nominal's time-series platform for monitoring and visualization",

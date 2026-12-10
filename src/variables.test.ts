@@ -68,6 +68,18 @@ describe('toVariableQuery', () => {
   });
 });
 
+describe('catalog variable queries', () => {
+  it('searches tags over the dashboard time range', async () => {
+    mockBackendSrv.post.mockResolvedValue({ values: [] });
+    await run(makeDataSource().ds, { refId: 'V', mode: 'catalog', query: 'tagKeys(ri.catalog.main.dataset.1)' });
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ from: 0, to: 1000 }),
+      expect.anything()
+    );
+  });
+});
+
 describe('framesToVariableOptions', () => {
   const option = (text: string, value = text) => ({ text, value });
 

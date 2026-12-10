@@ -66,7 +66,7 @@ export function VariableQueryEditor({ query, onChange }: Props) {
           label="Query"
           labelWidth={10}
           grow
-          tooltip="assets, assets(<search>), datasets, datasets(<search>), datascopes(${asset}), channels(${asset}, ${datascope}), channels(${dataset})"
+          tooltip="assets, assets(<search>), datasets, datasets(<search>), datascopes(${asset}), channels(${asset}, ${datascope}), channels(${dataset}), tagKeys(${dataset}), tagKeys(${asset}, ${datascope}), tagValues(${dataset}, <key>), tagValues(${asset}, ${datascope}, <key>)"
         >
           <Input
             aria-label="Catalog query"

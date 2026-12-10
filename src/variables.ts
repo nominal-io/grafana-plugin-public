@@ -117,8 +117,8 @@ export class NominalVariableSupport extends CustomVariableSupport<DataSource, No
     if (target.mode === 'sql') {
       return runSql(this.datasource, { ...request, requestId: requestId ?? request.requestId }, target);
     }
-    return from(this.datasource.metricFindQuery(target.query, { scopedVars: request.scopedVars, requestId })).pipe(
-      map((data) => ({ data }))
-    );
+    return from(
+      this.datasource.metricFindQuery(target.query, { scopedVars: request.scopedVars, requestId, range: request.range })
+    ).pipe(map((data) => ({ data })));
   }
 }

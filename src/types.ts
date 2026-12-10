@@ -64,7 +64,10 @@ export const isCompleteComputeQuery = (q?: Partial<NominalQuery>) =>
 export const isRegexOperator = (operator: TagFilterOperator) => operator === '=~' || operator === '!~';
 
 /** The label every log line carries for its channel. It is not a tag. */
-const NOMINAL_CHANNEL_LABEL = 'nominal.channel';
+export const NOMINAL_CHANNEL_LABEL = 'nominal.channel';
+
+/** The label that names a series' aggregation when a query asks for several. It is not a tag. */
+export const NOMINAL_AGGREGATION_LABEL = 'nominal.aggregation';
 
 /** The most series a split query returns to a dashboard. */
 export const MAX_SPLIT_SERIES = 500;
@@ -77,6 +80,7 @@ export const HIDDEN_TAG_KEYS = [
   'NOMINAL_CHANNEL',
   '_nominal_ingest_rid',
   NOMINAL_CHANNEL_LABEL,
+  NOMINAL_AGGREGATION_LABEL,
 ];
 
 /** The rows a query uses. A row without values is still being edited, so it is ignored. */

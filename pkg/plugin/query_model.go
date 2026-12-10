@@ -11,6 +11,7 @@ import (
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/grafana/grafana-plugin-sdk-go/data/sqlutil"
 	rids "github.com/nominal-io/nominal-api-go/scout/rids/api"
 	"github.com/palantir/pkg/rid"
@@ -38,6 +39,12 @@ type NominalQueryModel struct {
 
 	// TagFilters narrow the series to those whose tags match every row.
 	TagFilters []TagFilter `json:"tagFilters,omitempty"`
+	// AdHocFilters are the dashboard's ad hoc filters, kept apart from TagFilters so a log query can
+	// leave out one whose arg no line has.
+	AdHocFilters []TagFilter `json:"adHocFilters,omitempty"`
+	// SkipAdHocArgs are the args the first page of a log run found no line with. The run's scroll
+	// pages leave out the ad hoc rows that need them.
+	SkipAdHocArgs []string `json:"skipAdHocArgs,omitempty"`
 
 	// SplitByTags returns one series per combination of these tag values. Ignored for log channels.
 	SplitByTags []string `json:"splitByTags,omitempty"`
@@ -73,6 +80,11 @@ type NominalQueryModel struct {
 
 	// Range is runtime-only: the query's time range.
 	Range backend.TimeRange `json:"-"`
+
+	// logPageSize is runtime-only: the lines a log page holds when not the default.
+	logPageSize int
+	// skippedAdHoc is runtime-only: a notice for each ad hoc row the query cannot use.
+	skippedAdHoc []data.Notice
 }
 
 // ChannelDataType values. These are produced by getChannelDataType (normalizing the
@@ -116,7 +128,7 @@ func (qm NominalQueryModel) datasetTagFilters() []TagFilter {
 	if qm.ChannelDataType == ChannelDataTypeLog {
 		return nil
 	}
-	return qm.TagFilters
+	return qm.filterRows()
 }
 
 type templateSources struct {
@@ -148,8 +160,8 @@ func unresolvedVariableError(value string) error {
 
 // ridFieldError checks a literal or templated RID field against the wanted RID
 // type. raw is the field's text before interpolation, empty for a literal and for
-// queries that reach the backend without it, such as expression panels. An empty
-// literal passes; the caller decides whether the field is required.
+// alert rules. An empty literal passes; the caller decides whether the field is
+// required.
 func ridFieldError(label, ridType, noun, value, raw string) error {
 	if err := unresolvedVariableError(value); err != nil {
 		return err
@@ -208,6 +220,11 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 		return preparedQuery{}, &response
 	}
 
+	// An alert rule has no dashboard variables. One made from a panel keeps the panel's variable names in its
+	// saved query, where they no longer describe the RID fields once the rule is edited.
+	if e.fromAlert {
+		qm.TemplateSources = templateSources{}
+	}
 	e.applyTemplateVariables(&qm)
 
 	if qm.QueryType == "connectionTest" {
@@ -272,6 +289,7 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 		// here instead of a request.
 		if qm.tagFiltersContradict() {
 			response := noMatchResponse(qm)
+			noteSkippedAdHoc(response, qm)
 			return preparedQuery{}, &response
 		}
 		qm.Points = resolvePointBudget(qm.ChannelDataType, q.MaxDataPoints)
@@ -313,10 +331,11 @@ func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
 
 // normalizeTagFilters drops rows that cannot narrow the result, rejects rows with values but no
 // key and rows the channel type cannot use, drops blank split keys and rejects those with an
-// unknown variable, and checks that a log search regex compiles. A `=` row with no values, for
-// example from a variable with no options, is kept so it matches nothing, while `!=`, `=~` and
-// `!~` rows with no values are dropped. It runs after channel
-// inference so the rules see the inferred type.
+// unknown variable, and checks that a log search regex compiles. An ad hoc row the query cannot
+// use is left out with a notice instead, since ad hoc filters reach every panel. A `=` row with no
+// values, for example from a variable with no options, is kept so it matches nothing, while `!=`,
+// `=~` and `!~` rows with no values are dropped. It runs after channel inference so the rules see
+// the inferred type.
 func normalizeTagFilters(qm *NominalQueryModel) error {
 	isLog := qm.ChannelDataType == ChannelDataTypeLog
 	if isLog && qm.LogSearchMode == logSearchRegex && qm.LogSearch != "" {
@@ -325,16 +344,29 @@ func normalizeTagFilters(qm *NominalQueryModel) error {
 		}
 	}
 	rows := make([]TagFilter, 0, len(qm.TagFilters))
-	for _, row := range qm.TagFilters {
-		if len(row.Values) == 0 && (row.Key == "" || row.Operator == tagOpNotIn || row.isRegex()) {
-			continue
-		}
+	for _, row := range usableRows(qm.TagFilters) {
 		if err := tagFilterError(row, isLog); err != nil {
 			return err
 		}
 		rows = append(rows, row)
 	}
 	qm.TagFilters = rows
+	qm.AdHocFilters = slices.DeleteFunc(usableRows(qm.AdHocFilters), func(row TagFilter) bool {
+		err := tagFilterError(row, isLog)
+		if err == nil {
+			return false
+		}
+		// A regex row meant for log panels is expected on other panels, so it is only info.
+		severity := data.NoticeSeverityWarning
+		if row.isRegex() && !isLog {
+			severity = data.NoticeSeverityInfo
+		}
+		qm.skippedAdHoc = append(qm.skippedAdHoc, data.Notice{
+			Severity: severity,
+			Text:     fmt.Sprintf("Ad hoc filter `%s` is not applied. %v", formatTagFilter(row), err),
+		})
+		return true
+	})
 	if !isLog {
 		qm.SplitByTags = slices.DeleteFunc(qm.SplitByTags, func(key string) bool { return strings.TrimSpace(key) == "" })
 		for _, key := range qm.SplitByTags {
@@ -344,6 +376,18 @@ func normalizeTagFilters(qm *NominalQueryModel) error {
 		}
 	}
 	return nil
+}
+
+// usableRows leaves out the rows with no values that cannot narrow the result.
+func usableRows(rows []TagFilter) []TagFilter {
+	return slices.DeleteFunc(slices.Clone(rows), func(row TagFilter) bool {
+		return len(row.Values) == 0 && (row.Key == "" || row.Operator == tagOpNotIn || row.isRegex())
+	})
+}
+
+// filterRows returns the query's own rows followed by the ad hoc rows a log query keeps apart.
+func (qm NominalQueryModel) filterRows() []TagFilter {
+	return slices.Concat(qm.TagFilters, qm.AdHocFilters)
 }
 
 // contradictoryTagFilters reports whether the rows, which are ANDed, can match no series: the
@@ -381,9 +425,9 @@ func tagFilterError(row TagFilter, isLog bool) error {
 	case row.Key == "":
 		return errors.New("A tag filter has values but no tag key.") //nolint:staticcheck // user-facing message
 	case row.Operator != tagOpIn && row.Operator != tagOpNotIn && !isRegex:
-		return fmt.Errorf("Tag filter `%s` uses `%s`, which is not supported. Use `=` with one or more values instead.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
+		return fmt.Errorf("Tag filter `%s` uses `%s`, which is not supported.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
 	case !isLog && isRegex:
-		return fmt.Errorf("Tag filter `%s` uses `%s`, which only log queries support. Use `=` with several values instead.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
+		return fmt.Errorf("Tag filter `%s` uses `%s`, which only log queries support.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
 	case isRegex && len(row.Values) != 1:
 		return fmt.Errorf("Tag filter `%s` with `%s` takes one pattern.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
 	}

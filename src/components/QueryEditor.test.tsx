@@ -1190,6 +1190,18 @@ describe('dataset source', () => {
     }
   );
 
+  // An alert rule made from a panel holds the panel's variable names next to the RIDs they resolved to.
+  it.each([
+    ['an asset on a $dataset query', { ...datasetQuery, templateSources: { datasetRid: '$dataset' } }, 'Asset', 'asset', ASSET_RID],
+    ['a dataset on an $asset query', { ...assetQuery, templateSources: { assetRid: '$asset' } }, 'Dataset', 'dataset', DATASET_A],
+  ] as const)('drops the panel variable names in the alert rule editor when picking %s', async (_, initial, radio, field, rid) => {
+    render(<Host initial={initial as NominalQuery} app={CoreApp.UnifiedAlerting} merge />);
+    await settleEffects();
+    fireEvent.click(screen.getByRole('radio', { name: radio }));
+    await pickOption(`${field}-combobox`, rid);
+    expect((current as { templateSources?: object }).templateSources).toBeUndefined();
+  });
+
   it('opens an asset query in Asset mode, even with an empty datasetRid', async () => {
     await renderEditor({ ...assetQuery, datasetRid: '' });
     expect(screen.getByRole('radio', { name: 'Asset' })).toBeChecked();

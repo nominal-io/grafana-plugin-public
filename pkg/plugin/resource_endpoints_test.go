@@ -1043,6 +1043,35 @@ func callTagRoute(t *testing.T, fake *fakeTagSearchService, path string, body ma
 	return resp.Status, out
 }
 
+// datasetSources returns n sources whose request ids are "0" to "n-1".
+func datasetSources(n int) []tagSearchSource {
+	sources := make([]tagSearchSource, n)
+	for i := range sources {
+		sources[i] = tagSearchSource{DatasetRid: fmt.Sprintf("ri.catalog.main.dataset.%d", i)}
+	}
+	return sources
+}
+
+// valuesByID answers a values request with one page per requested id, taken from pages[id][n] where n is
+// the id's page token, with a next token while later pages remain.
+func valuesByID(pages map[string][][]string) func(tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
+	return func(req tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
+		resp := tagapi.BatchGetAvailableTagValuesResponse{
+			Results: map[string][]api.TagValue{}, NextPageTokens: map[string]api.TagValue{},
+		}
+		for id := range req.Requests {
+			n, _ := strconv.Atoi(string(req.PageTokens[id]))
+			for _, v := range pages[id][n] {
+				resp.Results[id] = append(resp.Results[id], api.TagValue(v))
+			}
+			if n+1 < len(pages[id]) {
+				resp.NextPageTokens[id] = api.TagValue(strconv.Itoa(n + 1))
+			}
+		}
+		return resp, nil
+	}
+}
+
 func TestHandleTagSearchRequest(t *testing.T) {
 	const fromMs, toMs = 1_700_000_000_000, 1_700_000_060_500
 	complete := TagFilter{Key: "site", Operator: tagOpIn, Values: []string{"a", "b"}}
@@ -1056,58 +1085,74 @@ func TestHandleTagSearchRequest(t *testing.T) {
 	}
 	rows := append([]TagFilter{complete}, leftOut...)
 	rows = append(rows, excluded)
+	asset := tagSearchSource{AssetRid: "ri.scout.main.asset.1", DataScopeName: "primary"}
+	dataset := tagSearchSource{DatasetRid: "ri.catalog.main.dataset.1"}
 
 	tests := []struct {
 		name string
 		body map[string]any
-		// want is the dataset both lists are read from.
-		want NominalQueryModel
+		// want are the datasets both lists are read from, by request id.
+		want map[string]NominalQueryModel
 	}{
 		{
 			"asset scope with cascade rows",
-			map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "primary", "channel": "temp", "tagFilters": rows},
-			NominalQueryModel{AssetRid: "ri.scout.main.asset.1", DataScopeName: "primary", TagFilters: []TagFilter{complete, excluded}},
+			map[string]any{"sources": []tagSearchSource{asset}, "channel": "temp", "tagFilters": rows},
+			map[string]NominalQueryModel{"0": {AssetRid: asset.AssetRid, DataScopeName: "primary", TagFilters: []TagFilter{complete, excluded}}},
 		},
 		{
-			"dataset",
-			map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "tagFilters": []TagFilter{complete}},
-			NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", TagFilters: []TagFilter{complete}},
+			"asset and dataset",
+			map[string]any{"sources": []tagSearchSource{asset, dataset, {DatasetRid: "$dataset"}, {AssetRid: "ri.scout.main.asset.2"}}, "tagFilters": []TagFilter{complete}},
+			map[string]NominalQueryModel{
+				"0": {AssetRid: asset.AssetRid, DataScopeName: "primary", TagFilters: []TagFilter{complete}},
+				"1": {DatasetRid: dataset.DatasetRid, TagFilters: []TagFilter{complete}},
+			},
 		},
 	}
 	for _, tt := range tests {
 		for _, route := range []string{"tag-keys", "tag-values"} {
 			t.Run(tt.name+" "+route, func(t *testing.T) {
 				fake := &fakeTagSearchService{
-					keys: func(tagapi.GetAvailableTagKeysRequest) tagapi.GetAvailableTagKeysResponse {
-						return tagapi.GetAvailableTagKeysResponse{}
+					keys: func(tagapi.BatchGetAvailableTagKeysRequest) (tagapi.BatchGetAvailableTagKeysResponse, error) {
+						return tagapi.BatchGetAvailableTagKeysResponse{}, nil
 					},
-					values: func(tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse {
-						return tagapi.GetAvailableTagValuesResponse{}
+					values: func(tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
+						return tagapi.BatchGetAvailableTagValuesResponse{}, nil
 					},
 				}
 				body := map[string]any{"key": "site", "from": fromMs, "to": toMs}
 				for k, v := range tt.body {
 					body[k] = v
 				}
-				if status, _ := callTagRoute(t, fake, route, body); status != http.StatusOK {
-					t.Fatalf("status = %d", status)
+				if status, got := callTagRoute(t, fake, route, body); status != http.StatusOK || got.TotalSources != len(tt.want) {
+					t.Fatalf("status = %d, totalSources = %d; want 200 and %d", status, got.TotalSources, len(tt.want))
 				}
 
-				var scope computeapi1.Dataset
+				scopes := map[string]computeapi1.Dataset{}
 				var filters tagapi.TagSearchFilters
 				var pageSize *int
 				if route == "tag-keys" {
 					got := fake.keyRequests[0]
-					scope, filters, pageSize = got.Scope, got.Filters, got.PageSize
+					for id, e := range got.Requests {
+						scopes[id] = e.Scope
+					}
+					filters, pageSize = got.Filters, got.PageSize
 				} else {
 					got := fake.valRequests[0]
-					scope, filters, pageSize = got.Scope, got.Filters, got.PageSize
+					for id, e := range got.Requests {
+						scopes[id] = e.Scope
+					}
+					filters, pageSize = got.Filters, got.PageSize
 					if got.TagName != "site" {
 						t.Errorf("tagName = %q, want site", got.TagName)
 					}
 				}
-				if !reflect.DeepEqual(scope, buildDataset(tt.want)) {
-					t.Errorf("scope = %+v, want the query's dataset for %+v", scope, tt.want)
+				if len(scopes) != len(tt.want) {
+					t.Errorf("searched %d sources, want %d", len(scopes), len(tt.want))
+				}
+				for id, want := range tt.want {
+					if !reflect.DeepEqual(scopes[id], buildDataset(want)) {
+						t.Errorf("scope %s = %+v, want the query's dataset for %+v", id, scopes[id], want)
+					}
 				}
 				if filters.Range.Start.Seconds != 1_700_000_000 || filters.Range.End.Seconds != 1_700_000_060 || filters.Range.End.Nanos != 500_000_000 {
 					t.Errorf("range = %+v", filters.Range)
@@ -1125,47 +1170,148 @@ func TestHandleTagSearchRequest(t *testing.T) {
 }
 
 func TestHandleTagValuesPaging(t *testing.T) {
-	// serve answers page n of a stream with pages of tagSearchPageSize values, ending after last pages (0 means never).
-	serve := func(last int) func(tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse {
-		return func(req tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse {
-			n := 0
-			if req.NextPageToken != nil {
-				n, _ = strconv.Atoi(string(*req.NextPageToken))
-			}
-			page := make([]api.TagValue, tagSearchPageSize)
-			for i := range page {
-				page[i] = api.TagValue(fmt.Sprintf("v%05d", n*tagSearchPageSize+i))
-			}
-			resp := tagapi.GetAvailableTagValuesResponse{Results: page}
-			if last == 0 || n+1 < last {
-				resp.NextPageToken = new(api.TagValue(strconv.Itoa(n + 1)))
-			}
-			return resp
+	pageOf := func(from, n int) []string {
+		page := make([]string, n)
+		for i := range page {
+			page[i] = fmt.Sprintf("v%05d", from+i)
 		}
+		return page
+	}
+	// endless gives every page tagSearchPageSize new values, for as many pages as the cap needs and one more.
+	endless := make([][]string, tagSearchMaxResults/tagSearchPageSize+1)
+	for i := range endless {
+		endless[i] = pageOf(i*tagSearchPageSize, tagSearchPageSize)
 	}
 	tests := []struct {
 		name       string
-		lastPage   int
+		sources    int
+		pages      map[string][][]string
 		wantCalls  int
 		wantValues int
+		// wantLastIDs is how many sources the last request still asks about.
+		wantLastIDs int
 	}{
-		{"stops at the last page", 3, 3, 3000},
-		{"stops at the cap while pages remain", 0, tagSearchMaxResults / tagSearchPageSize, tagSearchMaxResults},
+		{"stops at the last page", 1, map[string][][]string{"0": {pageOf(0, 3), pageOf(3, 3), pageOf(6, 3)}}, 3, 9, 1},
+		{"drops finished sources from later requests", 2,
+			map[string][][]string{"0": {pageOf(0, 2), pageOf(2, 2), pageOf(4, 2)}, "1": {pageOf(100, 2)}}, 3, 8, 1},
+		{"counts a shared value once", 2, map[string][][]string{"0": {{"a", "b"}}, "1": {{"b", "c"}}}, 1, 3, 2},
+		{"stops at the cap while pages remain", 1, map[string][][]string{"0": endless}, tagSearchMaxResults / tagSearchPageSize, tagSearchMaxResults, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeTagSearchService{values: serve(tt.lastPage)}
-			status, got := callTagRoute(t, fake, "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "key": "site", "from": 1, "to": 2})
+			fake := &fakeTagSearchService{values: valuesByID(tt.pages)}
+			status, got := callTagRoute(t, fake, "tag-values", map[string]any{"sources": datasetSources(tt.sources), "key": "site", "from": 1, "to": 2})
 			if status != http.StatusOK || len(got.Values) != tt.wantValues || len(fake.valRequests) != tt.wantCalls {
 				t.Errorf("status = %d, values = %d, calls = %d; want %d values, %d calls",
 					status, len(got.Values), len(fake.valRequests), tt.wantValues, tt.wantCalls)
+			}
+			if last := fake.valRequests[len(fake.valRequests)-1]; len(last.Requests) != tt.wantLastIDs {
+				t.Errorf("last request asks about %d sources, want %d", len(last.Requests), tt.wantLastIDs)
 			}
 		})
 	}
 }
 
+func TestHandleTagSearchBatches(t *testing.T) {
+	fake := &fakeTagSearchService{keys: func(req tagapi.BatchGetAvailableTagKeysRequest) (tagapi.BatchGetAvailableTagKeysResponse, error) {
+		resp := tagapi.BatchGetAvailableTagKeysResponse{Results: map[string][]api.TagName{}}
+		for id := range req.Requests {
+			resp.Results[id] = []api.TagName{"site", api.TagName("key" + id)}
+		}
+		return resp, nil
+	}}
+	status, got := callTagRoute(t, fake, "tag-keys", map[string]any{"sources": datasetSources(101), "from": 1, "to": 2})
+	var sizes []int
+	for _, req := range fake.keyRequests {
+		sizes = append(sizes, len(req.Requests))
+	}
+	slices.Sort(sizes)
+	if status != http.StatusOK || !slices.Equal(sizes, []int{1, tagSearchBatchSize}) {
+		t.Fatalf("status = %d, call sizes = %v; want 200 and calls of 1 and 100 sources", status, sizes)
+	}
+	if got.TotalSources != 101 || got.FailedSources != 0 || len(got.Values) != 102 {
+		t.Errorf("response has %d values, %d of %d sources failed; want 102 values and no failures", len(got.Values), got.FailedSources, got.TotalSources)
+	}
+}
+
+func TestHandleTagSearchFailures(t *testing.T) {
+	// failing makes any request that includes one of the source ids fail with status, like a batch
+	// with an unreadable scope.
+	failing := func(status int, bad []string) func(tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
+		return func(req tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
+			for id := range req.Requests {
+				if slices.Contains(bad, id) {
+					return tagapi.BatchGetAvailableTagValuesResponse{}, &apiError{Status: status, ErrorName: "scope " + id + " cannot be read"}
+				}
+			}
+			resp := tagapi.BatchGetAvailableTagValuesResponse{Results: map[string][]api.TagValue{}}
+			for id := range req.Requests {
+				resp.Results[id] = []api.TagValue{api.TagValue("v" + id)}
+			}
+			return resp, nil
+		}
+	}
+	ids := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = strconv.Itoa(i)
+		}
+		return out
+	}
+	const forbidden = http.StatusForbidden
+	tests := []struct {
+		name       string
+		sources    int
+		status     int
+		bad        []string
+		wantStatus int
+		wantValues []string
+		wantFailed int
+		wantCalls  int
+	}{
+		{"one unreadable source among several", 4, forbidden, []string{"2"}, http.StatusOK, []string{"v0", "v1", "v3"}, 1, 5},
+		{"two unreadable sources", 5, forbidden, []string{"1", "3"}, http.StatusOK, []string{"v0", "v2", "v4"}, 2, 9},
+		{"the only source is unreadable", 1, forbidden, []string{"0"}, forbidden, nil, 1, 1},
+		{"every source is unreadable", 3, forbidden, []string{"0", "1", "2"}, forbidden, nil, 3, 5},
+		{"an error every call hits is not split", 4, http.StatusUnauthorized, ids(4), http.StatusUnauthorized, nil, 4, 1},
+		{"the split budget runs out", 40, forbidden, ids(40), forbidden, nil, 40, tagSearchSplitBudget},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeTagSearchService{values: failing(tt.status, tt.bad)}
+			status, got := callTagRoute(t, fake, "tag-values", map[string]any{"sources": datasetSources(tt.sources), "key": "site", "from": 1, "to": 2})
+			if status != tt.wantStatus || len(fake.valRequests) != tt.wantCalls {
+				t.Errorf("status = %d, calls = %d; want %d, %d", status, len(fake.valRequests), tt.wantStatus, tt.wantCalls)
+			}
+			if tt.wantStatus != http.StatusOK {
+				return
+			}
+			slices.Sort(got.Values)
+			if !slices.Equal(got.Values, tt.wantValues) || got.FailedSources != tt.wantFailed || got.TotalSources != tt.sources || got.Error == "" {
+				t.Errorf("response = %+v, want values %v with %d of %d sources failed and an error", got, tt.wantValues, tt.wantFailed, tt.sources)
+			}
+		})
+	}
+}
+
+func TestHandleTagSearchCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &fakeTagSearchService{values: func(tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
+		cancel()
+		return tagapi.BatchGetAvailableTagValuesResponse{}, context.Canceled
+	}}
+	ds := newTestDatasource("https://api.test.com", nil, nil)
+	ds.tagSearchService = fake
+	body := mustMarshal(map[string]any{"sources": datasetSources(5), "key": "site", "from": 1, "to": 2})
+	status := callResourceWithContext(t, ctx, ds, &backend.CallResourceRequest{Path: "tag-values", Method: "POST", Body: body}).Status
+	if status != http.StatusBadGateway || len(fake.valRequests) != 1 {
+		t.Errorf("status = %d, calls = %d; want an error after one call, with no per-source retries", status, len(fake.valRequests))
+	}
+}
+
 func TestHandleTagSearchWithoutASearchableSource(t *testing.T) {
 	const ok, bad = http.StatusOK, http.StatusBadRequest
+	dataset := []tagSearchSource{{DatasetRid: "ri.catalog.main.dataset.1"}}
 	// Rows that expect 200 get a time range; a 400 row sets its own.
 	tests := []struct {
 		name       string
@@ -1173,18 +1319,19 @@ func TestHandleTagSearchWithoutASearchableSource(t *testing.T) {
 		body       map[string]any
 		wantStatus int
 	}{
-		{"leftover variable in the asset RID", "tag-keys", map[string]any{"assetRid": "$asset", "dataScopeName": "primary"}, ok},
-		{"leftover variable in the scope", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "${scope}"}, ok},
-		{"leftover variable in the dataset", "tag-values", map[string]any{"datasetRid": "$dataset", "key": "site"}, ok},
-		{"leftover variable in the key", "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "key": "$key"}, ok},
+		{"leftover variable in the asset RID", "tag-keys", map[string]any{"sources": []tagSearchSource{{AssetRid: "$asset", DataScopeName: "primary"}}}, ok},
+		{"leftover variable in the scope", "tag-keys", map[string]any{"sources": []tagSearchSource{{AssetRid: "ri.scout.main.asset.1", DataScopeName: "${scope}"}}}, ok},
+		{"leftover variable in the dataset", "tag-values", map[string]any{"sources": []tagSearchSource{{DatasetRid: "$dataset"}}, "key": "site"}, ok},
+		{"leftover variable in the key", "tag-values", map[string]any{"sources": dataset, "key": "$key"}, ok},
+		{"leftover variable in the channel", "tag-keys", map[string]any{"sources": dataset, "channel": "$channel"}, ok},
 		{"nothing set", "tag-keys", map[string]any{}, ok},
-		{"asset without a scope", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1"}, ok},
-		{"rows with no common value", "tag-keys", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "tagFilters": []TagFilter{{"site", "=", []string{"a"}}, {"site", "=", []string{"b"}}}}, ok},
-		{"rows that exclude every allowed value", "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "key": "mode", "tagFilters": []TagFilter{{"site", "=", []string{"a"}}, {"site", "!=", []string{"a"}}}}, ok},
-		{"typed scope that contradicts the asset's", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "primary", "tagFilters": []TagFilter{{"DATA_SCOPE", "=", []string{"other"}}}}, ok},
-		{"typed asset that contradicts the query's", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "primary", "tagFilters": []TagFilter{{"ASSET_RID", "!=", []string{"ri.scout.main.asset.1"}}}}, ok},
-		{"values without a key", "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "from": 1, "to": 2}, bad},
-		{"missing range", "tag-keys", map[string]any{"datasetRid": "ri.catalog.main.dataset.1"}, bad},
+		{"asset without a scope", "tag-keys", map[string]any{"sources": []tagSearchSource{{AssetRid: "ri.scout.main.asset.1"}}}, ok},
+		{"rows with no common value", "tag-keys", map[string]any{"sources": dataset, "tagFilters": []TagFilter{{"site", "=", []string{"a"}}, {"site", "=", []string{"b"}}}}, ok},
+		{"rows that exclude every allowed value", "tag-values", map[string]any{"sources": dataset, "key": "mode", "tagFilters": []TagFilter{{"site", "=", []string{"a"}}, {"site", "!=", []string{"a"}}}}, ok},
+		{"typed scope that contradicts the asset's", "tag-keys", map[string]any{"sources": []tagSearchSource{{AssetRid: "ri.scout.main.asset.1", DataScopeName: "primary"}}, "tagFilters": []TagFilter{{"DATA_SCOPE", "=", []string{"other"}}}}, ok},
+		{"typed asset that contradicts the query's", "tag-keys", map[string]any{"sources": []tagSearchSource{{AssetRid: "ri.scout.main.asset.1", DataScopeName: "primary"}}, "tagFilters": []TagFilter{{"ASSET_RID", "!=", []string{"ri.scout.main.asset.1"}}}}, ok},
+		{"values without a key", "tag-values", map[string]any{"sources": dataset, "from": 1, "to": 2}, bad},
+		{"missing range", "tag-keys", map[string]any{"sources": dataset}, bad},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1204,10 +1351,10 @@ func TestHandleTagSearchWithoutASearchableSource(t *testing.T) {
 }
 
 func TestHandleTagSearchRangeFromTheEpoch(t *testing.T) {
-	fake := &fakeTagSearchService{keys: func(tagapi.GetAvailableTagKeysRequest) tagapi.GetAvailableTagKeysResponse {
-		return tagapi.GetAvailableTagKeysResponse{Results: []api.TagName{"site"}}
+	fake := &fakeTagSearchService{keys: func(tagapi.BatchGetAvailableTagKeysRequest) (tagapi.BatchGetAvailableTagKeysResponse, error) {
+		return tagapi.BatchGetAvailableTagKeysResponse{Results: map[string][]api.TagName{"0": {"site"}}}, nil
 	}}
-	status, got := callTagRoute(t, fake, "tag-keys", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "from": 0, "to": 2})
+	status, got := callTagRoute(t, fake, "tag-keys", map[string]any{"sources": datasetSources(1), "from": 0, "to": 2})
 	if status != http.StatusOK || !reflect.DeepEqual(got.Values, []string{"site"}) {
 		t.Errorf("status = %d, values = %v; want 200 and [site]", status, got.Values)
 	}

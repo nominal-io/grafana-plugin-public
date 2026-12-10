@@ -165,6 +165,11 @@ Chain variables by referencing earlier ones with `${var}`. For example, define `
 - `channels(${asset}, , $__searchFilter)` searches channels across all supported data scopes on the selected asset. The second argument is intentionally empty.
 - `channels(${asset}, $__searchFilter)` is a shortcut for unscoped dynamic channel search, equivalent to `channels(${asset}, , $__searchFilter)`.
 - `channels(${dataset})` returns the channels of the selected dataset. Chain it under a `datasets` variable named `dataset`. `channels(${dataset}, $__searchFilter)` adds dynamic dropdown search. A data scope argument is ignored, except that one naming a variable that does not exist returns an empty list, as it does for assets. `datascopes` of a dataset RID is empty.
+- `tagKeys(${dataset})` returns the tag keys on the series of the selected dataset. For an asset, name the data scope too: `tagKeys(${asset}, ${datascope})`.
+- `tagValues(${dataset}, system_id)` returns the values of the `system_id` tag on the dataset's series. For an asset, add the data scope: `tagValues(${asset}, ${datascope}, system_id)`. The key can be a variable, such as `tagValues(${dataset}, ${key})` under a `tagKeys` variable named `key`.
+- Tag queries search the dashboard time range. Set the variable's **Refresh** to **On time range change** so the options follow it. They need a single dataset or asset, return nothing while an argument is unresolved, and leave out Nominal's internal tag keys. Options are sorted naturally and stop at 10,000.
+
+For example, `tagValues(${dataset}, system_id)` under a variable named `drone` lists the drones in a flight dataset. Use `system_id = $drone` as a tag filter on a query, or turn on **Repeat options** to get one panel per selected drone.
 
 Asset and dataset search also accept fixed text, such as `assets:engine` or `datasets:engine`. Channel search takes only `$__searchFilter`; to narrow a channel list to fixed text, use the variable's **Regex** option. `assets()` is equivalent to `assets`, and `assets:$__searchFilter` is equivalent to `assets($__searchFilter)`. The same holds for `datasets`.
 
@@ -184,6 +189,28 @@ A channel query reads everything between the asset and `$__searchFilter` as the 
 ### SQL variable queries
 
 Choose **SQL** mode to fill a variable from Nominal SQL. Return one column to use each row as both label and value, or return columns named `__text` and `__value` for a separate label. Write `$__searchFilter` in the SQL to search as the user types in the dropdown. It is empty until they type. See [Dashboard variables](https://github.com/nominal-io/grafana-plugin-public/blob/main/docs/sql.md#dashboard-variables) for how values are converted, examples that filter a panel by asset and search assets by name, and what happens after a downgrade.
+
+### Ad hoc filters
+
+An **Ad hoc filters** variable on this data source adds tag filters to every Compute query on a numeric, string, or log channel in the dashboard. They are appended to each query's own filter rows and combined with AND. SQL queries ignore them, and so do queries in a panel that uses the **Mixed** data source. On Grafana 13.0 and later, with the `dashboardNewLayouts` feature (on by default), a panel set to **Mixed** whose queries all use this data source loads as a normal panel, so it gets the filters. A panel that combines several data sources does not, on any version. Alert rules do not carry them. Opening a panel in Explore turns the filters the panel applied into filter rows on the copied queries. A filter the panel left out, such as a log filter on an arg no line has, is not copied.
+
+- `=`, `!=`, `=|` (one of), and `!=|` (none of) work on every query. Use `=|` to match several values.
+- `=~` and `!~` work on log queries only. A numeric or string panel leaves them out and shows a warning that names them.
+- `<`, `>`, `<=`, and `>=` work on no query. Every panel leaves them out with a warning. For several values, use `=|`.
+- A filter that matches everything, such as `=~ .*` or an All selection, is ignored. So is a filter on `nominal.channel`, the label every log line carries for its channel, or on `nominal.aggregation`, the label of a series' aggregation.
+- Values go through dashboard variable substitution, like the values in a query's own filter rows.
+- On a numeric or string panel, filters apply to series tags: a key that the panel's source lacks gives no data for `=`, with a warning that names the filters, and changes nothing for `!=`. On a log panel, filters apply to line args: a `=` or `=~` filter on an arg that no line in the time range has is left out, and the panel shows a notice that names it. Scroll pages keep that choice, and each refresh checks again.
+
+The key and value dropdowns suggest tags from the sources of the dashboard's queries on this data source: each asset data scope or dataset, one per value of a multi-value variable. Suggestions are narrowed by the other filters, stop at 10,000, and leave out the hidden keys listed under [Tag filters](#tag-filters). Only Compute queries on numeric and string channels add suggestions, and queries in a **Mixed** panel add none, except a **Mixed** panel that loads as a normal panel on Grafana 13.0 and later, as described above. When some sources cannot be searched, the suggestions from the others still show, with a warning on the variable. In Grafana 12 with Scenes disabled there are no suggestions, but you can still type keys and values.
+
+In Explore, the log details "filter for" and "filter out" buttons add, flip, or remove a filter row on Compute log queries. SQL queries and internal labels are not affected. On a dashboard, the same buttons in a Logs panel add the label as an ad hoc filter, such as `level = error`.
+
+Table cells have no filter buttons by default. To filter a dashboard by clicking a tag value in a table, split the query by the tag and set up the table panel:
+
+1. Add the **Labels to fields** transformation, then **Merge series/tables**. The table gets one column per split key.
+2. Add a field override for the tag columns (**Fields with name**, for example `vehicle`) with the property **Standard options > Cross-filter** in Grafana 13.4 (**Filter from values** in 13.3, **Filterable** in 13.1 and 13.2, **Ad-hoc filterable** before 13.1). Leave it off the time and value columns.
+
+Clicking a `vehicle` cell then offers "filter for value" and "filter out value", which add `vehicle = <value>` or `vehicle != <value>` to the dashboard's ad hoc filters.
 
 ### Common patterns
 

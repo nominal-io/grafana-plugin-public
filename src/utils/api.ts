@@ -1,3 +1,4 @@
+import { TimeRange } from '@grafana/data';
 import { getBackendSrv } from '@grafana/runtime';
 import resourceRoutes from '../resourceRoutes.json';
 import { naturalCompare } from './naturalCompare';
@@ -197,46 +198,48 @@ export const fetchDatasetsByRid = async (datasourceUrl: string, rids: string[]):
   return response ?? [];
 };
 
-/** Names the source like a query does. Rows that are not `=` or `!=`, or are incomplete, are ignored.
- *  `from` and `to` are epoch milliseconds, as `TimeRange.from.valueOf()` gives. */
-export interface TagSearchSource {
+/** Names a source like a query does. */
+export interface TagSource {
   assetRid?: string;
   dataScopeName?: string;
   datasetRid?: string;
+}
+
+/** Searches the tags of the series that all the sources hold. Rows that are not `=` or `!=`, or are
+ *  incomplete, are ignored. `from` and `to` are epoch milliseconds, as `TimeRange.from.valueOf()` gives. */
+export interface TagSearch {
+  sources: TagSource[];
   channel?: string;
   tagFilters: TagFilter[];
   from: number;
   to: number;
+  /** Lists this key's values instead of the keys. */
+  key?: string;
 }
 
-/** The fields of a tag search that name the source. */
-export type TagSource = Pick<TagSearchSource, 'assetRid' | 'dataScopeName' | 'datasetRid'>;
+/** The values found in the sources that could be searched. `failedSources` counts the others and
+ *  `error` describes the first failure. */
+export interface TagList {
+  values: string[];
+  totalSources: number;
+  failedSources?: number;
+  error?: string;
+}
 
-/** Lists the tag keys of the source's series, hidden keys removed, sorted naturally. */
-export const fetchTagKeys = async (
-  datasourceUrl: string,
-  source: TagSearchSource,
-  requestId?: string
-): Promise<string[]> =>
-  (
-    await getBackendSrv().post<{ values: string[] }>(`${datasourceUrl}/${resourceRoutes.tagKeys}`, source, {
-      requestId,
-    })
-  ).values
-    .filter((k) => !HIDDEN_TAG_KEYS.includes(k))
-    .sort(naturalCompare);
+const DEFAULT_TAG_RANGE_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** Lists the values of one tag key across the source's series, sorted naturally. */
-export const fetchTagValues = async (
-  datasourceUrl: string,
-  source: TagSearchSource,
-  key: string,
-  requestId?: string
-): Promise<string[]> =>
-  (
-    await getBackendSrv().post<{ values: string[] }>(
-      `${datasourceUrl}/${resourceRoutes.tagValues}`,
-      { ...source, key },
-      { requestId }
-    )
-  ).values.sort(naturalCompare);
+/** The time window for a tag search: the given range, or the last 30 days when there is none. */
+export const tagSearchRange = (range?: TimeRange) => {
+  const to = range ? range.to.valueOf() : Date.now();
+  return { from: range ? range.from.valueOf() : to - DEFAULT_TAG_RANGE_MS, to };
+};
+
+/** Lists the tag keys, or the values of `search.key`, across the sources' series, sorted naturally. A key list
+ *  leaves out the hidden keys. */
+export const fetchTags = async (datasourceUrl: string, search: TagSearch, requestId?: string): Promise<TagList> => {
+  const forKeys = search.key === undefined;
+  const route = forKeys ? resourceRoutes.tagKeys : resourceRoutes.tagValues;
+  const list = await getBackendSrv().post<TagList>(`${datasourceUrl}/${route}`, search, { requestId });
+  const values = forKeys ? list.values.filter((k) => !HIDDEN_TAG_KEYS.includes(k)) : list.values;
+  return { ...list, values: values.sort(naturalCompare) };
+};
