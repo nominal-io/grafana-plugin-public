@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.1](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.17.0...nominal-grafana-plugin@0.17.1) (2026-12-10)
+
+
+### Chores
+
+* **deps:** update Node to 24 ([#294](https://github.com/nominal-io/grafana-plugin-public/issues/294)) ([f1f4a60](https://github.com/nominal-io/grafana-plugin-public/commit/f1f4a6078f4c07b2b8d4283e4f56266de6c81e3a))
+
 ## [0.17.0](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.16.0...nominal-grafana-plugin@0.17.0) (2026-12-10)
 
 
