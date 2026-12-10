@@ -61,13 +61,6 @@ type NominalQueryModel struct {
 	// Query parameters
 	QueryType string `json:"queryType"`
 
-	// Template variables support
-	TemplateVariables map[string]interface{} `json:"templateVariables,omitempty"`
-
-	// Legacy support
-	QueryText string  `json:"queryText"`
-	Constant  float64 `json:"constant"`
-
 	// ScrollID names the line a Logs scroll page should continue from; the frontend sets it.
 	// ScrollNewer marks a page that reads newer lines.
 	ScrollID    string `json:"scrollId,omitempty"`
@@ -218,9 +211,7 @@ func ridFieldError(label, ridType, noun, value, raw string) error {
 type preparedQueryKind int
 
 const (
-	preparedQueryConnectionTest preparedQueryKind = iota
-	preparedQueryLegacy
-	preparedQueryBatchable
+	preparedQueryBatchable preparedQueryKind = iota
 	preparedQuerySQL
 	preparedQueryEvents
 )
@@ -250,11 +241,6 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 	// saved query, where they no longer describe the RID fields once the rule is edited.
 	if e.fromAlert {
 		qm.TemplateSources = templateSources{}
-	}
-	e.applyTemplateVariables(&qm)
-
-	if qm.QueryType == "connectionTest" {
-		return preparedQuery{Query: q, Model: qm, Kind: preparedQueryConnectionTest}, nil
 	}
 	if qm.QueryType == queryTypeSQL {
 		sql, err := sqlutil.GetQuery(q)
@@ -316,40 +302,36 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 		return preparedQuery{}, &response
 	}
 
-	if qm.hasComputeSource() {
-		missed := false
-		if qm.Run != nil {
-			if qm.ChannelDataType == ChannelDataTypeLog {
-				// A scroll page reads from its line, which can lie outside Grafana's range.
-				q.TimeRange, _ = logPageRange(q.TimeRange, qm)
-			}
-			clipped := qm.Run.clip(q.TimeRange)
-			from, to := clipped.From.UnixMilli(), clipped.To.UnixMilli()
-			missed = from > to
-			// The server reads only the run's points, so an overlap too short to bucket is sent as the
-			// whole range: a range that touches the run, or a run shorter than a millisecond.
-			if from < to {
-				q.TimeRange = clipped
-			}
+	missed := false
+	if qm.Run != nil {
+		if qm.ChannelDataType == ChannelDataTypeLog {
+			// A scroll page reads from its line, which can lie outside Grafana's range.
+			q.TimeRange, _ = logPageRange(q.TimeRange, qm)
 		}
-		// Rows that contradict each other match no series, so they get the no-data notice
-		// here instead of a request.
-		if qm.tagFiltersContradict() {
-			response := noMatchResponse(qm)
-			noteSkippedAdHoc(response, qm)
-			setRunWindow(response.Frames, qm, missed)
-			return preparedQuery{}, &response
+		clipped := qm.Run.clip(q.TimeRange)
+		from, to := clipped.From.UnixMilli(), clipped.To.UnixMilli()
+		missed = from > to
+		// The server reads only the run's points, so an overlap too short to bucket is sent as the
+		// whole range: a range that touches the run, or a run shorter than a millisecond.
+		if from < to {
+			q.TimeRange = clipped
 		}
-		if missed {
-			response := runMissResponse(qm)
-			return preparedQuery{}, &response
-		}
-		qm.Points = resolvePointBudget(qm.ChannelDataType, q.MaxDataPoints)
-		qm.Range = q.TimeRange
-		return preparedQuery{Query: q, Model: qm, Kind: preparedQueryBatchable}, nil
 	}
-
-	return preparedQuery{Query: q, Model: qm, Kind: preparedQueryLegacy}, nil
+	// Rows that contradict each other match no series, so they get the no-data notice
+	// here instead of a request.
+	if qm.tagFiltersContradict() {
+		response := noMatchResponse(qm)
+		noteSkippedAdHoc(response, qm)
+		setRunWindow(response.Frames, qm, missed)
+		return preparedQuery{}, &response
+	}
+	if missed {
+		response := runMissResponse(qm)
+		return preparedQuery{}, &response
+	}
+	qm.Points = resolvePointBudget(qm.ChannelDataType, q.MaxDataPoints)
+	qm.Range = q.TimeRange
+	return preparedQuery{Query: q, Model: qm, Kind: preparedQueryBatchable}, nil
 }
 
 // resolveRun fetches the query's run and checks it against the asset. A run alone takes the asset
@@ -541,65 +523,12 @@ func tagFilterError(row TagFilter, isLog bool) error {
 	return nil
 }
 
-// interpolateTemplateVariables replaces template variables in strings.
-// It supports both ${var} and $var syntax. The ${var} form is processed first
-// so that a bare $var replacement cannot accidentally corrupt a ${othervar}
-// token that happens to share a prefix (e.g. key "o" must not match inside
-// "${othervar}"). The bare $var form uses a word-boundary regex so it only
-// matches when the key name ends at a non-word character (or end-of-string).
-func interpolateTemplateVariables(input string, variables map[string]interface{}) string {
-	if variables == nil {
-		return input
-	}
-
-	result := input
-	for key, value := range variables {
-		valueStr := fmt.Sprintf("%v", value)
-
-		// Replace ${var} form first (unambiguous).
-		result = strings.ReplaceAll(result, fmt.Sprintf("${%s}", key), valueStr)
-
-		// Replace bare $var form only as a whole token: must not be immediately
-		// followed by a word character so that $foo does not match inside $foobar.
-		bareRe := regexp.MustCompile(`\$` + regexp.QuoteMeta(key) + `(\W|$)`)
-		result = bareRe.ReplaceAllStringFunc(result, func(match string) string {
-			// Preserve any trailing non-word character that was part of the match.
-			suffix := match[len("$"+key):]
-			return valueStr + suffix
-		})
-	}
-
-	return result
-}
-
-// applyTemplateVariables applies template variable interpolation to query fields.
-//
-// Defense-in-depth: Grafana's SDK resolves dashboard template variables before
-// the query JSON reaches the backend in most panel flows, so by the time
-// QueryData is called the variables in qm.AssetRid / qm.Channel etc. are
-// usually already substituted. However, variables passed explicitly via the
-// TemplateVariables field of the query model (populated by the frontend for
-// variable-panel queries and programmatic calls) are NOT resolved by the SDK,
-// so this server-side pass is still needed for those paths.
-func (e *NominalQueryExecution) applyTemplateVariables(qm *NominalQueryModel) {
-	if qm.TemplateVariables == nil {
-		return
-	}
-
-	qm.DatasetRid = interpolateTemplateVariables(qm.DatasetRid, qm.TemplateVariables)
-	qm.AssetRid = interpolateTemplateVariables(qm.AssetRid, qm.TemplateVariables)
-	qm.RunRid = interpolateTemplateVariables(qm.RunRid, qm.TemplateVariables)
-	qm.Channel = interpolateTemplateVariables(qm.Channel, qm.TemplateVariables)
-	qm.DataScopeName = interpolateTemplateVariables(qm.DataScopeName, qm.TemplateVariables)
-	qm.QueryText = interpolateTemplateVariables(qm.QueryText, qm.TemplateVariables)
-}
-
 // hasComputeSource reports whether the query names a channel on a dataset, an asset or a run.
 func (qm NominalQueryModel) hasComputeSource() bool {
 	return qm.Channel != "" && (qm.DatasetRid != "" || qm.AssetRid != "" || qm.RunRid != "")
 }
 
-// validateQuery validates query parameters similar to pure-ts implementation
+// validateQuery checks that a compute query names a channel and a source.
 func (e *NominalQueryExecution) validateQuery(qm NominalQueryModel) error {
 	if err := ridFieldError("Dataset", "dataset", "a dataset RID", qm.DatasetRid, qm.TemplateSources.DatasetRid); err != nil {
 		return err
@@ -619,25 +548,16 @@ func (e *NominalQueryExecution) validateQuery(qm NominalQueryModel) error {
 		return errors.New("A query reads from a dataset, or from an asset or a run, not both.") //nolint:staticcheck // user-facing message
 	}
 
-	// Check if we have either Nominal-specific fields or legacy fields
-	hasNominalQuery := qm.hasComputeSource()
-	hasLegacyQuery := qm.QueryText != ""
-	hasConstantQuery := qm.Constant != 0
-
-	if !hasNominalQuery && !hasLegacyQuery && !hasConstantQuery {
-		return fmt.Errorf("query must have either dataset/channel or asset/channel parameters, query text, or constant value")
+	if !qm.hasComputeSource() {
+		return fmt.Errorf("query must have a channel and an asset, run or dataset")
 	}
-
-	// Validate Nominal query fields
-	if hasNominalQuery {
-		if strings.TrimSpace(qm.Channel) == "" {
-			return fmt.Errorf("channel cannot be empty")
-		}
-		// The compute API needs the data scope to locate an asset's channel; a dataset has none.
-		// The frontend filterQuery also enforces this; this is defense-in-depth.
-		if (qm.AssetRid != "" || qm.RunRid != "") && strings.TrimSpace(qm.DataScopeName) == "" {
-			return fmt.Errorf("dataScopeName is required for asset/channel queries")
-		}
+	if strings.TrimSpace(qm.Channel) == "" {
+		return fmt.Errorf("channel cannot be empty")
+	}
+	// The compute API needs the data scope to locate an asset's channel; a dataset has none.
+	// The frontend filterQuery also enforces this; this is defense-in-depth.
+	if (qm.AssetRid != "" || qm.RunRid != "") && strings.TrimSpace(qm.DataScopeName) == "" {
+		return fmt.Errorf("dataScopeName is required for asset/channel queries")
 	}
 
 	return nil
