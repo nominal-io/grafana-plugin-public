@@ -57,21 +57,18 @@ func alignedBucketRange(timeRange backend.TimeRange, n int) (aligned backend.Tim
 	return backend.TimeRange{From: time.Unix(0, start), To: time.Unix(0, end)}, true
 }
 
-// enumBucketCount lowers n until to falls strictly inside a bucket. Enum buckets
-// sit at multiples of (to - from) / n since the epoch, and a bucket starting
-// exactly at to would hold only a sample at to.
-func enumBucketCount(timeRange backend.TimeRange, n int) int {
-	from, to := timeRange.From.UnixNano(), timeRange.To.UnixNano()
-	// Every width divides 0, so with to at the epoch the loop would drop to one bucket.
-	if to == 0 {
-		return n
+// bucketFilterBounds returns the time range filter for a request widened to requestRange.
+// Dashboards keep whole edge buckets so edge values hold steady as the range moves. The
+// request end is inclusive and starts a bucket of its own, so they stop 1 ns before it.
+// Alerts evaluate exactly their window.
+func (e *NominalQueryExecution) bucketFilterBounds(timeRange, requestRange backend.TimeRange) (start, end *computeapi.TimestampConstant) {
+	literal := func(t time.Time) *computeapi.TimestampConstant {
+		return new(computeapi.NewTimestampConstantFromLiteral(timestampFromTime(t)))
 	}
-	for ; n > 1; n-- {
-		if width := (to - from) / int64(n); width == 0 || to%width != 0 {
-			break
-		}
+	if e.fromAlert {
+		return literal(timeRange.From), literal(timeRange.To)
 	}
-	return n
+	return nil, literal(requestRange.To.Add(-1))
 }
 
 // buildSeriesPlan builds the full summarized series for a channel kind: it owns both the
@@ -99,14 +96,19 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 			Duration: zeroDurationConstant(),
 		}
 		enumSeries := computeapi1.NewEnumSeriesFromTimeShift(enumTimeShiftSeries)
+		buckets := qm.Points.Count
+		requestRange, aligned := alignedBucketRange(timeRange, buckets)
+		if aligned {
+			start, end := e.bucketFilterBounds(timeRange, requestRange)
+			enumSeries = computeapi1.NewEnumSeriesFromTimeRangeFilter(computeapi1.EnumTimeRangeFilterSeries{Input: enumSeries, StartTime: start, EndTime: end})
+		}
 		series := computeapi1.NewSeriesFromEnum(enumSeries)
 
-		buckets := enumBucketCount(timeRange, qm.Points.Count)
 		return computeapi1.SummarizeSeries{
 			Input:        series,
 			Buckets:      &buckets,
 			OutputFormat: &arrowFormat,
-		}, timeRange
+		}, requestRange
 
 	case ChannelDataTypeLog:
 		logSeries := computeapi1.NewLogSeriesFromSelectTags(computeapi1.LogSelectTagsSeries{
@@ -143,11 +145,9 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 		numericSeries := computeapi1.NewNumericSeriesFromTimeShift(numericTimeShiftSeries)
 		buckets := qm.Points.Count
 		requestRange, aligned := alignedBucketRange(timeRange, buckets)
-		if aligned && e.fromAlert {
-			// The aligned range is wider. Alerts evaluate exactly their window; dashboards
-			// keep whole edge buckets so edge values hold steady as the range moves.
-			from, to := computeapi.NewTimestampConstantFromLiteral(timestampFromTime(timeRange.From)), computeapi.NewTimestampConstantFromLiteral(timestampFromTime(timeRange.To))
-			numericSeries = computeapi1.NewNumericSeriesFromTimeRangeFilter(computeapi1.NumericTimeRangeFilterSeries{Input: numericSeries, StartTime: &from, EndTime: &to})
+		if aligned {
+			start, end := e.bucketFilterBounds(timeRange, requestRange)
+			numericSeries = computeapi1.NewNumericSeriesFromTimeRangeFilter(computeapi1.NumericTimeRangeFilterSeries{Input: numericSeries, StartTime: start, EndTime: end})
 		}
 		series := computeapi1.NewSeriesFromNumeric(numericSeries)
 

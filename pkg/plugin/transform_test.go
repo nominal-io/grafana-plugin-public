@@ -125,15 +125,6 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 			wantValues: []string{"run", "run"},
 		},
 		{
-			name: "single-sample bucket at its sample's time",
-			body: createTestArrowBucketedEnum([]enumRow{
-				{ts: 10, first: 3, hist: []enumCount{{"idle", 1}}},
-				{ts: 20, first: 11, hist: []enumCount{{"run", 2}}},
-			}),
-			wantTimes:  []int64{3, 20},
-			wantValues: []string{"idle", "run"},
-		},
-		{
 			name:       "several record batches",
 			body:       createTestArrowBucketedEnum([]enumRow{row(10, enumCount{"a", 1})}, []enumRow{row(20, enumCount{"b", 1})}),
 			wantTimes:  []int64{10, 20},
@@ -153,7 +144,7 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, _, err := decodeArrowGroups(tt.body, newEnumDecoder, 0)
+			result, _, err := decodeArrowGroups(tt.body, func() batchDecoder { return newEnumDecoder(backend.TimeRange{}) }, 0)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
@@ -169,6 +160,32 @@ func TestExtractArrowBucketedEnum(t *testing.T) {
 			}
 			if !slices.Equal(gotTimes, tt.wantTimes) || !slices.Equal(result[0].StringValues, tt.wantValues) {
 				t.Errorf("got %v %v, want %v %v", gotTimes, result[0].StringValues, tt.wantTimes, tt.wantValues)
+			}
+		})
+	}
+}
+
+func TestEnumBucketTimes(t *testing.T) {
+	qm := NominalQueryModel{Channel: "state", Range: backend.TimeRange{From: time.Unix(0, 100), To: time.Unix(0, 200)}}
+	tests := []struct {
+		name     string
+		row      enumRow
+		wantTime int64
+	}{
+		{"single sample inside the range", enumRow{ts: 150, first: 120, hist: []enumCount{{"idle", 1}}}, 120},
+		{"single sample before the range", enumRow{ts: 110, first: 95, hist: []enumCount{{"idle", 1}}}, 110},
+		{"single sample after the range", enumRow{ts: 210, first: 205, hist: []enumCount{{"idle", 1}}}, 200},
+		{"several samples at the right edge", enumRow{ts: 210, first: 150, hist: []enumCount{{"idle", 2}}}, 200},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			groups, _, err := decodeArrowGroups(createTestArrowBucketedEnum([]enumRow{tt.row}), func() batchDecoder { return newEnumDecoder(qm.Range) }, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames := groupFrames(groups[0], true, qm, nullOrNonFinite)
+			if got := frames[0].Fields[0].At(0).(time.Time); got.UnixNano() != tt.wantTime {
+				t.Errorf("time = %d, want %d", got.UnixNano(), tt.wantTime)
 			}
 		})
 	}

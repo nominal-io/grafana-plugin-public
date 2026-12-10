@@ -230,22 +230,26 @@ func TestAlignedBucketRange(t *testing.T) {
 	}
 }
 
-func TestBuildComputeRequestAlignsOnlyBucketedNumeric(t *testing.T) {
+func TestBuildComputeRequestAlignsBucketedRequests(t *testing.T) {
 	tr := backend.TimeRange{
 		From: time.Date(2026, 11, 1, 0, 0, 3, 500_000_000, time.UTC),
 		To:   time.Date(2026, 11, 1, 1, 0, 0, 0, time.UTC),
 	}
 	numeric := NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, Aggregations: []string{AggMean}, Points: pointBudget{Count: 100}}
+	enum := NominalQueryModel{ChannelDataType: ChannelDataTypeString, Points: pointBudget{Count: 100}}
 	tests := []struct {
-		name                    string
-		qm                      NominalQueryModel
-		fromAlert               bool
-		wantAligned, wantFilter bool
+		name        string
+		qm          NominalQueryModel
+		fromAlert   bool
+		wantAligned bool
+		wantFilter  string // "range" filters to the panel range, "end" only stops before the request end
 	}{
-		{"numeric buckets", numeric, false, true, false},
-		{"numeric buckets from an alert", numeric, true, true, true},
-		{"enum buckets", NominalQueryModel{ChannelDataType: ChannelDataTypeString, Points: pointBudget{Count: 100}}, false, false, false},
-		{"LTTB", NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, Aggregations: []string{AggLTTB}, Points: pointBudget{Count: 100}}, false, false, false},
+		{"numeric buckets", numeric, false, true, "end"},
+		{"numeric buckets from an alert", numeric, true, true, "range"},
+		{"enum buckets", enum, false, true, "end"},
+		{"enum buckets from an alert", enum, true, true, "range"},
+		{"enum with one point", NominalQueryModel{ChannelDataType: ChannelDataTypeString, Points: pointBudget{Count: 1}}, false, false, ""},
+		{"LTTB", NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, Aggregations: []string{AggLTTB}, Points: pointBudget{Count: 100}}, false, false, ""},
 	}
 	asTime := func(ts api.Timestamp) time.Time { return time.Unix(int64(ts.Seconds), int64(ts.Nanos)) }
 	for _, tt := range tests {
@@ -258,14 +262,15 @@ func TestBuildComputeRequestAlignsOnlyBucketedNumeric(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			type rangeFilter = *struct {
+				StartTime *struct{ Literal api.Timestamp }
+				EndTime   struct{ Literal api.Timestamp }
+			}
 			var node struct {
 				Series struct {
 					Input struct {
-						Numeric struct {
-							TimeRangeFilter *struct {
-								StartTime, EndTime struct{ Literal api.Timestamp }
-							}
-						}
+						Numeric struct{ TimeRangeFilter rangeFilter }
+						Enum    struct{ TimeRangeFilter rangeFilter }
 					}
 				}
 			}
@@ -273,6 +278,9 @@ func TestBuildComputeRequestAlignsOnlyBucketedNumeric(t *testing.T) {
 				t.Fatal(err)
 			}
 			filter := node.Series.Input.Numeric.TimeRangeFilter
+			if filter == nil {
+				filter = node.Series.Input.Enum.TimeRangeFilter
+			}
 
 			if !tt.wantAligned {
 				if !start.Equal(tr.From) || !end.Equal(tr.To) || filter != nil {
@@ -283,12 +291,18 @@ func TestBuildComputeRequestAlignsOnlyBucketedNumeric(t *testing.T) {
 			if start.Equal(tr.From) {
 				t.Fatalf("start = %v, want an aligned start", start)
 			}
-			if (filter != nil) != tt.wantFilter {
-				t.Fatalf("filter = %v, want a filter: %v", filter, tt.wantFilter)
+			if (filter != nil) != (tt.wantFilter != "") {
+				t.Fatalf("filter = %+v, want %q", filter, tt.wantFilter)
 			}
 			if filter != nil {
-				if from, to := asTime(filter.StartTime.Literal), asTime(filter.EndTime.Literal); !from.Equal(tr.From) || !to.Equal(tr.To) {
-					t.Errorf("filter = [%v, %v], want the panel range [%v, %v]", from, to, tr.From, tr.To)
+				filterEnd := asTime(filter.EndTime.Literal)
+				if tt.wantFilter == "range" {
+					if filter.StartTime == nil || !asTime(filter.StartTime.Literal).Equal(tr.From) || !filterEnd.Equal(tr.To) {
+						t.Errorf("filter = %+v, want the panel range [%v, %v]", filter, tr.From, tr.To)
+					}
+				} else if filter.StartTime != nil || !filterEnd.Equal(end.Add(-1)) {
+					// A sample exactly at the inclusive request end would add a bucket.
+					t.Errorf("filter = %+v, want only an end 1 ns before the request end %v", filter, end)
 				}
 			}
 			if got := *summarizeSeriesFromNode(t, req.Node).Buckets; got != tt.qm.Points.Count {
@@ -519,31 +533,6 @@ func TestBuildSeriesPlanArrowFormat(t *testing.T) {
 			t.Errorf("numericOutputFields = %v, want nil for enum path", plan.NumericOutputFields)
 		}
 	})
-}
-
-func TestBuildSeriesPlanEnumKeepsRangeEndInsideABucket(t *testing.T) {
-	qe := newTestQueryExecution(withCatalog(&Datasource{}), nil)
-	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	tests := []struct {
-		name     string
-		from, to time.Time
-		n, want  int
-	}{
-		// 300 s / 30 = 10 s and to is a multiple of 10 s; 29 buckets give a width that is not.
-		{"to on the grid", base, base.Add(300 * time.Second), 30, 29},
-		{"to off the grid", base.Add(3500 * time.Millisecond), base.Add(303500 * time.Millisecond), 30, 30},
-		{"one bucket", base, base.Add(time.Minute), 1, 1},
-		{"range ends at the epoch", time.Unix(0, 0).Add(-time.Hour), time.Unix(0, 0), 30, 30},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			qm := NominalQueryModel{ChannelDataType: ChannelDataTypeString, Points: pointBudget{Count: tt.n}}
-			plan, _ := qe.buildSeriesPlan(qm, backend.TimeRange{From: tt.from, To: tt.to})
-			if got := *plan.Buckets; got != tt.want {
-				t.Errorf("buckets = %d, want %d", got, tt.want)
-			}
-		})
-	}
 }
 
 func TestBuildSeriesPlanLTTBUsesRawNumericPoints(t *testing.T) {

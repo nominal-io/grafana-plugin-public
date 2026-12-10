@@ -1711,8 +1711,9 @@ func TestQueryDataFiltersToRangeOnlyForAlerts(t *testing.T) {
 			if _, err := ds.QueryData(context.Background(), req); err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Contains(string(mustMarshal(mockService.lastBatchRequest)), `"timeRangeFilter"`); got != fromAlert {
-				t.Errorf("request has a time range filter: %v, want %v", got, fromAlert)
+			// Dashboards filter only the end, to keep a sample at the request end out.
+			if got := strings.Contains(string(mustMarshal(mockService.lastBatchRequest)), `"startTime"`); got != fromAlert {
+				t.Errorf("request filters from the range start: %v, want %v", got, fromAlert)
 			}
 		})
 	}
