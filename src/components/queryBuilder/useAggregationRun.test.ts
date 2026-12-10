@@ -116,4 +116,47 @@ describe('useAggregationRun', () => {
     expect(result.current.aggregationState.kind).toBe('string');
     expect(result.current.aggregationState.value).toEqual(['Mode']);
   });
+
+  describe('tag filters', () => {
+    const row = { key: 'unit', operator: '=' as const, values: ['a'] };
+
+    const runsAfter = (from: Partial<NominalQuery>, to: Partial<NominalQuery>) => {
+      jest.useFakeTimers();
+      const onRunQuery = jest.fn();
+      const { rerender } = renderHook(({ query }) => useAggregationRun({ query, onChange: jest.fn(), onRunQuery }), {
+        initialProps: { query: makeQuery(from) },
+      });
+      onRunQuery.mockClear();
+      rerender({ query: makeQuery(to) });
+      jest.advanceTimersByTime(AGGREGATION_RUN_DELAY_MS);
+      return onRunQuery.mock.calls.length;
+    };
+
+    it.each([
+      { name: 'a complete row', from: {}, to: { tagFilters: [row] }, runs: 1 },
+      { name: 'a row without values', from: {}, to: { tagFilters: [{ ...row, values: [] }] }, runs: 0 },
+      { name: 'a row without a key', from: {}, to: { tagFilters: [{ ...row, key: '' }] }, runs: 0 },
+      {
+        name: 'an empty row next to a complete one',
+        from: { tagFilters: [row] },
+        to: { tagFilters: [row, { key: '', operator: '=' as const, values: [] }] },
+        runs: 0,
+      },
+      {
+        name: 'a row losing its values',
+        from: { tagFilters: [row] },
+        to: { tagFilters: [{ ...row, values: [] }] },
+        runs: 1,
+      },
+      {
+        name: 'a channel change beside a row without values',
+        from: { tagFilters: [{ ...row, values: [] }] },
+        to: { channel: 'speed', tagFilters: [{ ...row, values: [] }] },
+        runs: 1,
+      },
+      { name: 'removing a row without values', from: { tagFilters: [{ ...row, values: [] }] }, to: {}, runs: 0 },
+    ])('reruns after the debounce for $name: $runs', ({ from, to, runs }) => {
+      expect(runsAfter(from, to)).toBe(runs);
+    });
+  });
 });

@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	"github.com/nominal-io/nominal-api-go/api/rids"
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
+	"github.com/nominal-io/nominal-api-go/io/nominal/api"
+	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	"github.com/nominal-io/nominal-api-go/scout/metadata"
+	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/rid"
 )
@@ -271,4 +276,124 @@ func (h *NominalResourceHandler) handleEventLabels(ctx context.Context, req *bac
 		labels[i] = string(l.Label)
 	}
 	return jsonMarshalResponse(sender, http.StatusOK, eventLabelsResponse{Labels: labels})
+}
+
+const (
+	tagSearchPageSize   = 1000
+	tagSearchMaxResults = 10000
+)
+
+// tagSearchRequest names the source like a query does. From and To are epoch milliseconds.
+type tagSearchRequest struct {
+	AssetRid      string      `json:"assetRid"`
+	DataScopeName string      `json:"dataScopeName"`
+	DatasetRid    string      `json:"datasetRid"`
+	Channel       string      `json:"channel"`
+	TagFilters    []TagFilter `json:"tagFilters"`
+	Key           string      `json:"key"`
+	From          *int64      `json:"from"`
+	To            *int64      `json:"to"`
+}
+
+type tagSearchResponse struct {
+	Values []string `json:"values"`
+}
+
+// handleTagSearch lists the tag keys, or the values of one key, of the series a source holds.
+// The other filter rows narrow the lists the same way they narrow a query.
+func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender, forValues bool) error {
+	if ok, err := requirePost(req, sender); !ok {
+		return err
+	}
+	var body tagSearchRequest
+	if ok, err := decodeResourceJSON(req.Body, sender, &body, "Failed to parse tag search request body"); !ok {
+		return err
+	}
+	if forValues && body.Key == "" {
+		return jsonErrorResponse(sender, http.StatusBadRequest, "key is required")
+	}
+	if body.From == nil || body.To == nil {
+		return jsonErrorResponse(sender, http.StatusBadRequest, "from and to are required")
+	}
+	hasSource := body.DatasetRid != "" || (body.AssetRid != "" && body.DataScopeName != "")
+	if !hasSource || hasUnresolvedTemplateVariable(body.AssetRid, body.DataScopeName, body.DatasetRid, body.Channel, body.Key) {
+		return jsonMarshalResponse(sender, http.StatusOK, tagSearchResponse{Values: []string{}})
+	}
+	config, ok, err := h.datasource.loadResourceSettings(ctx, sender, "Failed to load settings for tag search")
+	if !ok {
+		return err
+	}
+
+	qm := NominalQueryModel{
+		AssetRid:      body.AssetRid,
+		DataScopeName: body.DataScopeName,
+		DatasetRid:    body.DatasetRid,
+		// Rows still being edited (no values yet) or that a query would reject do not narrow the lists.
+		TagFilters: slices.DeleteFunc(slices.Clone(body.TagFilters), func(row TagFilter) bool {
+			return len(row.Values) == 0 || tagFilterError(row) != nil
+		}),
+	}
+	// Rows that can match no series have no keys or values to list.
+	if qm.tagFiltersContradict() {
+		return jsonMarshalResponse(sender, http.StatusOK, tagSearchResponse{Values: []string{}})
+	}
+	scope := buildDataset(qm)
+	filters := tagapi.TagSearchFilters{Range: api.Range{
+		Start: timestampFromTime(time.UnixMilli(*body.From)),
+		End:   timestampFromTime(time.UnixMilli(*body.To)),
+	}}
+	if body.Channel != "" {
+		channel := api.Channel(body.Channel)
+		filters.Channel = &channel
+	}
+	token := bearertoken.Token(config.Secrets.AuthToken)
+	service := h.datasource.tagSearchService
+
+	var values []string
+	if forValues {
+		values, err = readTagPages(func(next *api.TagValue) ([]api.TagValue, *api.TagValue, error) {
+			resp, err := service.GetAvailableTagValues(ctx, token, tagapi.GetAvailableTagValuesRequest{
+				Scope: scope, Context: computeapi1.Context{}, TagName: api.TagName(body.Key), Filters: filters,
+				NextPageToken: next, PageSize: new(tagSearchPageSize),
+			})
+			return resp.Results, resp.NextPageToken, err
+		})
+	} else {
+		values, err = readTagPages(func(next *api.TagName) ([]api.TagName, *api.TagName, error) {
+			resp, err := service.GetAvailableTagKeys(ctx, token, tagapi.GetAvailableTagKeysRequest{
+				Scope: scope, Context: computeapi1.Context{}, Filters: filters,
+				NextPageToken: next, PageSize: new(tagSearchPageSize),
+			})
+			return resp.Results, resp.NextPageToken, err
+		})
+	}
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// The pickers cancel a search when a newer one starts, and nothing reads the reply.
+			log.DefaultLogger.Debug("Tag search cancelled", "error", err)
+		} else {
+			logErrorWithConjureFields("Tag search failed", err)
+		}
+		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Tag search failed", err))
+	}
+	return jsonMarshalResponse(sender, http.StatusOK, tagSearchResponse{Values: values})
+}
+
+// readTagPages follows page tokens until they run out or tagSearchMaxResults is reached.
+func readTagPages[T ~string](fetch func(next *T) ([]T, *T, error)) ([]string, error) {
+	values := []string{}
+	var next *T
+	for {
+		page, token, err := fetch(next)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range page {
+			values = append(values, string(v))
+		}
+		if len(page) == 0 || token == nil || len(values) >= tagSearchMaxResults {
+			return values[:min(len(values), tagSearchMaxResults)], nil
+		}
+		next = token
+	}
 }

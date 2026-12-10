@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -319,17 +320,29 @@ func jsonValue(t *testing.T, v any) any {
 
 func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 	qe := newTestQueryExecution(withCatalog(&Datasource{}), nil)
-	assetDataset := `{"type":"filter","filter":{
-		"input":{"type":"asset","asset":{"rid":{"type":"literal","literal":"ri.nominal.asset.test"}}},
-		"predicate":{"type":"in","in":{
-			"key":{"type":"literal","literal":"DATA_SCOPE"},
-			"values":{"type":"literal","literal":[{"type":"literal","literal":"alpha"}]}}}}}`
 	savedDataset := `{"type":"saved","saved":{"rid":{"type":"literal","literal":"ri.catalog.main.dataset.test"}}}`
+	tagSet := func(op, key string, values ...string) string {
+		items := make([]string, len(values))
+		for i, v := range values {
+			items[i] = `{"type":"literal","literal":"` + v + `"}`
+		}
+		return `{"type":"` + op + `","` + op + `":{"key":{"type":"literal","literal":"` + key + `"},
+			"values":{"type":"literal","literal":[` + strings.Join(items, ",") + `]}}}`
+	}
+	filtered := func(input, predicate string) string {
+		return `{"type":"filter","filter":{"input":` + input + `,"predicate":` + predicate + `}}`
+	}
+	assetInput := `{"type":"asset","asset":{"rid":{"type":"literal","literal":"ri.nominal.asset.test"}}}`
+	and := func(left, right string) string {
+		return `{"type":"and","and":{"left":` + left + `,"right":` + right + `}}`
+	}
+	assetDataset := filtered(assetInput, tagSet("in", "DATA_SCOPE", "alpha"))
 	selectTags := func(arm, channel, dataset string) string {
 		return `{"type":"selectTags","selectTags":{"input":{"type":"` + arm + `","` + arm + `":{
 			"name":{"type":"literal","literal":"` + channel + `"},"dataset":` + dataset + `}},"tagKeys":[]}}`
 	}
 
+	numericPath := []string{"input", "numeric", "timeShift", "input"}
 	tests := []struct {
 		name         string
 		channel      string
@@ -340,17 +353,29 @@ func TestBuildSeriesPlanMatchesRequestShape(t *testing.T) {
 		path       []string
 		want       string
 		datasetRid string
+		tagFilters []TagFilter
 	}{
-		{"numeric bucketed", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", assetDataset), ""},
-		{"numeric LTTB", "temp", ChannelDataTypeNumeric, []string{AggLTTB}, []string{"input", "numeric"}, selectTags("selectNumeric", "temp", assetDataset), ""},
-		{"string", "mode", ChannelDataTypeString, nil, []string{"input", "enum", "timeShift", "input"}, selectTags("selectEnum", "mode", assetDataset), ""},
-		{"log", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), ""},
-		{"dataset", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", savedDataset), "ri.catalog.main.dataset.test"},
+		{"numeric bucketed", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", assetDataset), "", nil},
+		{"numeric LTTB", "temp", ChannelDataTypeNumeric, []string{AggLTTB}, []string{"input", "numeric"}, selectTags("selectNumeric", "temp", assetDataset), "", nil},
+		{"string", "mode", ChannelDataTypeString, nil, []string{"input", "enum", "timeShift", "input"}, selectTags("selectEnum", "mode", assetDataset), "", nil},
+		{"log", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), "", nil},
+		{"dataset", "temp", ChannelDataTypeNumeric, nil, []string{"input", "numeric", "timeShift", "input"}, selectTags("selectNumeric", "temp", savedDataset), "ri.catalog.main.dataset.test", nil},
+		{"asset with two tag rows", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
+			filtered(assetInput, and(tagSet("in", "DATA_SCOPE", "alpha"), and(tagSet("in", "site", "a", "b"), tagSet("notIn", "unit", "x"))))), "",
+			[]TagFilter{{"site", "=", []string{"a", "b", "a"}}, {"unit", "!=", []string{"x"}}}},
+		{"asset with one tag row", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
+			filtered(assetInput, and(tagSet("in", "DATA_SCOPE", "alpha"), tagSet("in", "elevation_m", "15.0")))), "",
+			[]TagFilter{{"elevation_m", "=", []string{"15.0"}}}},
+		{"dataset with a not-in row", "temp", ChannelDataTypeNumeric, nil, numericPath, selectTags("selectNumeric", "temp",
+			filtered(savedDataset, tagSet("notIn", "site", "a"))), "ri.catalog.main.dataset.test",
+			[]TagFilter{{"site", "!=", []string{"a"}}}},
+		{"log ignores tag rows", "events", ChannelDataTypeLog, nil, []string{"input", "log"}, selectTags("selectLogs", "events", assetDataset), "",
+			[]TagFilter{{"site", "=", []string{"a"}}}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			qm := NominalQueryModel{AssetRid: "ri.nominal.asset.test", Channel: tt.channel, ChannelDataType: tt.dataType, Aggregations: tt.aggregations, DataScopeName: "alpha", DatasetRid: tt.datasetRid}
+			qm := NominalQueryModel{AssetRid: "ri.nominal.asset.test", Channel: tt.channel, ChannelDataType: tt.dataType, Aggregations: tt.aggregations, DataScopeName: "alpha", DatasetRid: tt.datasetRid, TagFilters: tt.tagFilters}
 
 			node := jsonValue(t, seriesPlanFor(qe, qm))
 			for _, key := range tt.path {
@@ -553,6 +578,26 @@ func TestBuildComputeRequestLogPage(t *testing.T) {
 			page, _ := summarizationPageInfo(t, *summarizeSeriesFromNode(t, req.Node).SummarizationStrategy)
 			if page.PageSize != tc.wantSize || page.PageToken != nil {
 				t.Errorf("page = %d with token %v; want %d without a token", page.PageSize, page.PageToken, tc.wantSize)
+			}
+		})
+	}
+}
+
+func TestTagFiltersContradictChecksOnlyAKnownAsset(t *testing.T) {
+	assetRow := []TagFilter{{Key: "ASSET_RID", Operator: "=", Values: []string{"ri.nominal.main.asset.2"}}}
+	tests := []struct {
+		name     string
+		assetRid string
+		want     bool
+	}{
+		{"another asset", "ri.nominal.main.asset.1", true},
+		{"no asset on the source", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			qm := NominalQueryModel{AssetRid: tt.assetRid, DataScopeName: "ds1", TagFilters: assetRow}
+			if got := qm.tagFiltersContradict(); got != tt.want {
+				t.Errorf("tagFiltersContradict() = %v, want %v", got, tt.want)
 			}
 		})
 	}

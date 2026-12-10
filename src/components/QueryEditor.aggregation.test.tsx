@@ -4,6 +4,7 @@ import { act, render, screen, fireEvent, within, waitFor } from '@testing-librar
 import { QueryEditor } from './QueryEditor';
 import { NominalQuery, AggregationType, DEFAULT_AGGREGATIONS } from '../types';
 import { DataSource } from '../datasource';
+import { setupComboboxEnv } from '../test/comboboxEnv';
 import { AGGREGATION_RUN_DELAY_MS } from './queryBuilder/useNominalQueryBuilder';
 
 // Mock Grafana runtime
@@ -23,12 +24,6 @@ const mockDatasource = {
   subscribeOAuthState: () => () => {},
   getOAuthState: () => signedOutState,
 } as unknown as DataSource;
-
-class IntersectionObserverMock {
-  disconnect() {}
-  observe() {}
-  unobserve() {}
-}
 
 const ASSET_RID = 'ri.scout.main.asset.abc123';
 const ASSET = {
@@ -61,16 +56,7 @@ async function settleInitialEffects() {
 }
 
 describe('Aggregation widget', () => {
-  beforeAll(() => {
-    Object.defineProperty(globalThis, 'IntersectionObserver', {
-      configurable: true,
-      value: IntersectionObserverMock,
-    });
-    Object.defineProperties(HTMLElement.prototype, {
-      offsetHeight: { configurable: true, get: () => 234 },
-      offsetWidth: { configurable: true, get: () => 384 },
-    });
-  });
+  beforeAll(setupComboboxEnv);
 
   beforeEach(() => {
     post.mockReset();
@@ -235,6 +221,7 @@ describe('Aggregation widget', () => {
     expect(logsInput).toBeInTheDocument();
     const aggSection = getAggregationSection();
     expect(within(aggSection).queryByRole('combobox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add tag filter' })).not.toBeInTheDocument();
   });
 
   it('empty aggregations falls back to MEAN', async () => {

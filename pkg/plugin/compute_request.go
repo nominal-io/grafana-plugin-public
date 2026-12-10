@@ -156,6 +156,26 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 	}
 }
 
+// computeTagFilters returns every row sent to Compute: the reserved scope row of an asset
+// source, then the user's rows.
+func (qm NominalQueryModel) computeTagFilters() []TagFilter {
+	if qm.DatasetRid != "" {
+		return qm.datasetTagFilters()
+	}
+	scope := TagFilter{Key: string(computeapi.ReservedTagKey_DATA_SCOPE), Operator: tagOpIn, Values: []string{qm.DataScopeName}}
+	return append([]TagFilter{scope}, qm.datasetTagFilters()...)
+}
+
+// tagFiltersContradict reports whether the rows sent to Compute can match no series. An asset
+// source also checks its own ASSET_RID tag, which Compute applies through the dataset, not a row.
+func (qm NominalQueryModel) tagFiltersContradict() bool {
+	rows := qm.computeTagFilters()
+	if qm.DatasetRid == "" && qm.AssetRid != "" {
+		rows = append(rows, TagFilter{Key: string(computeapi.ReservedTagKey_ASSET_RID), Operator: tagOpIn, Values: []string{qm.AssetRid}})
+	}
+	return contradictoryTagFilters(rows)
+}
+
 // buildDataset selects a saved dataset directly, or an asset's series restricted to
 // one data scope.
 //
@@ -163,21 +183,50 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 // rejects it, and without it an asset with several scopes merges every scope into
 // one series.
 func buildDataset(qm NominalQueryModel) computeapi1.Dataset {
+	filters := qm.computeTagFilters()
+	var dataset computeapi1.Dataset
 	if qm.DatasetRid != "" {
-		return computeapi1.NewDatasetFromSaved(computeapi.SavedDataset{
-			Rid: computeapi.NewStringConstantFromLiteral(qm.DatasetRid),
-		})
+		dataset = computeapi1.NewDatasetFromSaved(computeapi.SavedDataset{Rid: computeapi.NewStringConstantFromLiteral(qm.DatasetRid)})
+	} else {
+		dataset = computeapi1.NewDatasetFromAsset(computeapi.Asset{Rid: computeapi.NewStringConstantFromLiteral(qm.AssetRid)})
 	}
-	asset := computeapi1.NewDatasetFromAsset(computeapi.Asset{
-		Rid: computeapi.NewStringConstantFromLiteral(qm.AssetRid),
-	})
-	scope := computeapi.NewTagPredicateFromIn(computeapi.TagIn{
-		Key: computeapi.NewStringConstantFromLiteral(string(computeapi.ReservedTagKey_DATA_SCOPE)),
-		Values: computeapi.NewStringSetConstantV2FromLiteral([]computeapi.StringConstant{
-			computeapi.NewStringConstantFromLiteral(qm.DataScopeName),
-		}),
-	})
-	return computeapi1.NewDatasetFromFilter(computeapi1.FilteredDataset{Input: asset, Predicate: scope})
+	if len(filters) == 0 {
+		return dataset
+	}
+	return computeapi1.NewDatasetFromFilter(computeapi1.FilteredDataset{Input: dataset, Predicate: andAll(tagFilterPredicates(filters))})
+}
+
+// tagFilterPredicates maps = to TagIn and != to TagNotIn, dropping repeated values.
+func tagFilterPredicates(filters []TagFilter) []computeapi.TagPredicate {
+	predicates := make([]computeapi.TagPredicate, 0, len(filters))
+	for _, f := range filters {
+		var values []computeapi.StringConstant
+		seen := map[string]bool{}
+		for _, v := range f.Values {
+			if !seen[v] {
+				seen[v] = true
+				values = append(values, computeapi.NewStringConstantFromLiteral(v))
+			}
+		}
+		key := computeapi.NewStringConstantFromLiteral(f.Key)
+		set := computeapi.NewStringSetConstantV2FromLiteral(values)
+		if f.Operator == tagOpNotIn {
+			predicates = append(predicates, computeapi.NewTagPredicateFromNotIn(computeapi.TagNotIn{Key: key, Values: set}))
+		} else {
+			predicates = append(predicates, computeapi.NewTagPredicateFromIn(computeapi.TagIn{Key: key, Values: set}))
+		}
+	}
+	return predicates
+}
+
+// andAll right-folds predicates into nested binary TagAnd nodes.
+func andAll(predicates []computeapi.TagPredicate) computeapi.TagPredicate {
+	last := len(predicates) - 1
+	result := predicates[last]
+	for i := last - 1; i >= 0; i-- {
+		result = computeapi.NewTagPredicateFromAnd(computeapi.TagAnd{Left: predicates[i], Right: result})
+	}
+	return result
 }
 
 const defaultPointCount = 1000

@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { SelectableValue } from '@grafana/data';
-import { isCompleteComputeQuery, type NominalQuery } from '../../types';
+import { isCompleteComputeQuery, usedTagFilters, type NominalQuery } from '../../types';
 import { getAggregationValue, NUMERIC_AGG_OPTIONS } from './queryBuilderOptions';
 import { changeAggregationsQuery } from './queryMutations';
 import type { AggregationState } from './queryBuilderTypes';
 
 export const AGGREGATION_RUN_DELAY_MS = 400;
+
+// A row with values but no key fails the query, so the editor waits until it has a key or is removed.
+const isRunnable = (query: NominalQuery) =>
+  isCompleteComputeQuery(query) && usedTagFilters(query.tagFilters).every((f) => f.key);
 
 interface UseAggregationRunArgs {
   query: NominalQuery;
@@ -31,35 +35,34 @@ export function useAggregationRun({
   const onRunQueryRef = useRef(onRunQuery);
   onRunQueryRef.current = onRunQuery;
 
-  // Track aggregations by normalized value (not array identity) so a content-identical
-  // array arriving as a new reference (e.g. Grafana re-cloning query targets) doesn't
-  // schedule a redundant rerun. Empty/undefined normalizes to DEFAULT_AGGREGATIONS.
-  const aggregationsKey = getAggregationValue(query?.aggregations).join('|');
-  const lastDebouncedAggregationsKeyRef = useRef(aggregationsKey);
+  // Track aggregations and tag filters by normalized value (not array identity) so a
+  // content-identical array arriving as a new reference (e.g. Grafana re-cloning query targets) doesn't
+  // schedule a redundant rerun. Empty aggregations normalize to DEFAULT_AGGREGATIONS; empty filter
+  // rows do not count.
+  const runKey = JSON.stringify([getAggregationValue(query?.aggregations), usedTagFilters(query?.tagFilters)]);
+  const lastDebouncedRunKeyRef = useRef(runKey);
 
   // Trigger graph update when query is complete. onRunQuery is read through the ref:
   // the alert rule editor passes a new one every render, and rerunning on that loops.
   useEffect(() => {
-    if (isCompleteComputeQuery(queryRef.current)) {
+    if (isRunnable(queryRef.current)) {
       onRunQueryRef.current();
     }
   }, [query?.datasetRid, query?.assetRid, query?.channel, query?.dataScopeName]);
 
-  // Debounced re-run on aggregation changes - coalesces rapid toggles into a single requery.
-  // Compared by normalized value so logically identical aggregations in a new array
-  // reference don't schedule a redundant rerun.
+  // Debounced re-run on aggregation and tag filter changes - coalesces rapid edits into a single requery.
   useEffect(() => {
-    if (aggregationsKey === lastDebouncedAggregationsKeyRef.current) {
+    if (runKey === lastDebouncedRunKeyRef.current) {
       return;
     }
-    lastDebouncedAggregationsKeyRef.current = aggregationsKey;
+    lastDebouncedRunKeyRef.current = runKey;
 
-    if (!isCompleteComputeQuery(queryRef.current)) {
+    if (!isRunnable(queryRef.current)) {
       return;
     }
     const timer = setTimeout(() => onRunQueryRef.current(), AGGREGATION_RUN_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [aggregationsKey]);
+  }, [runKey]);
 
   const changeAggregations = useCallback(
     (selected: Array<SelectableValue<string>>) => {

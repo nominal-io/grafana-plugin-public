@@ -25,6 +25,7 @@ import (
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
+	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/safelong"
 	"github.com/palantir/pkg/uuid"
@@ -169,6 +170,25 @@ func (m *mockDatasourceService) GetMatchingChannelsWithTags(ctx context.Context,
 
 var _ authapi.AuthenticationServiceV2Client = (*mockAuthService)(nil)
 var _ datasourceservice.DataSourceServiceClient = (*mockDatasourceService)(nil)
+
+// fakeTagSearchService answers each page request from keys or values and records the requests.
+type fakeTagSearchService struct {
+	tagapi.TagSearchServiceClient
+	keys        func(tagapi.GetAvailableTagKeysRequest) tagapi.GetAvailableTagKeysResponse
+	values      func(tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse
+	keyRequests []tagapi.GetAvailableTagKeysRequest
+	valRequests []tagapi.GetAvailableTagValuesRequest
+}
+
+func (f *fakeTagSearchService) GetAvailableTagKeys(_ context.Context, _ bearertoken.Token, req tagapi.GetAvailableTagKeysRequest) (tagapi.GetAvailableTagKeysResponse, error) {
+	f.keyRequests = append(f.keyRequests, req)
+	return f.keys(req), nil
+}
+
+func (f *fakeTagSearchService) GetAvailableTagValues(_ context.Context, _ bearertoken.Token, req tagapi.GetAvailableTagValuesRequest) (tagapi.GetAvailableTagValuesResponse, error) {
+	f.valRequests = append(f.valRequests, req)
+	return f.values(req), nil
+}
 
 func callResourceAndCapture(t *testing.T, ds *Datasource, req *backend.CallResourceRequest) *backend.CallResourceResponse {
 	t.Helper()

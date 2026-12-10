@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,7 +16,9 @@ import (
 	"github.com/nominal-io/nominal-api-go/api/rids"
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
+	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	"github.com/nominal-io/nominal-api-go/scout/metadata"
+	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/rid"
 )
@@ -1027,4 +1031,183 @@ func TestHandleEventLabels(t *testing.T) {
 			t.Errorf("status = %d, want 401", resp.Status)
 		}
 	})
+}
+
+func callTagRoute(t *testing.T, fake *fakeTagSearchService, path string, body map[string]any) (int, tagSearchResponse) {
+	t.Helper()
+	ds := newTestDatasource("https://api.test.com", nil, nil)
+	ds.tagSearchService = fake
+	resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: path, Method: "POST", Body: mustMarshal(body)})
+	var out tagSearchResponse
+	_ = json.Unmarshal(resp.Body, &out)
+	return resp.Status, out
+}
+
+func TestHandleTagSearchRequest(t *testing.T) {
+	const fromMs, toMs = 1_700_000_000_000, 1_700_000_060_500
+	complete := TagFilter{Key: "site", Operator: tagOpIn, Values: []string{"a", "b"}}
+	excluded := TagFilter{Key: "mode", Operator: tagOpNotIn, Values: []string{"test"}}
+	leftOut := []TagFilter{
+		{Key: "", Operator: tagOpIn, Values: []string{"x"}},
+		{Key: "unit", Operator: tagOpIn},
+		{Key: "unit", Operator: ">=", Values: []string{"u"}},
+		{Key: "${unit}", Operator: tagOpIn, Values: []string{"u"}},
+	}
+	rows := append([]TagFilter{complete}, leftOut...)
+	rows = append(rows, excluded)
+
+	tests := []struct {
+		name string
+		body map[string]any
+		// want is the dataset both lists are read from.
+		want NominalQueryModel
+	}{
+		{
+			"asset scope with cascade rows",
+			map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "primary", "channel": "temp", "tagFilters": rows},
+			NominalQueryModel{AssetRid: "ri.scout.main.asset.1", DataScopeName: "primary", TagFilters: []TagFilter{complete, excluded}},
+		},
+		{
+			"dataset",
+			map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "tagFilters": []TagFilter{complete}},
+			NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", TagFilters: []TagFilter{complete}},
+		},
+	}
+	for _, tt := range tests {
+		for _, route := range []string{"tag-keys", "tag-values"} {
+			t.Run(tt.name+" "+route, func(t *testing.T) {
+				fake := &fakeTagSearchService{
+					keys: func(tagapi.GetAvailableTagKeysRequest) tagapi.GetAvailableTagKeysResponse {
+						return tagapi.GetAvailableTagKeysResponse{}
+					},
+					values: func(tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse {
+						return tagapi.GetAvailableTagValuesResponse{}
+					},
+				}
+				body := map[string]any{"key": "site", "from": fromMs, "to": toMs}
+				for k, v := range tt.body {
+					body[k] = v
+				}
+				if status, _ := callTagRoute(t, fake, route, body); status != http.StatusOK {
+					t.Fatalf("status = %d", status)
+				}
+
+				var scope computeapi1.Dataset
+				var filters tagapi.TagSearchFilters
+				var pageSize *int
+				if route == "tag-keys" {
+					got := fake.keyRequests[0]
+					scope, filters, pageSize = got.Scope, got.Filters, got.PageSize
+				} else {
+					got := fake.valRequests[0]
+					scope, filters, pageSize = got.Scope, got.Filters, got.PageSize
+					if got.TagName != "site" {
+						t.Errorf("tagName = %q, want site", got.TagName)
+					}
+				}
+				if !reflect.DeepEqual(scope, buildDataset(tt.want)) {
+					t.Errorf("scope = %+v, want the query's dataset for %+v", scope, tt.want)
+				}
+				if filters.Range.Start.Seconds != 1_700_000_000 || filters.Range.End.Seconds != 1_700_000_060 || filters.Range.End.Nanos != 500_000_000 {
+					t.Errorf("range = %+v", filters.Range)
+				}
+				wantChannel, _ := tt.body["channel"].(string)
+				if (filters.Channel == nil && wantChannel != "") || (filters.Channel != nil && string(*filters.Channel) != wantChannel) {
+					t.Errorf("channel = %v, want %q", filters.Channel, wantChannel)
+				}
+				if pageSize == nil || *pageSize != tagSearchPageSize {
+					t.Errorf("pageSize = %v, want %d", pageSize, tagSearchPageSize)
+				}
+			})
+		}
+	}
+}
+
+func TestHandleTagValuesPaging(t *testing.T) {
+	// serve answers page n of a stream with pages of tagSearchPageSize values, ending after last pages (0 means never).
+	serve := func(last int) func(tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse {
+		return func(req tagapi.GetAvailableTagValuesRequest) tagapi.GetAvailableTagValuesResponse {
+			n := 0
+			if req.NextPageToken != nil {
+				n, _ = strconv.Atoi(string(*req.NextPageToken))
+			}
+			page := make([]api.TagValue, tagSearchPageSize)
+			for i := range page {
+				page[i] = api.TagValue(fmt.Sprintf("v%05d", n*tagSearchPageSize+i))
+			}
+			resp := tagapi.GetAvailableTagValuesResponse{Results: page}
+			if last == 0 || n+1 < last {
+				resp.NextPageToken = new(api.TagValue(strconv.Itoa(n + 1)))
+			}
+			return resp
+		}
+	}
+	tests := []struct {
+		name       string
+		lastPage   int
+		wantCalls  int
+		wantValues int
+	}{
+		{"stops at the last page", 3, 3, 3000},
+		{"stops at the cap while pages remain", 0, tagSearchMaxResults / tagSearchPageSize, tagSearchMaxResults},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeTagSearchService{values: serve(tt.lastPage)}
+			status, got := callTagRoute(t, fake, "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "key": "site", "from": 1, "to": 2})
+			if status != http.StatusOK || len(got.Values) != tt.wantValues || len(fake.valRequests) != tt.wantCalls {
+				t.Errorf("status = %d, values = %d, calls = %d; want %d values, %d calls",
+					status, len(got.Values), len(fake.valRequests), tt.wantValues, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestHandleTagSearchWithoutASearchableSource(t *testing.T) {
+	const ok, bad = http.StatusOK, http.StatusBadRequest
+	// Rows that expect 200 get a time range; a 400 row sets its own.
+	tests := []struct {
+		name       string
+		path       string
+		body       map[string]any
+		wantStatus int
+	}{
+		{"leftover variable in the asset RID", "tag-keys", map[string]any{"assetRid": "$asset", "dataScopeName": "primary"}, ok},
+		{"leftover variable in the scope", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "${scope}"}, ok},
+		{"leftover variable in the dataset", "tag-values", map[string]any{"datasetRid": "$dataset", "key": "site"}, ok},
+		{"leftover variable in the key", "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "key": "$key"}, ok},
+		{"nothing set", "tag-keys", map[string]any{}, ok},
+		{"asset without a scope", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1"}, ok},
+		{"rows with no common value", "tag-keys", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "tagFilters": []TagFilter{{"site", "=", []string{"a"}}, {"site", "=", []string{"b"}}}}, ok},
+		{"rows that exclude every allowed value", "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "key": "mode", "tagFilters": []TagFilter{{"site", "=", []string{"a"}}, {"site", "!=", []string{"a"}}}}, ok},
+		{"typed scope that contradicts the asset's", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "primary", "tagFilters": []TagFilter{{"DATA_SCOPE", "=", []string{"other"}}}}, ok},
+		{"typed asset that contradicts the query's", "tag-keys", map[string]any{"assetRid": "ri.scout.main.asset.1", "dataScopeName": "primary", "tagFilters": []TagFilter{{"ASSET_RID", "!=", []string{"ri.scout.main.asset.1"}}}}, ok},
+		{"values without a key", "tag-values", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "from": 1, "to": 2}, bad},
+		{"missing range", "tag-keys", map[string]any{"datasetRid": "ri.catalog.main.dataset.1"}, bad},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeTagSearchService{}
+			if tt.wantStatus == ok {
+				tt.body["from"], tt.body["to"] = 1, 2
+			}
+			status, got := callTagRoute(t, fake, tt.path, tt.body)
+			if status != tt.wantStatus || (status == ok && (got.Values == nil || len(got.Values) != 0)) {
+				t.Errorf("status = %d, response = %+v, want status %d and an empty list for 200", status, got, tt.wantStatus)
+			}
+			if len(fake.keyRequests)+len(fake.valRequests) != 0 {
+				t.Error("tag search was called")
+			}
+		})
+	}
+}
+
+func TestHandleTagSearchRangeFromTheEpoch(t *testing.T) {
+	fake := &fakeTagSearchService{keys: func(tagapi.GetAvailableTagKeysRequest) tagapi.GetAvailableTagKeysResponse {
+		return tagapi.GetAvailableTagKeysResponse{Results: []api.TagName{"site"}}
+	}}
+	status, got := callTagRoute(t, fake, "tag-keys", map[string]any{"datasetRid": "ri.catalog.main.dataset.1", "from": 0, "to": 2})
+	if status != http.StatusOK || !reflect.DeepEqual(got.Values, []string{"site"}) {
+		t.Errorf("status = %d, values = %v; want 200 and [site]", status, got.Values)
+	}
 }

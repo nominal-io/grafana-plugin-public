@@ -21,6 +21,7 @@ import { AnnotationEditor } from './components/AnnotationEditor';
 import resourceRoutes from './resourceRoutes.json';
 import { badRequestMessage, searchDatasets } from './utils/api';
 import { ridValueCount } from './utils/rid';
+import { expandTemplateValues, interpolateTagFilters } from './utils/templateValues';
 
 const SIGN_IN_REDIRECT_KEY = 'nominal-sign-in-redirect';
 
@@ -135,14 +136,18 @@ function frameEdges(frame: DataFrame): Edges | undefined {
 
 // recordPage moves a query's run to take in a response's frame, and keeps page as the query's page to
 // send again. A frame that continued from a line moves only that edge: lines that share a time cannot
-// be ordered by time, so a time comparison cannot tell which of two tied lines is further along.
-function recordPage(run: Run, target: PageQuery, frame: DataFrame | undefined, page?: DataFrame) {
-  const query = querySignature(target);
+// be ordered by time, so a time comparison cannot tell which of two tied lines is further along. A query
+// whose signature changed starts over, even when its new page has no lines.
+function recordPage(run: Run, target: PageQuery, query: string, frame: DataFrame | undefined, page?: DataFrame) {
   const last = run.queries.get(target.refId);
   const q = last?.query === query ? last : undefined;
   const edges = frame && frameEdges(frame);
   if (!edges) {
-    q && run.queries.set(target.refId, { ...q, before: q.edges });
+    if (q) {
+      run.queries.set(target.refId, { ...q, before: q.edges });
+    } else {
+      run.queries.delete(target.refId);
+    }
     return;
   }
   const side = target.scrollId ? (target.scrollNewer ? 'newest' : 'oldest') : undefined;
@@ -389,12 +394,24 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
     }
     const newer = from > run.from;
     const bound = newer ? from : to;
+    // A run continues only a query that is the same once variables and filters are applied. The interval
+    // follows each page's range, so it stays out of the comparison.
+    const stableVars = Object.fromEntries(
+      Object.entries(request.scopedVars ?? {}).filter(([name]) => !['__interval', '__interval_ms'].includes(name))
+    );
+    const signatures = new Map(
+      request.targets.map((t) => [t.refId, querySignature(this.applyTemplateVariables(t, stableVars))])
+    );
+    const current: Run = {
+      ...run,
+      queries: new Map([...run.queries].filter(([refId, q]) => q.query === signatures.get(refId))),
+    };
     const targets = request.targets.map((target): PageQuery => {
-      const q = run.queries.get(target.refId);
-      if (run !== last || !q || q.query !== querySignature(target)) {
+      const q = current.queries.get(target.refId);
+      if (run !== last || !q) {
         return target;
       }
-      return { ...target, scrollId: continuesFrom(run, q, newer, bound)?.id, scrollNewer: newer || undefined };
+      return { ...target, scrollId: continuesFrom(current, q, newer, bound)?.id, scrollNewer: newer || undefined };
     });
     return super.query({ ...request, targets }).pipe(
       map((response) => {
@@ -416,12 +433,12 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
         const strict = targets.flatMap((t) => (t.scrollId && t.queryType !== QUERY_TYPE_SQL ? [t.refId] : []));
         const held =
           run === last
-            ? lastSecond(run, logs, newer, newer ? to : from, Boolean(response.errors?.length), reread, strict)
+            ? lastSecond(current, logs, newer, newer ? to : from, Boolean(response.errors?.length), reread, strict)
             : undefined;
         const data = response.data.map((frame: DataFrame) => (held && isLog(frame) ? without(frame, held) : frame));
         // Edges come from the response itself; a merged-in page past its edge would misplace them.
         const merged = data.map((frame: DataFrame) => {
-          const page = isLog(frame) && run.queries.get(frame.refId!)?.page;
+          const page = isLog(frame) && current.queries.get(frame.refId!)?.page;
           return repeated && page ? withLines(frame, page) : frame;
         });
         // Explore drops a whole scroll page when any query in it errors, so that page must not move a run.
@@ -431,6 +448,7 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
             recordPage(
               run,
               target,
+              signatures.get(target.refId)!,
               logFrames.find((f) => f.refId === target.refId),
               explore ? merged.find((f) => isLog(f) && f.refId === target.refId) : undefined
             )
@@ -476,15 +494,8 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
           .split(',')
           .map((rid) => rid.trim())
           .filter(Boolean),
-        // A multi-value variable becomes one label per value. Values are joined with NUL rather than a
-        // comma so labels that contain commas survive.
-        eventLabels: query.eventLabels
-          ?.flatMap((label) =>
-            getTemplateSrv()
-              .replace(label, scopedVars, (value: string | string[]) => [value].flat().join('\0'))
-              .split('\0')
-          )
-          .filter(Boolean),
+        // A multi-value variable becomes one label per value.
+        eventLabels: query.eventLabels?.flatMap((label) => expandTemplateValues(label, scopedVars)).filter(Boolean),
       };
     }
 
@@ -503,6 +514,7 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       // The RID text before interpolation, so backend errors can name the variable. Always assigned so a copied
       // query with interpolated RIDs drops it.
       templateSources: Object.values(templateSources).some(Boolean) ? templateSources : undefined,
+      tagFilters: query.tagFilters && interpolateTagFilters(query.tagFilters, scopedVars),
     };
   }
 

@@ -38,6 +38,10 @@ func (h *NominalResourceHandler) Handle(ctx context.Context, req *backend.CallRe
 		return h.handleChannelVariables(ctx, req, sender)
 	case "event-labels":
 		return h.handleEventLabels(ctx, req, sender)
+	case "tag-keys":
+		return h.handleTagSearch(ctx, req, sender, false)
+	case "tag-values":
+		return h.handleTagSearch(ctx, req, sender, true)
 	case "datasets":
 		return h.handleDatasets(ctx, req, sender)
 	case "datasets-by-rid":

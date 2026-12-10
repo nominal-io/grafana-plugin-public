@@ -36,6 +36,9 @@ type NominalQueryModel struct {
 	Aggregations         []string `json:"aggregations,omitempty"`
 	ExplicitAggregations bool     `json:"-"` // true when aggregations were set by the frontend (not defaulted)
 
+	// TagFilters narrow the series to those whose tags match every row.
+	TagFilters []TagFilter `json:"tagFilters,omitempty"`
+
 	// Query parameters
 	QueryType string `json:"queryType"`
 
@@ -77,6 +80,27 @@ const queryTypeSQL = "sql"
 // queryTypeEvents marks a query that searches events for annotations.
 const queryTypeEvents = "events"
 
+// TagFilter is one row of a tag filter: a tag key, an operator, and the values to match.
+type TagFilter struct {
+	Key      string   `json:"key"`
+	Operator string   `json:"operator"`
+	Values   []string `json:"values"`
+}
+
+const (
+	tagOpIn    = "="
+	tagOpNotIn = "!="
+)
+
+// datasetTagFilters returns the rows that narrow a dataset. Log channels ignore tag
+// filters, so they have none.
+func (qm NominalQueryModel) datasetTagFilters() []TagFilter {
+	if qm.ChannelDataType == ChannelDataTypeLog {
+		return nil
+	}
+	return qm.TagFilters
+}
+
 type templateSources struct {
 	DatasetRid string `json:"datasetRid,omitempty"`
 	AssetRid   string `json:"assetRid,omitempty"`
@@ -96,13 +120,21 @@ func ridHasType(value, ridType string) bool {
 	return err == nil && parsed.Type == ridType
 }
 
+// unresolvedVariableError names a variable that interpolation left in value.
+func unresolvedVariableError(value string) error {
+	if unresolved := templateVariable.FindStringSubmatch(value); unresolved != nil {
+		return fmt.Errorf("No variable named `$%s`.", unresolved[1]) //nolint:staticcheck // user-facing message
+	}
+	return nil
+}
+
 // ridFieldError checks a literal or templated RID field against the wanted RID
 // type. raw is the field's text before interpolation, empty for a literal and for
 // queries that reach the backend without it, such as expression panels. An empty
 // literal passes; the caller decides whether the field is required.
 func ridFieldError(label, ridType, noun, value, raw string) error {
-	if unresolved := templateVariable.FindStringSubmatch(value); unresolved != nil {
-		return fmt.Errorf("No variable named `$%s`.", unresolved[1]) //nolint:staticcheck // user-facing message
+	if err := unresolvedVariableError(value); err != nil {
+		return err
 	}
 	if n := len(ridPrefix.FindAllStringIndex(value, -1)); n > 1 {
 		field := label
@@ -205,8 +237,18 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 	if prepErr := normalizeAggregations(&qm); prepErr != nil {
 		return preparedQuery{}, prepErr
 	}
+	if err := normalizeTagFilters(&qm); err != nil {
+		response := backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
+		return preparedQuery{}, &response
+	}
 
 	if qm.hasComputeSource() {
+		// Rows that contradict each other match no series, so they get the no-data notice
+		// here instead of a request.
+		if qm.tagFiltersContradict() {
+			response := noMatchResponse(qm)
+			return preparedQuery{}, &response
+		}
 		qm.Points = resolvePointBudget(qm.ChannelDataType, q.MaxDataPoints)
 		qm.Range = q.TimeRange
 		return preparedQuery{Query: q, Model: qm, Kind: preparedQueryBatchable}, nil
@@ -241,6 +283,71 @@ func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
 		return &response
 	}
 	qm.Aggregations = deduped
+	return nil
+}
+
+// normalizeTagFilters drops rows that cannot narrow the result, and rejects rows with values but
+// no key and rows the channel type cannot use. A `=` row with no values, for example from a
+// variable with no options, is kept so it matches nothing. It runs after channel inference so
+// the rules see the inferred type.
+func normalizeTagFilters(qm *NominalQueryModel) error {
+	if qm.ChannelDataType == ChannelDataTypeLog {
+		return nil
+	}
+	rows := make([]TagFilter, 0, len(qm.TagFilters))
+	for _, row := range qm.TagFilters {
+		if len(row.Values) == 0 && (row.Key == "" || row.Operator == tagOpNotIn) {
+			continue
+		}
+		if err := tagFilterError(row); err != nil {
+			return err
+		}
+		rows = append(rows, row)
+	}
+	qm.TagFilters = rows
+	return nil
+}
+
+// contradictoryTagFilters reports whether the rows, which are ANDed, can match no series: the
+// `=` rows of a key share no value, or `!=` rows exclude every value the `=` rows allow.
+func contradictoryTagFilters(rows []TagFilter) bool {
+	allowed := map[string][]string{}
+	for _, row := range rows {
+		if row.Operator != tagOpIn {
+			continue
+		}
+		if prev, ok := allowed[row.Key]; ok {
+			allowed[row.Key] = slices.DeleteFunc(prev, func(v string) bool { return !slices.Contains(row.Values, v) })
+		} else {
+			allowed[row.Key] = slices.Clone(row.Values)
+		}
+	}
+	for _, row := range rows {
+		if row.Operator == tagOpNotIn {
+			if prev, ok := allowed[row.Key]; ok {
+				allowed[row.Key] = slices.DeleteFunc(prev, func(v string) bool { return slices.Contains(row.Values, v) })
+			}
+		}
+	}
+	for _, values := range allowed {
+		if len(values) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func tagFilterError(row TagFilter) error {
+	switch {
+	case row.Key == "":
+		return errors.New("A tag filter has values but no tag key.") //nolint:staticcheck // user-facing message
+	case row.Operator != tagOpIn && row.Operator != tagOpNotIn:
+		return fmt.Errorf("Tag filter `%s` uses `%s`, which is not supported. Use `=` with one or more values instead.", row.Key, row.Operator) //nolint:staticcheck // user-facing message
+	}
+	// Only the key is checked. A value such as `$GPGGA` can be literal text.
+	if templateVariable.MatchString(row.Key) {
+		return fmt.Errorf("Tag key `%s` has no value.", row.Key) //nolint:staticcheck // user-facing message
+	}
 	return nil
 }
 

@@ -1,4 +1,5 @@
 import type { ChannelOption } from './queryBuilderTypes';
+import { naturalCompare } from '../../utils/naturalCompare';
 
 // Match tiers, highest first. Full-name equality outranks a bounded token
 // match, which outranks partial matches.
@@ -80,11 +81,6 @@ function matchRank(name: string, query: string, lowerQuery: string): number {
   }
   return NO_MATCH;
 }
-
-// Hoisted: localeCompare with an options object builds a fresh collator per call,
-// which dominates the sort at the 1000-channel page size.
-const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-const naturalCompare = collator.compare;
 
 // Latency metrics the Python SDK's stream writer injects into every streamed dataset.
 const SDK_METRIC_PREFIX = '__nominal.';

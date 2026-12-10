@@ -31,13 +31,23 @@ Compute queries follow a three-step pattern:
 2. Pick a data scope from the asset.
 3. Pick a channel from the data scope.
 
-To query a dataset instead, set **Source** to **Dataset**. Search datasets (the list shows each dataset's start time when it has one), paste a dataset RID, or type `$` to use a dashboard variable. Then pick a channel; there is no asset or data scope. Switching **Source** changes nothing in the query until you pick an asset or a dataset, and picking one removes the other's fields. A kept channel is checked against the new source, which can fail if the new source has no channel of that name. Below the fields, the editor shows the dataset's data range and warns when the panel's time range does not overlap it. A dataset query does not split a channel by tag: if the dataset holds several tagged series of the channel, such as one per vehicle, it returns all of their points as one series.
+To query a dataset instead, set **Source** to **Dataset**. Search datasets (the list shows each dataset's start time when it has one), paste a dataset RID, or type `$` to use a dashboard variable. Then pick a channel; there is no asset or data scope. Switching **Source** changes nothing in the query until you pick an asset or a dataset, and picking one removes the other's fields. A kept channel is checked against the new source, which can fail if the new source has no channel of that name. Below the fields, the editor shows the dataset's data range and warns when the panel's time range does not overlap it.
+
+If the source holds several tagged series of the channel, such as one per vehicle, a query without tag filters merges their points into one series. Add [tag filters](#tag-filters) to keep only some of them.
 
 Queries can be used in any Grafana panel or in Explore.
 
 A Compute query on a numeric or string channel uses Grafana's **Max data points** as its point budget. By default that is the panel width in pixels. To request fewer, set **Max data points** under the panel's **Query options**, or under **Options** on the query in an alert rule. Requests are capped at 10,000 points. Alert rules default to 43,200, so their queries include a notice when the budget is capped.
 
 Numeric bucket aggregations omit buckets with a missing result in dashboards and alert rules. A numeric result such as zero or `NaN` is preserved.
+
+## Tag filters
+
+Once a channel is set, a Compute query on a numeric or string channel can add tag filters in the **Tags** section under it. The section starts collapsed unless the query already uses a filter, and collapsed it lists the filters in use. Each row has a tag key, an operator, and one or more values. Use `=` to keep series whose tag matches any of the values and `!=` to drop them. Rows are combined with AND, so a series must satisfy every row. A series without the key never matches `=` and always matches `!=`.
+
+The key and value fields suggest tags of the channel in the panel's time range, narrowed by the other rows. You can also type any key or value, or a `$variable`; a multi-value variable expands to several values. A `=` row whose only value is a variable set to All is ignored, so All means no filter. Anywhere else, All expands to the variable's options, and a custom all value is passed through as one literal value, so leave the custom all value empty for variables used in `!=` rows. These keys are not suggested but can be typed: `ASSET_RID`, `DATA_SCOPE`, `RUN_RID`, `NOMINAL_CHANNEL`, and `_nominal_ingest_rid`. On an asset, keys already fixed by the data scope's series tags are not suggested either.
+
+A key that holds a `$variable` with no value, or one that does not exist, fails the query. A value that names no variable is sent as written, so a value such as `$GPGGA` is matched literally. A row with values and no key fails the query. On a dashboard, a row without values is ignored, so removing a row's last value removes its filter. Alert rules and public dashboards send the saved query unchanged, so there a `=` row with a key and no values matches nothing. A `=` row whose values come from variables that resolve to nothing, such as a variable with no options, matches nothing, and such a `!=` row is ignored. If no series match the filters, the panel shows no data and a warning that names them. State timeline and status history panels show "Data does not have a time field" instead of "No data" there, because the warning is attached to a frame with no fields. With filter rows, an asset query whose data scope the asset lacks shows the same warning instead of an error, so an alert rule on it goes to No Data rather than Error. Logs do not use tag filters.
 
 ## SQL queries
 

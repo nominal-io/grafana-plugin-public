@@ -450,6 +450,134 @@ func testLiveNominalSQLLogs(t *testing.T, settings backend.DataSourceInstanceSet
 	}
 }
 
+const liveNominalTagCSV = `timestamp,vehicle,speed
+2024-09-05T18:00:00Z,a,10
+2024-09-05T18:01:00Z,b,100
+2024-09-05T18:02:00Z,a,11
+2024-09-05T18:03:00Z,b,101
+2024-09-05T18:04:00Z,a,12
+2024-09-05T18:05:00Z,b,102
+2024-09-05T18:06:00Z,a,13
+2024-09-05T18:07:00Z,b,103
+`
+
+type liveNominalTagRow struct {
+	timestamp time.Time
+	vehicle   string
+	speed     float64
+}
+
+// liveNominalTagRows parses liveNominalTagCSV.
+func liveNominalTagRows(t *testing.T) []liveNominalTagRow {
+	t.Helper()
+	var rows []liveNominalTagRow
+	for _, line := range strings.Split(strings.TrimSpace(liveNominalTagCSV), "\n")[1:] {
+		fields := strings.Split(line, ",")
+		timestamp, tsErr := time.Parse(time.RFC3339, fields[0])
+		speed, speedErr := strconv.ParseFloat(fields[2], 64)
+		if tsErr != nil || speedErr != nil {
+			t.Fatalf("liveNominalTagCSV row %q: %v %v", line, tsErr, speedErr)
+		}
+		rows = append(rows, liveNominalTagRow{timestamp, fields[1], speed})
+	}
+	return rows
+}
+
+// liveNominalTagSpeeds returns the sorted speeds of the rows whose vehicle is, or is not, vehicle.
+func liveNominalTagSpeeds(rows []liveNominalTagRow, vehicle string, match bool) []float64 {
+	var speeds []float64
+	for _, row := range rows {
+		if (row.vehicle == vehicle) == match {
+			speeds = append(speeds, row.speed)
+		}
+	}
+	slices.Sort(speeds)
+	return speeds
+}
+
+// TestLiveNominalTagFilters ingests two vehicles with disjoint speeds into a temporary dataset, then
+// checks the tag filter on queries and the tag key and value routes. The dataset is archived when
+// the test ends.
+func TestLiveNominalTagFilters(t *testing.T) {
+	settings := liveNominalSettings(t)
+	skipUnlessLiveWritesAllowed(t, settings)
+	ctx, cancel := context.WithDeadline(context.Background(), liveDeadline(t))
+	defer cancel()
+
+	clients := newLiveNominalAPIClients(t, settings)
+	dataset := createTempLiveNominalDataset(t, ctx, clients, fmt.Sprintf("grafana-plugin-live-tags-%d", time.Now().UnixNano()))
+	fileID := ingestLiveNominalCSV(t, ctx, clients, dataset.Rid, liveNominalTagCSV, map[string]string{"vehicle": "vehicle"})
+	waitForLiveNominalIngest(t, ctx, clients, dataset.Rid, fileID)
+	ds := liveNominalDatasource(t, settings)
+
+	rows := liveNominalTagRows(t)
+	from, to := rows[0].timestamp.Add(-time.Minute), rows[len(rows)-1].timestamp.Add(time.Minute)
+	tagRange := backend.TimeRange{From: from, To: to}
+	queryValues := func(t *testing.T, operator string, want int) []float64 {
+		query := NominalQueryModel{
+			DatasetRid: dataset.Rid.String(),
+			Channel:    "speed",
+			TagFilters: []TagFilter{{Key: "vehicle", Operator: operator, Values: []string{"a"}}},
+		}
+		response := pollLiveQuery(t, ds, liveQueryRequest(settings, query, tagRange, 100), func(responses backend.Responses) error {
+			response := responses["A"]
+			got := len(liveNominalValues(t, response))
+			if got > want {
+				t.Fatalf("vehicle %s a returned %d values, want %d", operator, got, want)
+			}
+			if response.Error != nil || got < want {
+				return fmt.Errorf("%d of %d values, error: %v", got, want, response.Error)
+			}
+			return nil
+		})["A"]
+		values := liveNominalValues(t, response)
+		slices.Sort(values)
+		return values
+	}
+	for _, tc := range []struct {
+		operator string
+		match    bool
+	}{{tagOpIn, true}, {tagOpNotIn, false}} {
+		t.Run("Query"+tc.operator, func(t *testing.T) {
+			want := liveNominalTagSpeeds(rows, "a", tc.match)
+			if got := queryValues(t, tc.operator, len(want)); !slices.Equal(got, want) {
+				t.Fatalf("vehicle %s a values = %v, want %v", tc.operator, got, want)
+			}
+		})
+	}
+
+	// searchTagRoute calls a tag route until its values include every wanted one, since a new
+	// dataset's tags may not be searchable yet.
+	searchTagRoute := func(t *testing.T, path string, body map[string]any, want []string) []string {
+		body["datasetRid"], body["channel"] = dataset.Rid.String(), "speed"
+		body["from"], body["to"] = from.UnixMilli(), to.UnixMilli()
+		for {
+			resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: path, Method: http.MethodPost, Body: mustMarshal(body)})
+			var out tagSearchResponse
+			if err := json.Unmarshal(resp.Body, &out); resp.Status != http.StatusOK || err != nil {
+				t.Fatalf("%s: status %d, %v; body = %s", path, resp.Status, err, resp.Body)
+			}
+			if !slices.ContainsFunc(want, func(v string) bool { return !slices.Contains(out.Values, v) }) {
+				return out.Values
+			}
+			if time.Now().After(liveDeadline(t)) {
+				t.Fatalf("%s did not return %v in time; last values %v", path, want, out.Values)
+			}
+			time.Sleep(5 * time.Second)
+		}
+	}
+	t.Run("TagKeys", func(t *testing.T) {
+		searchTagRoute(t, "tag-keys", map[string]any{}, []string{"vehicle"})
+	})
+	t.Run("TagValues", func(t *testing.T) {
+		got := searchTagRoute(t, "tag-values", map[string]any{"key": "vehicle"}, []string{"a", "b"})
+		slices.Sort(got)
+		if want := []string{"a", "b"}; !slices.Equal(got, want) {
+			t.Fatalf("vehicle values = %v, want %v", got, want)
+		}
+	})
+}
+
 // skipUnlessLiveWritesAllowed skips tests that create resources unless a non-default base URL is
 // set or writes to the default one are explicitly allowed.
 func skipUnlessLiveWritesAllowed(t *testing.T, settings backend.DataSourceInstanceSettings) {
@@ -618,9 +746,9 @@ func createLiveNominalQueryTarget(t *testing.T, settings backend.DataSourceInsta
 		t.Fatalf("failed to add live Nominal data scope: %v", err)
 	}
 
-	fileID := ingestLiveNominalCSV(t, ctx, clients, dataset.Rid, liveNominalCSV)
+	fileID := ingestLiveNominalCSV(t, ctx, clients, dataset.Rid, liveNominalCSV, nil)
 	secondaryCSV := strings.Replace(liveNominalCSV, "temperature,humidity", "humidity,temperature", 1)
-	secondaryFileID := ingestLiveNominalCSV(t, ctx, clients, secondary.Rid, secondaryCSV)
+	secondaryFileID := ingestLiveNominalCSV(t, ctx, clients, secondary.Rid, secondaryCSV, nil)
 	writeLiveNominalLogs(t, ctx, clients, dataset.Rid)
 	waitForLiveNominalIngest(t, ctx, clients, dataset.Rid, fileID)
 	waitForLiveNominalIngest(t, ctx, clients, secondary.Rid, secondaryFileID)
@@ -873,7 +1001,8 @@ func (c liveNominalAPIClients) doJSON(ctx context.Context, method, path string, 
 	return nil
 }
 
-func ingestLiveNominalCSV(t *testing.T, ctx context.Context, clients liveNominalAPIClients, datasetRid rid.ResourceIdentifier, csv string) nominaldatasource.DatasetFileId {
+// ingestLiveNominalCSV ingests csv. Each tagColumns column, if any, becomes the tag named by its key.
+func ingestLiveNominalCSV(t *testing.T, ctx context.Context, clients liveNominalAPIClients, datasetRid rid.ResourceIdentifier, csv string, tagColumns map[string]string) nominaldatasource.DatasetFileId {
 	t.Helper()
 
 	csvBytes := []byte(csv)
@@ -912,6 +1041,7 @@ func ingestLiveNominalCSV(t *testing.T, ctx context.Context, clients liveNominal
 			"channelPrefix":        nil,
 			"channelNameOverrides": map[string]string{},
 			"excludeColumns":       []string{},
+			"tagColumns":           tagColumns,
 		},
 	}}
 	var response struct {

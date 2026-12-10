@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -224,14 +225,20 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 }
 
 func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
+	unsupportedRow := []TagFilter{{"site", ">=", []string{"a"}}}
 	tests := []struct {
 		name       string
 		channel    string
+		saved      string
 		seriesType api.SeriesDataType_Value
+		tagFilters []TagFilter
 		want       string
+		wantErr    string
 	}{
-		{"string channel saved as numeric", "state", api.SeriesDataType_STRING, "string"},
-		{"log channel saved as numeric", "app.logs", api.SeriesDataType_LOG, "log"},
+		{"string channel saved as numeric", "state", "numeric", api.SeriesDataType_STRING, nil, "string", ""},
+		// Tag rules follow the inferred type, not the saved one.
+		{"log channel saved as numeric skips the tag rules", "app.logs", "numeric", api.SeriesDataType_LOG, unsupportedRow, "log", ""},
+		{"numeric channel saved as log applies the tag rules", "temp", "log", api.SeriesDataType_DOUBLE, unsupportedRow, "", "uses `>=`"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -276,12 +283,19 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 					AssetRid:        assetRid,
 					Channel:         tt.channel,
 					DataScopeName:   "default",
-					ChannelDataType: "numeric",
+					ChannelDataType: tt.saved,
 					Aggregations:    []string{AggMean},
+					TagFilters:      tt.tagFilters,
 				}),
 			}
 
 			prepared, prepErr := newTestQueryExecution(ds, config).prepareQuery(context.Background(), query)
+			if tt.wantErr != "" {
+				if prepErr == nil || !strings.Contains(prepErr.Error.Error(), tt.wantErr) {
+					t.Fatalf("response = %v, want error containing %q", prepErr, tt.wantErr)
+				}
+				return
+			}
 			if prepErr != nil {
 				t.Fatalf("unexpected preparation error: %v", prepErr.Error)
 			}
@@ -537,6 +551,47 @@ func TestValidateQueryComputeSource(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestNormalizeTagFilters(t *testing.T) {
+	tests := []struct {
+		name     string
+		dataType string
+		rows     []TagFilter
+		wantRows []TagFilter
+		wantErr  string
+	}{
+		{name: "no rows", dataType: ChannelDataTypeNumeric, rows: nil, wantRows: []TagFilter{}},
+		{name: "empty row dropped", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{}, {Operator: "="}, {"site", "=", []string{"a"}}}, wantRows: []TagFilter{{"site", "=", []string{"a"}}}},
+		{name: "not-in on enum", dataType: ChannelDataTypeString, rows: []TagFilter{{"site", "!=", []string{"a", "b"}}}, wantRows: []TagFilter{{"site", "!=", []string{"a", "b"}}}},
+		{name: "values may hold separators", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=", []string{"a,b|c"}}}, wantRows: []TagFilter{{"site", "=", []string{"a,b|c"}}}},
+		{name: "hidden key allowed", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"RUN_RID", "=", []string{"r"}}}, wantRows: []TagFilter{{"RUN_RID", "=", []string{"r"}}}},
+		{name: "equals without values kept", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=", nil}}, wantRows: []TagFilter{{"site", "=", nil}}},
+		{name: "not-equals without values dropped", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "!=", nil}, {"mode", "=", []string{"a"}}}, wantRows: []TagFilter{{"mode", "=", []string{"a"}}}},
+		{name: "values without key", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"", "=", []string{"a"}}}, wantErr: "no tag key"},
+		{name: "unsupported operator", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", ">=", []string{"a"}}}, wantErr: "Tag filter `site` uses `>=`, which is not supported. Use `=` with one or more values instead."},
+		{name: "dollar sign in value", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}, wantRows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}},
+		{name: "unresolved variable in key", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"${key}", "=", []string{"a"}}}, wantErr: "Tag key `${key}` has no value."},
+		{name: "log skips the rules", dataType: ChannelDataTypeLog, rows: []TagFilter{{"site", ">=", nil}}, wantRows: []TagFilter{{"site", ">=", nil}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			qm := NominalQueryModel{ChannelDataType: tt.dataType, TagFilters: tt.rows}
+			err := normalizeTagFilters(&qm)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(qm.TagFilters, tt.wantRows) {
+				t.Errorf("TagFilters = %v, want %v", qm.TagFilters, tt.wantRows)
 			}
 		})
 	}
