@@ -37,6 +37,10 @@ import (
 
 const liveNominalTestEnv = "NOMINAL_LIVE_TESTS"
 const liveNominalDataScopeName = "primary"
+
+// liveNominalSecondaryScope is a second data scope on the live asset. Its dataset swaps the
+// temperature and humidity headers of liveNominalCSV, so its temperature channel holds humidity.
+const liveNominalSecondaryScope = "secondary"
 const liveNominalChannelName = "temperature"
 const liveNominalLogChannel = "grafana-live-logs"
 
@@ -171,36 +175,91 @@ func TestLiveNominalQueries(t *testing.T) {
 	settings := liveNominalSettings(t)
 	target := createLiveNominalQueryTarget(t, settings)
 	ds := liveNominalDatasource(t, settings)
-	t.Run("Numeric", func(t *testing.T) { testLiveNominalNumeric(t, settings, ds, target) })
+	t.Run("Numeric", func(t *testing.T) {
+		source := NominalQueryModel{AssetRid: target.assetRid, DataScopeName: target.dataScopeName}
+		testLiveNominalNumeric(t, settings, ds, target, source, liveNominalChannelName)
+	})
 	t.Run("LTTB", func(t *testing.T) { testLiveNominalLTTB(t, settings, ds, target) })
 	t.Run("String", func(t *testing.T) { testLiveNominalString(t, settings, ds, target) })
+	t.Run("Logs", func(t *testing.T) {
+		testLiveNominalLogs(t, settings, ds, NominalQueryModel{AssetRid: target.assetRid, DataScopeName: target.dataScopeName})
+	})
 	t.Run("SQL", func(t *testing.T) { testLiveNominalSQL(t, settings, ds, target) })
 	t.Run("SQLLogs", func(t *testing.T) { testLiveNominalSQLLogs(t, settings, ds, target) })
+	t.Run("DataScopeSelection", func(t *testing.T) {
+		for _, tc := range []struct{ scope, column string }{
+			{target.dataScopeName, liveNominalChannelName},
+			{liveNominalSecondaryScope, "humidity"},
+		} {
+			t.Run(tc.scope, func(t *testing.T) {
+				source := NominalQueryModel{AssetRid: target.assetRid, DataScopeName: tc.scope}
+				testLiveNominalNumeric(t, settings, ds, target, source, tc.column)
+			})
+		}
+	})
 }
 
-func testLiveNominalNumeric(t *testing.T, settings backend.DataSourceInstanceSettings, ds *Datasource, target liveNominalQueryTarget) {
-	// 100 buckets over 11 minutes are under 7 s wide, so each one-per-minute sample has its own bucket.
-	const buckets = 100
-	query := NominalQueryModel{
-		AssetRid:      target.assetRid,
-		Channel:       target.channel,
-		DataScopeName: target.dataScopeName,
-	}
-	request := &backend.QueryDataRequest{
-		PluginContext: backend.PluginContext{
-			DataSourceInstanceSettings: &settings,
-		},
-		Queries: []backend.DataQuery{
-			{
-				RefID:         "A",
-				JSON:          mustMarshal(query),
-				TimeRange:     backend.TimeRange{From: target.from, To: target.to},
-				MaxDataPoints: int64(buckets),
-			},
-		},
+// testLiveNominalLogs reads the three lines writeLiveNominalLogs wrote, newest first, then scrolls on
+// from "second". That page must hold only "first": it shares a millisecond with "second" and is older.
+func testLiveNominalLogs(t *testing.T, settings backend.DataSourceInstanceSettings, ds *Datasource, source NominalQueryModel) {
+	base := liveNominalLogBase
+	query := source
+	query.Channel, query.ChannelDataType = liveNominalLogChannel, ChannelDataTypeLog
+	rowsReady := func(want int) func(backend.Responses) error {
+		return func(responses backend.Responses) error {
+			response := responses["A"]
+			if response.Error != nil || len(response.Frames) != 1 {
+				return fmt.Errorf("%d frames, error: %v", len(response.Frames), response.Error)
+			}
+			if rows := response.Frames[0].Rows(); rows != want {
+				return fmt.Errorf("%d of %d log lines", rows, want)
+			}
+			return nil
+		}
 	}
 
-	_, expected := liveNominalCSVSamples(t)
+	// readLogs polls until the query returns as many lines as want, then checks their messages.
+	readLogs := func(name string, query NominalQueryModel, to time.Time, want []string) *data.Frame {
+		request := liveQueryRequest(settings, query, backend.TimeRange{From: base.Add(-time.Minute), To: to}, 0)
+		frame := pollLiveQuery(t, ds, request, rowsReady(len(want)))["A"].Frames[0]
+		for i, w := range want {
+			if got, _, _ := logRow(frame, i); got != w {
+				t.Errorf("%s: row %d body = %q, want %q", name, i, got, w)
+			}
+		}
+		return frame
+	}
+
+	frame := readLogs("first page, newest first", query, base.Add(time.Minute), []string{"third", "second", "first"})
+	for i := range frame.Rows() {
+		_, _, rawLabels := logRow(frame, i)
+		labels := parseLogLabels(t, json.RawMessage(rawLabels))
+		for key, want := range map[string]string{"level": "error", "host": "h1"} {
+			if labels[key] != want {
+				t.Errorf("row %d label %q = %q, want %q", i, key, labels[key], want)
+			}
+		}
+	}
+
+	// Grafana ends the next page at the start of the oldest shown line's millisecond.
+	_, query.ScrollID, _ = logRow(frame, 1)
+	next := readLogs("next page", query, base, []string{"first"})
+	_, wantID, _ := logRow(frame, 2)
+	if _, id, _ := logRow(next, 0); id != wantID {
+		t.Errorf("next page row id = %s, want %s as on the first page", id, wantID)
+	}
+}
+
+// testLiveNominalNumeric queries the temperature channel of source and expects the values of column
+// in liveNominalCSV.
+func testLiveNominalNumeric(t *testing.T, settings backend.DataSourceInstanceSettings, ds *Datasource, target liveNominalQueryTarget, source NominalQueryModel, column string) {
+	// 100 buckets over 11 minutes are under 7 s wide, so each one-per-minute sample has its own bucket.
+	const buckets = 100
+	query := source
+	query.Channel = target.channel
+	request := liveQueryRequest(settings, query, backend.TimeRange{From: target.from, To: target.to}, buckets)
+
+	_, expected := liveNominalCSVSamples(t, column)
 	response := pollLiveQuery(t, ds, request, func(responses backend.Responses) error {
 		response := responses["A"]
 		values := liveNominalValues(t, response)
@@ -220,13 +279,7 @@ func testLiveNominalLTTB(t *testing.T, settings backend.DataSourceInstanceSettin
 		AssetRid: target.assetRid, Channel: target.channel, DataScopeName: target.dataScopeName,
 		ChannelDataType: ChannelDataTypeNumeric, Aggregations: []string{AggLTTB},
 	}
-	request := &backend.QueryDataRequest{
-		PluginContext: backend.PluginContext{DataSourceInstanceSettings: &settings},
-		Queries: []backend.DataQuery{{
-			RefID: "A", JSON: mustMarshal(query),
-			TimeRange: backend.TimeRange{From: target.from, To: target.to}, MaxDataPoints: 4,
-		}},
-	}
+	request := liveQueryRequest(settings, query, backend.TimeRange{From: target.from, To: target.to}, 4)
 	response := pollLiveQuery(t, ds, request, func(responses backend.Responses) error {
 		response := responses["A"]
 		if values := liveNominalValues(t, response); response.Error != nil || len(values) == 0 {
@@ -267,13 +320,7 @@ func testLiveNominalString(t *testing.T, settings backend.DataSourceInstanceSett
 		AssetRid: target.assetRid, Channel: "state", DataScopeName: target.dataScopeName,
 		ChannelDataType: ChannelDataTypeString,
 	}
-	request := &backend.QueryDataRequest{
-		PluginContext: backend.PluginContext{DataSourceInstanceSettings: &settings},
-		Queries: []backend.DataQuery{{
-			RefID: "A", JSON: mustMarshal(query),
-			TimeRange: backend.TimeRange{From: target.from, To: target.to}, MaxDataPoints: 20,
-		}},
-	}
+	request := liveQueryRequest(settings, query, backend.TimeRange{From: target.from, To: target.to}, 20)
 	want := []string{"idle", "idle", "idle", "idle", "idle", "run", "run", "run", "run", "run"}
 	response := pollLiveQuery(t, ds, request, func(responses backend.Responses) error {
 		response := responses["A"]
@@ -339,12 +386,7 @@ func testLiveNominalSQLLogs(t *testing.T, settings backend.DataSourceInstanceSet
 		"queryType": queryTypeSQL, "format": "logs",
 		"rawSql": fmt.Sprintf("SELECT ts, channel, message, args FROM logs WHERE dataset_rid = '%s' AND $__timeFilter(ts) ORDER BY ts DESC LIMIT 10", target.datasetRid),
 	}
-	query := backend.DataQuery{
-		RefID:     "A",
-		TimeRange: backend.TimeRange{From: base.Add(-time.Minute), To: base.Add(time.Minute)},
-		JSON:      mustMarshal(queryJSON),
-	}
-	req := &backend.QueryDataRequest{PluginContext: backend.PluginContext{DataSourceInstanceSettings: &settings}, Queries: []backend.DataQuery{query}}
+	req := liveQueryRequest(settings, queryJSON, backend.TimeRange{From: base.Add(-time.Minute), To: base.Add(time.Minute)}, 0)
 
 	frame := pollLiveQuery(t, ds, req, liveRowsReady(t, 3))["A"].Frames[0]
 	for i, wantBody := range []string{"third", "second", "first"} {
@@ -365,12 +407,9 @@ func testLiveNominalSQLLogs(t *testing.T, settings backend.DataSourceInstanceSet
 	// time, inclusive, so it holds only "first". Without the id it would also hold "second", which
 	// shares the millisecond.
 	_, firstID, _ := logRow(frame, 2)
-	nextPage := query
-	nextPage.TimeRange.To = base
 	nextJSON := maps.Clone(queryJSON)
 	nextJSON["scrollId"] = firstID
-	nextPage.JSON = mustMarshal(nextJSON)
-	nextReq := &backend.QueryDataRequest{PluginContext: req.PluginContext, Queries: []backend.DataQuery{nextPage}}
+	nextReq := liveQueryRequest(settings, nextJSON, backend.TimeRange{From: base.Add(-time.Minute), To: base}, 0)
 	next := pollLiveQuery(t, ds, nextReq, liveRowsReady(t, 1))["A"].Frames[0]
 	body, id, _ := logRow(next, 0)
 	wantBody, wantID, _ := logRow(frame, 2)
@@ -388,15 +427,10 @@ func skipUnlessLiveWritesAllowed(t *testing.T, settings backend.DataSourceInstan
 	}
 }
 
-// createTempLiveNominalDataset builds API clients and creates a dataset that is archived when the
-// test ends. It skips first unless writes to the default base URL are explicitly allowed.
-func createTempLiveNominalDataset(t *testing.T, ctx context.Context, settings backend.DataSourceInstanceSettings) (liveNominalAPIClients, string, liveNominalDataset) {
+// createTempLiveNominalDataset creates a dataset that is archived when the test ends.
+func createTempLiveNominalDataset(t *testing.T, ctx context.Context, clients liveNominalAPIClients, name string) liveNominalDataset {
 	t.Helper()
 
-	skipUnlessLiveWritesAllowed(t, settings)
-
-	clients := newLiveNominalAPIClients(t, settings)
-	name := fmt.Sprintf("grafana-plugin-live-%d", time.Now().UnixNano())
 	isV2Dataset := true
 	dataset, err := clients.createDataset(ctx, name, isV2Dataset)
 	if err != nil {
@@ -409,7 +443,7 @@ func createTempLiveNominalDataset(t *testing.T, ctx context.Context, settings ba
 			t.Logf("failed to archive live Nominal dataset %s: %v", dataset.Rid, err)
 		}
 	})
-	return clients, name, dataset
+	return dataset
 }
 
 // TestLiveNominalEvents creates an asset with an instant event and an event with a duration, then
@@ -471,12 +505,7 @@ func TestLiveNominalEvents(t *testing.T) {
 	}
 
 	run := func(timeRange backend.TimeRange, want int, labels ...string) *data.Frame {
-		query := backend.DataQuery{
-			RefID:     "A",
-			TimeRange: timeRange,
-			JSON:      mustMarshal(map[string]any{"queryType": queryTypeEvents, "assetRids": []string{asset.Rid.String()}, "eventLabels": labels}),
-		}
-		req := &backend.QueryDataRequest{PluginContext: backend.PluginContext{DataSourceInstanceSettings: &settings}, Queries: []backend.DataQuery{query}}
+		req := liveQueryRequest(settings, map[string]any{"queryType": queryTypeEvents, "assetRids": []string{asset.Rid.String()}, "eventLabels": labels}, timeRange, 0)
 		return pollLiveQuery(t, ds, req, liveRowsReady(t, want))["A"].Frames[0]
 	}
 	type row struct {
@@ -517,7 +546,12 @@ func createLiveNominalQueryTarget(t *testing.T, settings backend.DataSourceInsta
 	ctx, cancel := context.WithDeadline(context.Background(), liveDeadline(t))
 	defer cancel()
 
-	clients, name, dataset := createTempLiveNominalDataset(t, ctx, settings)
+	skipUnlessLiveWritesAllowed(t, settings)
+
+	clients := newLiveNominalAPIClients(t, settings)
+	name := fmt.Sprintf("grafana-plugin-live-%d", time.Now().UnixNano())
+	dataset := createTempLiveNominalDataset(t, ctx, clients, name)
+	secondary := createTempLiveNominalDataset(t, ctx, clients, name+"-"+liveNominalSecondaryScope)
 
 	asset, err := clients.asset.CreateAsset(ctx, clients.token, assetapi.CreateAssetRequest{
 		Title:     name,
@@ -541,15 +575,23 @@ func createLiveNominalQueryTarget(t *testing.T, settings backend.DataSourceInsta
 				DataSource:    runapi.NewDataSourceFromDataset(rids.DatasetRid(dataset.Rid)),
 				SeriesTags:    map[nominalapi.TagName]nominalapi.TagValue{},
 			},
+			{
+				DataScopeName: scoutapi.DataSourceRefName(liveNominalSecondaryScope),
+				DataSource:    runapi.NewDataSourceFromDataset(rids.DatasetRid(secondary.Rid)),
+				SeriesTags:    map[nominalapi.TagName]nominalapi.TagValue{},
+			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("failed to add live Nominal data scope: %v", err)
 	}
 
-	fileID := ingestLiveNominalCSV(t, ctx, clients, dataset.Rid)
+	fileID := ingestLiveNominalCSV(t, ctx, clients, dataset.Rid, liveNominalCSV)
+	secondaryCSV := strings.Replace(liveNominalCSV, "temperature,humidity", "humidity,temperature", 1)
+	secondaryFileID := ingestLiveNominalCSV(t, ctx, clients, secondary.Rid, secondaryCSV)
 	writeLiveNominalLogs(t, ctx, clients, dataset.Rid)
 	waitForLiveNominalIngest(t, ctx, clients, dataset.Rid, fileID)
+	waitForLiveNominalIngest(t, ctx, clients, secondary.Rid, secondaryFileID)
 
 	from, to := liveNominalCSVTimeRange(t)
 	return liveNominalQueryTarget{
@@ -587,6 +629,14 @@ func liveDeadline(t *testing.T) time.Time {
 		deadline = time.Now().Add(5 * time.Minute)
 	}
 	return deadline.Add(-time.Minute)
+}
+
+// liveQueryRequest wraps one query, with RefID A, in a request to the live data source.
+func liveQueryRequest(settings backend.DataSourceInstanceSettings, query any, timeRange backend.TimeRange, maxPoints int64) *backend.QueryDataRequest {
+	return &backend.QueryDataRequest{
+		PluginContext: backend.PluginContext{DataSourceInstanceSettings: &settings},
+		Queries:       []backend.DataQuery{{RefID: "A", JSON: mustMarshal(query), TimeRange: timeRange, MaxDataPoints: maxPoints}},
+	}
 }
 
 // pollLiveQuery repeats req until ready returns nil and returns those responses. A query right
@@ -790,10 +840,10 @@ func (c liveNominalAPIClients) doJSON(ctx context.Context, method, path string, 
 	return nil
 }
 
-func ingestLiveNominalCSV(t *testing.T, ctx context.Context, clients liveNominalAPIClients, datasetRid rid.ResourceIdentifier) nominaldatasource.DatasetFileId {
+func ingestLiveNominalCSV(t *testing.T, ctx context.Context, clients liveNominalAPIClients, datasetRid rid.ResourceIdentifier, csv string) nominaldatasource.DatasetFileId {
 	t.Helper()
 
-	csvBytes := []byte(liveNominalCSV)
+	csvBytes := []byte(csv)
 	query := url.Values{}
 	query.Set("fileName", "grafana-plugin-live.csv")
 	query.Set("sizeBytes", strconv.Itoa(len(csvBytes)))
@@ -895,13 +945,13 @@ func (s liveNominalIngestStatus) isComplete() (bool, error) {
 	}
 }
 
-// liveNominalCSVSamples reads fixture timestamps and channel values.
-func liveNominalCSVSamples(t *testing.T) ([]time.Time, []float64) {
+// liveNominalCSVSamples reads fixture timestamps and the values of one column.
+func liveNominalCSVSamples(t *testing.T, name string) ([]time.Time, []float64) {
 	t.Helper()
 	lines := strings.Split(strings.TrimSpace(liveNominalCSV), "\n")
-	column := slices.Index(strings.Split(lines[0], ","), liveNominalChannelName)
+	column := slices.Index(strings.Split(lines[0], ","), name)
 	if column < 0 {
-		t.Fatalf("liveNominalCSV has no %q column", liveNominalChannelName)
+		t.Fatalf("liveNominalCSV has no %q column", name)
 	}
 	var timestamps []time.Time
 	var values []float64
@@ -913,7 +963,7 @@ func liveNominalCSVSamples(t *testing.T) ([]time.Time, []float64) {
 		}
 		value, err := strconv.ParseFloat(fields[column], 64)
 		if err != nil {
-			t.Fatalf("liveNominalCSV %s %q: %v", liveNominalChannelName, fields[column], err)
+			t.Fatalf("liveNominalCSV %s %q: %v", name, fields[column], err)
 		}
 		timestamps = append(timestamps, timestamp)
 		values = append(values, value)
@@ -923,7 +973,7 @@ func liveNominalCSVSamples(t *testing.T) ([]time.Time, []float64) {
 
 // liveNominalCSVTimeRange pads the fixture's time range.
 func liveNominalCSVTimeRange(t *testing.T) (time.Time, time.Time) {
-	timestamps, _ := liveNominalCSVSamples(t)
+	timestamps, _ := liveNominalCSVSamples(t, liveNominalChannelName)
 	return timestamps[0].Add(-time.Minute), timestamps[len(timestamps)-1].Add(time.Minute)
 }
 
