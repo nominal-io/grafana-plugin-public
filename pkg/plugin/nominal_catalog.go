@@ -758,19 +758,23 @@ func getChannelMetadataDescription(channel datasourceapi.ChannelMetadata) string
 	return fmt.Sprintf("Channel: %s", string(channel.Name))
 }
 
-// getChannelDataType normalizes the API's SeriesDataType to "string", "log", or "numeric".
-// Returns empty string if the metadata is not available (treated as numeric for backward compatibility).
+// getChannelDataType normalizes the API's SeriesDataType to "numeric", "string" or "log".
+// Any other type, including one added to the API later, comes back as its lowercased name,
+// which supportedChannelDataType rejects. Returns "" when the channel has no type, and an
+// untyped channel is queried as numeric.
 func getChannelDataType(dataType *api.SeriesDataType) string {
 	if dataType == nil {
 		return ""
 	}
 	switch dataType.Value() {
-	case api.SeriesDataType_STRING, api.SeriesDataType_STRING_ARRAY:
+	case api.SeriesDataType_DOUBLE, api.SeriesDataType_INT, api.SeriesDataType_UINT:
+		return ChannelDataTypeNumeric
+	case api.SeriesDataType_STRING:
 		return ChannelDataTypeString
 	case api.SeriesDataType_LOG:
 		return ChannelDataTypeLog
 	default:
-		return ChannelDataTypeNumeric
+		return strings.ToLower(dataType.String())
 	}
 }
 
