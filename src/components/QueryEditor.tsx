@@ -25,6 +25,7 @@ import {
 import { getSupportedScopeNames, type Dataset } from '../utils/api';
 import { useNominalQueryBuilder } from './queryBuilder/useNominalQueryBuilder';
 import type { SourceMode } from './queryBuilder/queryBuilderTypes';
+import { isRunnable } from './queryBuilder/useAggregationRun';
 import { toAggregationComboboxOptions, toChannelOption } from './queryBuilder/queryBuilderOptions';
 import { SqlQueryEditor } from './SqlQueryEditor';
 import { TagSection } from './TagFilterRows';
@@ -471,7 +472,12 @@ export function QueryEditor(props: Props) {
     const [shared, leaving] = splitFields(current, ownedBy(activeAPI));
     const next = { ...remembered(), ...shared, queryType: api };
     inactive.current = { fields: leaving, sent: ownedValues(next, api) };
-    onChange({ ...removedFields({ ...discarded, ...leaving }, app), ...next });
+    const updated = { ...removedFields({ ...discarded, ...leaving }, app), ...next };
+    onChange(updated);
+    // The builder does not run on mount, so a complete Compute query restored from SQL is run here.
+    if (api === QUERY_TYPE_COMPUTE && isRunnable(updated)) {
+      onRunQuery();
+    }
   };
 
   return (
