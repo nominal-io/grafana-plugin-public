@@ -1,4 +1,3 @@
-// eslint-disable-next-line @typescript-eslint/no-deprecated
 import { renderHook } from '@testing-library/react';
 import { createDataFrame, dateTime, DataFrameType, FieldType, type TimeRange } from '@grafana/data';
 import type { NominalQuery, TagFilter } from '../../types';
