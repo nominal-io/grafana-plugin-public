@@ -96,6 +96,24 @@
       matchManagers: ["npm"],
       matchUpdateTypes: ["major"],
       dependencyDashboardApproval: true
+    },
+    {
+      // pnpm.overrides in package.json pin transitive packages to patched
+      // versions and cannot hold comments, so the reasons live here. A major
+      // bump would force a new major onto every consumer, so none are proposed.
+      //   @remix-run/router, react-router@6: patched floors for the router
+      //     pulled in by @grafana/ui (react-router crosses a major; dev and
+      //     jest only, react-router is a Grafana external).
+      //   immutable, js-cookie, uuid, moment: @grafana/ui and @grafana/data
+      //     resolve below the patched releases.
+      //   qs, serialize-javascript, fast-uri: floors for dev tooling; a caret
+      //     override never moves a version the lockfile already holds.
+      //   dompurify: exact pin to the licence-approved version.
+      // Drop an override once the package resolves to a patched version
+      // without it (check with pnpm why).
+      matchDepTypes: ["pnpm.overrides"],
+      matchUpdateTypes: ["major"],
+      enabled: false
     }
   ],
   schedule: ["at any time"],
