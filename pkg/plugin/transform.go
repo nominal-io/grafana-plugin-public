@@ -100,6 +100,14 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 					response = noMatchResponse(qm)
 					return nil
 				}
+				// The range is clipped to the run, so the channel has no points in the overlap.
+				if qm.Run != nil {
+					frame := data.NewFrame(qm.Channel)
+					frame.AppendNotices(data.Notice{Severity: data.NoticeSeverityWarning, Text: fmt.Sprintf(
+						"Channel %q has no data in data scope %q of run %s for this time range.", qm.Channel, qm.DataScopeName, qm.Run.label())})
+					response = backend.DataResponse{Frames: data.Frames{frame}}
+					return nil
+				}
 				// Usually an asset without the data scope, for example after a $scope variable
 				// outlives a change of asset. A data source the user cannot read gives the same error.
 				if qm.DatasetRid == "" {
@@ -321,6 +329,22 @@ func noMatchResponse(qm NominalQueryModel) backend.DataResponse {
 	frame := data.NewFrame(qm.Channel)
 	notice, _ := noMatchNotice(qm)
 	frame.AppendNotices(notice)
+	return backend.DataResponse{Frames: data.Frames{frame}}
+}
+
+// runMissResponse answers a query whose range lies outside its run without asking the server. A
+// log query gets an empty log frame so the Logs panel still renders; its notice is left off a
+// scroll page, where an empty page only means the end of the data.
+func runMissResponse(qm NominalQueryModel) backend.DataResponse {
+	notice := data.Notice{Severity: data.NoticeSeverityWarning, Text: fmt.Sprintf("Run %s does not overlap this time range.", qm.Run.label())}
+	isLog := qm.ChannelDataType == ChannelDataTypeLog
+	frame := data.NewFrame(qm.Channel)
+	if isLog {
+		frame = logLinesFrame(qm.Channel, &logLines{})
+	}
+	if !isLog || !qm.ScrollPage {
+		frame.AppendNotices(notice)
+	}
 	return backend.DataResponse{Frames: data.Frames{frame}}
 }
 

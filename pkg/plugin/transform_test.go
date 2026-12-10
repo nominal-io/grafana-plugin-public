@@ -797,6 +797,18 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 		}
 	})
 
+	t.Run("a run query with no data in the run returns an empty frame with a warning", func(t *testing.T) {
+		qm := NominalQueryModel{Channel: "col_1", AssetRid: "ri.nominal.asset.test", DataScopeName: "mavlink", Run: &runItem{Rid: "ri.scout.main.run.1", Title: "Flight 3"}}
+		resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockErrorResult(400, "Compute:SelectSeriesResolvedNoChannels"), qm)
+		if resp.Error != nil || len(resp.Frames) != 1 || len(resp.Frames[0].Fields) != 0 {
+			t.Fatalf("response = %+v, want one fieldless frame", resp)
+		}
+		want := `Channel "col_1" has no data in data scope "mavlink" of run Flight 3 for this time range.`
+		if notices := resp.Frames[0].Meta.Notices; len(notices) != 1 || notices[0].Text != want {
+			t.Errorf("notices = %v, want %q", notices, want)
+		}
+	})
+
 	t.Run("a filter that matches nothing returns an empty frame with a warning", func(t *testing.T) {
 		qm := NominalQueryModel{Channel: "col_1", AssetRid: "ri.nominal.asset.test", DataScopeName: "mavlink",
 			TagFilters: []TagFilter{{Key: "vehicle", Operator: "=", Values: []string{"a"}}}}

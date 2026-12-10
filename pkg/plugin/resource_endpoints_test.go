@@ -1087,6 +1087,7 @@ func TestHandleTagSearchRequest(t *testing.T) {
 	rows = append(rows, excluded)
 	asset := tagSearchSource{AssetRid: "ri.scout.main.asset.1", DataScopeName: "primary"}
 	dataset := tagSearchSource{DatasetRid: "ri.catalog.main.dataset.1"}
+	run := tagSearchSource{RunRid: "ri.scout.main.run.1", DataScopeName: "primary"}
 
 	tests := []struct {
 		name string
@@ -1106,6 +1107,11 @@ func TestHandleTagSearchRequest(t *testing.T) {
 				"0": {AssetRid: asset.AssetRid, DataScopeName: "primary", TagFilters: []TagFilter{complete}},
 				"1": {DatasetRid: dataset.DatasetRid, TagFilters: []TagFilter{complete}},
 			},
+		},
+		{
+			"a run is a source when it has a data scope",
+			map[string]any{"sources": []tagSearchSource{run, {RunRid: "ri.scout.main.run.2"}}, "tagFilters": []TagFilter{complete}},
+			map[string]NominalQueryModel{"0": {RunRid: run.RunRid, DataScopeName: "primary", TagFilters: []TagFilter{complete}}},
 		},
 	}
 	for _, tt := range tests {

@@ -161,14 +161,18 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 	}
 }
 
-// computeTagFilters returns every row sent to Compute: the reserved scope row of an asset
-// source, then the user's rows.
+// computeTagFilters returns every row sent to Compute: the reserved rows of an asset or
+// run source, then the user's rows.
 func (qm NominalQueryModel) computeTagFilters() []TagFilter {
 	if qm.DatasetRid != "" {
 		return qm.datasetTagFilters()
 	}
-	scope := TagFilter{Key: string(computeapi.ReservedTagKey_DATA_SCOPE), Operator: tagOpIn, Values: []string{qm.DataScopeName}}
-	return append([]TagFilter{scope}, qm.datasetTagFilters()...)
+	reserved := []TagFilter{{Key: string(computeapi.ReservedTagKey_DATA_SCOPE), Operator: tagOpIn, Values: []string{qm.DataScopeName}}}
+	// Without the asset row a run's other assets merge into the series.
+	if qm.RunRid != "" && qm.AssetRid != "" {
+		reserved = append([]TagFilter{{Key: string(computeapi.ReservedTagKey_ASSET_RID), Operator: tagOpIn, Values: []string{qm.AssetRid}}}, reserved...)
+	}
+	return append(reserved, qm.datasetTagFilters()...)
 }
 
 // tagFiltersContradict reports whether the rows sent to Compute can match no series. An asset
@@ -194,8 +198,8 @@ func uniqueStringConstants(values []string) []computeapi.StringConstant {
 	return constants
 }
 
-// buildDataset selects a saved dataset directly, or an asset's series restricted to
-// one data scope.
+// buildDataset selects a saved dataset directly, or an asset's or a run's series
+// restricted to one data scope.
 //
 // The scope predicate belongs on the Dataset: outside selectTags([]) the server
 // rejects it, and without it an asset with several scopes merges every scope into
@@ -203,9 +207,12 @@ func uniqueStringConstants(values []string) []computeapi.StringConstant {
 func buildDataset(qm NominalQueryModel) computeapi1.Dataset {
 	filters := qm.computeTagFilters()
 	var dataset computeapi1.Dataset
-	if qm.DatasetRid != "" {
+	switch {
+	case qm.DatasetRid != "":
 		dataset = computeapi1.NewDatasetFromSaved(computeapi.SavedDataset{Rid: computeapi.NewStringConstantFromLiteral(qm.DatasetRid)})
-	} else {
+	case qm.RunRid != "":
+		dataset = computeapi1.NewDatasetFromRun(computeapi.Run{Rid: computeapi.NewStringConstantFromLiteral(qm.RunRid)})
+	default:
 		dataset = computeapi1.NewDatasetFromAsset(computeapi.Asset{Rid: computeapi.NewStringConstantFromLiteral(qm.AssetRid)})
 	}
 	if len(filters) == 0 {

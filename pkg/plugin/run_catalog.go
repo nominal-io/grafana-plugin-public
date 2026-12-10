@@ -1,11 +1,13 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	runv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/run/v1"
 	"golang.org/x/sync/errgroup"
@@ -48,6 +50,22 @@ func newRunItem(run *runv1.Run) *runItem {
 		item.EndMs = new(utcMillis(run.GetEndTime()))
 	}
 	return item
+}
+
+func (r *runItem) label() string {
+	return cmp.Or(r.Title, r.Rid)
+}
+
+// clip narrows the range to the run's window so bucket sizes fit the run. It keeps the whole of the
+// run's last millisecond, where the run can end later than EndMs says.
+func (r *runItem) clip(tr backend.TimeRange) backend.TimeRange {
+	if tr.From.UnixMilli() < r.StartMs {
+		tr.From = time.UnixMilli(r.StartMs)
+	}
+	if r.EndMs != nil && tr.To.UnixMilli() > *r.EndMs {
+		tr.To = time.UnixMilli(*r.EndMs + 1).Add(-time.Nanosecond)
+	}
+	return tr
 }
 
 func utcMillis(t *runv1.UtcTimestamp) int64 {

@@ -123,7 +123,7 @@ interface PageQuery extends NominalQuery {
   // The dashboard's ad hoc filters, kept apart so a log query can leave out one whose arg no line has.
   adHocFilters?: TagFilter[];
   // The RID text before interpolation, so backend errors can name the variable.
-  templateSources?: { assetRid?: string; datasetRid?: string };
+  templateSources?: { assetRid?: string; datasetRid?: string; runRid?: string };
 }
 
 const sessions = new Map<string, ScrollSession>();
@@ -149,6 +149,7 @@ const querySignature = (q: PageQuery) =>
     q.rawSql,
     q.datasetRid,
     q.assetRid,
+    q.runRid,
     q.dataScopeName,
     q.channel,
     q.channelDataType,
@@ -620,13 +621,15 @@ export class DataSource
         continue;
       }
       const datasetRids = expand(q.datasetRid);
-      const ids = datasetRids.length
-        ? datasetRids.map((datasetRid) => ({ datasetRid }))
-        : expand(q.assetRid).flatMap((assetRid) =>
-            expand(q.dataScopeName).map((dataScopeName) => ({ assetRid, dataScopeName }))
-          );
+      // A run alone is a source of its own; with an asset, the asset's tags are a superset.
+      const assetRids = expand(q.assetRid);
+      const runRids = isAllSelected(q.runRid ?? '') ? [] : expand(q.runRid);
+      const scoped = (
+        assetRids.length ? assetRids.map((assetRid) => ({ assetRid })) : runRids.map((runRid) => ({ runRid }))
+      ).flatMap((source) => expand(q.dataScopeName).map((dataScopeName) => ({ ...source, dataScopeName })));
+      const ids: TagSource[] = datasetRids.length ? datasetRids.map((datasetRid) => ({ datasetRid })) : scoped;
       for (const id of ids) {
-        if (!Object.values(id).some((v) => v.includes('$'))) {
+        if (!Object.values(id).some((v) => v?.includes('$'))) {
           sources.set(JSON.stringify(id), id);
         }
       }
@@ -696,16 +699,21 @@ export class DataSource
 
     const rows = interpolateTagFilters(query.tagFilters ?? [], scopedVars);
     const adHoc = adhocRows(filters, scopedVars);
+    // A run variable on All sends no run. With an asset the query reads the whole asset; without one the
+    // backend reports the variable.
+    const runOnAll = isAllSelected(query.runRid ?? '', scopedVars);
     const templated = (rid?: string) => (rid?.includes('$') ? rid : undefined);
     const templateSources: PageQuery['templateSources'] = {
       assetRid: templated(query.assetRid),
       datasetRid: templated(query.datasetRid),
+      runRid: query.assetRid && runOnAll ? undefined : templated(query.runRid),
     };
     return {
       ...query,
       queryText: getTemplateSrv().replace(query.queryText || '', scopedVars),
       assetRid: getTemplateSrv().replace(query.assetRid || '', scopedVars),
       datasetRid: getTemplateSrv().replace(query.datasetRid || '', scopedVars),
+      runRid: runOnAll ? undefined : getTemplateSrv().replace(query.runRid || '', scopedVars),
       channel: getTemplateSrv().replace(query.channel || '', scopedVars),
       dataScopeName: getTemplateSrv().replace(query.dataScopeName || '', scopedVars),
       // The RID text before interpolation, so backend errors can name the variable. Always assigned so a copied

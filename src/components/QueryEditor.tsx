@@ -1,6 +1,7 @@
 import React, { useSyncExternalStore } from 'react';
 import { css, cx } from '@emotion/css';
 import {
+  Button,
   ClipboardButton,
   Combobox,
   RadioButtonGroup,
@@ -11,6 +12,7 @@ import {
   useStyles2,
 } from '@grafana/ui';
 import { CoreApp, dateTimeFormat, type GrafanaTheme2, type QueryEditorProps, type TimeRange } from '@grafana/data';
+import { locationService } from '@grafana/runtime';
 import type { DataQuery } from '@grafana/schema';
 import type { DataSource } from '../datasource';
 import {
@@ -93,6 +95,9 @@ const getStyles = (theme: GrafanaTheme2) => ({
     display: 'none',
     '*:has([aria-expanded="true"]) + &': { display: 'inline' },
   }),
+  sourceHint: css({
+    color: theme.colors.text.secondary,
+  }),
   rangeWarning: css({
     color: theme.colors.warning.text,
   }),
@@ -157,6 +162,9 @@ function DatasetDataRange({ dataset, range, timeZone }: { dataset: Dataset; rang
 
 const COMBOBOX_PROPS = { width: 'auto', minWidth: 30, maxWidth: 100, createCustomValue: true } as const;
 
+// Snapping rewrites the dashboard's time range, which Explore does not have.
+const SNAP_APPS: Array<CoreApp | undefined> = [CoreApp.Dashboard, CoreApp.PanelEditor];
+
 function BuilderQueryEditor({
   query,
   onChange,
@@ -164,6 +172,7 @@ function BuilderQueryEditor({
   datasource,
   data,
   range,
+  app,
   mode,
 }: Props & { mode: SourceMode }) {
   const styles = useStyles2(getStyles);
@@ -182,7 +191,7 @@ function BuilderQueryEditor({
   );
   const timeRange = range ?? data?.timeRange;
   const timeZone = data?.request?.timezone;
-  const { asset, dataset, channel, aggregation, tagFilters, source, configComplete } = useNominalQueryBuilder({
+  const { asset, run, dataset, channel, aggregation, tagFilters, source, configComplete } = useNominalQueryBuilder({
     query,
     onChange: onChangeIfChanged,
     onRunQuery,
@@ -203,6 +212,9 @@ function BuilderQueryEditor({
     <div className={styles.root}>
       <div className={styles.editorBox(configComplete)}>
         <Stack gap={1} direction="column">
+          {mode === 'asset' && !query.assetRid && !query.runRid && (
+            <span className={styles.sourceHint}>Pick an asset, a run, or both.</span>
+          )}
           <Stack gap={1} direction="row" wrap alignItems="center" data-testid="query-editor-asset-scope-row">
             {mode === 'dataset' ? (
               <InlineField label="Dataset" labelWidth={8} invalid={!!dataset.datasetError} error={dataset.datasetError}>
@@ -225,11 +237,26 @@ function BuilderQueryEditor({
                   id="nominal-query-asset-picker"
                   value={asset.assetSelectValue}
                   options={asset.assetOptions}
-                  onChange={(selection) => asset.selectAsset(selection.value)}
-                  placeholder="Search assets or paste a RID..."
-                  isClearable={false}
+                  onChange={(selection) => asset.selectAsset(selection?.value ?? '')}
+                  placeholder={asset.assetPlaceholder ?? 'Search assets or paste a RID...'}
+                  isClearable
                   {...COMBOBOX_PROPS}
                   data-testid="asset-combobox"
+                />
+              </InlineField>
+            )}
+            {mode === 'asset' && (
+              <InlineField label="Run" labelWidth={8} invalid={!!run.runError} error={run.runError}>
+                <Combobox
+                  key="run"
+                  id="nominal-query-run-picker"
+                  value={run.runSelectValue}
+                  options={run.runOptions}
+                  onChange={(selection) => run.selectRun(selection?.value ?? '')}
+                  placeholder={query.assetRid ? 'Any run' : 'Search runs or paste a RID...'}
+                  isClearable
+                  {...COMBOBOX_PROPS}
+                  data-testid="run-combobox"
                 />
               </InlineField>
             )}
@@ -312,6 +339,25 @@ function BuilderQueryEditor({
             <span className={styles.scopeCount}>{getSupportedScopeNames(asset.selectedAsset).length}</span>
           </SourceSummary>
         )}
+        {mode === 'asset' && run.run && (
+          <SourceSummary label="Run" name={`${run.run.title} #${run.run.runNumber}`} rid={run.run.rid}>
+            <span className={styles.summaryLabel}>Window:</span>
+            <span className={styles.summaryPill}>
+              {dateTimeFormat(run.run.startMs, { timeZone })} to{' '}
+              {run.run.endMs === undefined ? 'now' : dateTimeFormat(run.run.endMs, { timeZone })}
+            </span>
+            {SNAP_APPS.includes(app) && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon="clock-nine"
+                onClick={() => locationService.partial({ from: run.run!.startMs, to: run.run!.endMs ?? 'now' })}
+              >
+                Snap to run
+              </Button>
+            )}
+          </SourceSummary>
+        )}
         {mode === 'dataset' && dataset.selectedDataset && (
           <SourceSummary label="Dataset" name={dataset.selectedDataset.name} rid={dataset.selectedDataset.rid}>
             <DatasetDataRange dataset={dataset.selectedDataset} range={timeRange} timeZone={timeZone} />
@@ -328,6 +374,7 @@ type QueryAPI = typeof QUERY_TYPE_COMPUTE | typeof QUERY_TYPE_SQL;
 const FIELD_API = {
   datasetRid: QUERY_TYPE_COMPUTE,
   assetRid: QUERY_TYPE_COMPUTE,
+  runRid: QUERY_TYPE_COMPUTE,
   channel: QUERY_TYPE_COMPUTE,
   dataScopeName: QUERY_TYPE_COMPUTE,
   channelDataType: QUERY_TYPE_COMPUTE,
@@ -379,7 +426,7 @@ export function QueryEditor(props: Props) {
   const inactiveAPI: QueryAPI = activeAPI === QUERY_TYPE_SQL ? QUERY_TYPE_COMPUTE : QUERY_TYPE_SQL;
   // Switching the source writes nothing, so the choice is held until the query's source changes: by a pick, or
   // because Explore replaced the query while the editor stayed mounted.
-  const source = JSON.stringify([query.datasetRid, query.assetRid, query.dataScopeName]);
+  const source = JSON.stringify([query.datasetRid, query.assetRid, query.runRid, query.dataScopeName]);
   const [held, setHeld] = React.useState<{ mode: SourceMode; source: string }>();
   const mode = held?.source === source ? held.mode : isDatasetQuery(query) ? 'dataset' : 'asset';
   React.useEffect(() => {
@@ -452,7 +499,7 @@ export function QueryEditor(props: Props) {
               aria-label="Source"
               value={mode}
               options={[
-                { label: 'Asset', value: 'asset' },
+                { label: 'Asset | Run', value: 'asset' },
                 { label: 'Dataset', value: 'dataset' },
               ]}
               onChange={(picked: SourceMode) => setHeld({ mode: picked, source })}

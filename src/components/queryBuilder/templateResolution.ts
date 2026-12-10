@@ -11,6 +11,7 @@ export interface TemplateValueResolution {
 export interface QueryTemplateResolution {
   assetRid: TemplateValueResolution;
   datasetRid: TemplateValueResolution;
+  runRid: TemplateValueResolution;
   dataScopeName: TemplateValueResolution;
   channel: TemplateValueResolution;
 }
@@ -54,6 +55,7 @@ export function resolveQueryTemplateValues({
   return {
     assetRid: resolveTemplateValue(query?.assetRid, replace),
     datasetRid: resolveTemplateValue(query?.datasetRid, replace),
+    runRid: resolveTemplateValue(query?.runRid, replace),
     dataScopeName: resolveTemplateValue(query?.dataScopeName, replace),
     channel: resolveTemplateValue(query?.channel, replace),
   };

@@ -8,13 +8,19 @@ import {
   type TagFilter,
 } from '../../types';
 
+// A blank RID removes the key rather than saving an empty one.
 export function changeAssetRidQuery(query: NominalQuery, assetRid: string): NominalQuery {
-  const { datasetRid: _datasetRid, ...rest } = query;
-  return { ...rest, assetRid };
+  const { datasetRid: _datasetRid, assetRid: _assetRid, ...rest } = query;
+  return assetRid ? { ...rest, assetRid } : rest;
+}
+
+export function changeRunRidQuery(query: NominalQuery, runRid: string): NominalQuery {
+  const { datasetRid: _datasetRid, runRid: _runRid, ...rest } = query;
+  return runRid ? { ...rest, runRid } : rest;
 }
 
 export function changeDatasetRidQuery(query: NominalQuery, datasetRid: string): NominalQuery {
-  const { assetRid: _assetRid, dataScopeName: _dataScopeName, ...rest } = query;
+  const { assetRid: _assetRid, runRid: _runRid, dataScopeName: _dataScopeName, ...rest } = query;
   return { ...rest, datasetRid };
 }
 

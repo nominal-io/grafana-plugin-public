@@ -33,6 +33,8 @@ Compute queries follow a three-step pattern:
 
 To query a dataset instead, set **Source** to **Dataset**. Search datasets (the list shows each dataset's start time when it has one), paste a dataset RID, or type `$` to use a dashboard variable. Then pick a channel; there is no asset or data scope. Switching **Source** changes nothing in the query until you pick an asset or a dataset, and picking one removes the other's fields. A kept channel is checked against the new source, which can fail if the new source has no channel of that name. Below the fields, the editor shows the dataset's data range and warns when the panel's time range does not overlap it.
 
+A query can also use a run. Pick an asset and then a run of that asset to read only the run's time window. A run on its own uses the run's only asset, and a run with several assets asks you to pick one. With a multi-value asset variable, the query uses the one selected asset that is in the run. A run variable set to All reads the whole asset, so it needs an asset.
+
 If the source holds several tagged series of the channel, such as one per vehicle, a query merges the points of the series it reads into one series. Add [tag filters](#tag-filters) to keep only some of them, or [Split by](#split-by) to get one series for each.
 
 Queries can be used in any Grafana panel or in Explore.
@@ -188,7 +190,9 @@ In Grafana 12 with Scenes disabled, the variable editor saves a search marker fo
 
 A channel query reads everything between the asset and `$__searchFilter` as the scope name, so a scope name can contain commas: `channels(${asset}, engine,north, $__searchFilter)`. A scope variable such as `${datascope}` also keeps a selected name with commas as one value.
 
-To snap a dashboard's time range to a run, add two hidden query variables on this data source, `run_start` with the query `runstart(${run})` and `run_end` with `runend(${run})`, where `run` is a `runs()` variable. Then add a dashboard link with the URL `${__url.path}?from=${run_start}&to=${run_end}` and **Include current template variable values** turned on. Selecting the link sets the time range to the run.
+To set the dashboard's time range to a query's run, select **Snap to run** beside the run in the query editor. A run that has not ended snaps to a range that ends now. The button is not shown in Explore.
+
+To give a dashboard a link that does the same, add two hidden query variables on this data source, `run_start` with the query `runstart(${run})` and `run_end` with `runend(${run})`, where `run` is a `runs()` variable. Then add a dashboard link with the URL `${__url.path}?from=${run_start}&to=${run_end}` and **Include current template variable values** turned on. Selecting the link sets the time range to the run. The link needs Grafana Scenes: in Grafana 12 with Scenes disabled it opens a "Page not found" page.
 
 Plugin versions without run support ignore a query's run, so a query with an asset and a run reads the whole asset, and run variables stop loading.
 
