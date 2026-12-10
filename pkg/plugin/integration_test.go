@@ -46,6 +46,27 @@ const liveNominalLogChannel = "grafana-live-logs"
 
 var liveNominalLogBase = time.Date(2024, 9, 5, 18, 0, 0, 0, time.UTC)
 
+// liveNominalLogLines are the log lines the live tests write, oldest first. The first two fall inside
+// the same millisecond, both after its start.
+var liveNominalLogLines = []struct {
+	offset              time.Duration
+	message, host, rack string
+}{
+	{200 * time.Microsecond, "first", "h1", ""},
+	{500 * time.Microsecond, "second", "h2", ""},
+	{time.Second, "third", "h1", "r1"},
+}
+
+// liveNominalLogHost returns the host the line with this message was written with.
+func liveNominalLogHost(message string) string {
+	for _, line := range liveNominalLogLines {
+		if line.message == message {
+			return line.host
+		}
+	}
+	return ""
+}
+
 const liveNominalCSV = `timestamp,relative_minutes,temperature,humidity,state
 2024-09-05T18:00:00Z,0,20,50,idle
 2024-09-05T18:01:00Z,1,21,49,idle
@@ -236,10 +257,14 @@ func testLiveNominalDatasetLookup(t *testing.T, ds *Datasource, target liveNomin
 
 // testLiveNominalLogs reads the three lines writeLiveNominalLogs wrote, newest first, then scrolls on
 // from "second". That page must hold only "first": it shares a millisecond with "second" and is older.
+// It then filters by args and searches the message, and scrolls a filtered page.
 func testLiveNominalLogs(t *testing.T, settings backend.DataSourceInstanceSettings, ds *Datasource, source NominalQueryModel) {
 	base := liveNominalLogBase
-	query := source
-	query.Channel, query.ChannelDataType = liveNominalLogChannel, ChannelDataTypeLog
+	logQuery := func(filters []TagFilter) NominalQueryModel {
+		query := source
+		query.Channel, query.ChannelDataType, query.TagFilters = liveNominalLogChannel, ChannelDataTypeLog, filters
+		return query
+	}
 	rowsReady := func(want int) func(backend.Responses) error {
 		return func(responses backend.Responses) error {
 			response := responses["A"]
@@ -265,11 +290,12 @@ func testLiveNominalLogs(t *testing.T, settings backend.DataSourceInstanceSettin
 		return frame
 	}
 
+	query := logQuery(nil)
 	frame := readLogs("first page, newest first", query, base.Add(time.Minute), []string{"third", "second", "first"})
 	for i := range frame.Rows() {
-		_, _, rawLabels := logRow(frame, i)
+		body, _, rawLabels := logRow(frame, i)
 		labels := parseLogLabels(t, json.RawMessage(rawLabels))
-		for key, want := range map[string]string{"level": "error", "host": "h1"} {
+		for key, want := range map[string]string{"level": "error", "host": liveNominalLogHost(body)} {
 			if labels[key] != want {
 				t.Errorf("row %d label %q = %q, want %q", i, key, labels[key], want)
 			}
@@ -283,6 +309,39 @@ func testLiveNominalLogs(t *testing.T, settings backend.DataSourceInstanceSettin
 	if _, id, _ := logRow(next, 0); id != wantID {
 		t.Errorf("next page row id = %s, want %s as on the first page", id, wantID)
 	}
+
+	hostFilter := func(operator string) []TagFilter {
+		return []TagFilter{{Key: "host", Operator: operator, Values: []string{"h1"}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		filters []TagFilter
+		search  string
+		mode    string
+		want    []string
+	}{
+		{name: "host =", filters: hostFilter("="), want: []string{"third", "first"}},
+		{name: "host !=", filters: hostFilter("!="), want: []string{"second"}},
+		{name: "host =~", filters: hostFilter("=~"), want: []string{"third", "first"}},
+		{name: "host !~", filters: hostFilter("!~"), want: []string{"second"}},
+		{name: "rack =~ .* needs the arg", filters: []TagFilter{{Key: "rack", Operator: "=~", Values: []string{".*"}}}, want: []string{"third"}},
+		{name: "rack != keeps lines without the arg", filters: []TagFilter{{Key: "rack", Operator: "!=", Values: []string{"r1"}}}, want: []string{"second", "first"}},
+		{name: "contains search", search: "ECOND", mode: "contains", want: []string{"second"}},
+		{name: "regex search", search: "^(fir|thi)", mode: "regex", want: []string{"third", "first"}},
+		{name: "contains mid-word", search: "ECON", mode: "contains", want: []string{"second"}},
+		{name: "host = and search", filters: hostFilter("="), search: "IRS", mode: "contains", want: []string{"first"}},
+	} {
+		filtered := logQuery(tc.filters)
+		filtered.LogSearch, filtered.LogSearchMode = tc.search, tc.mode
+		readLogs(tc.name, filtered, base.Add(time.Minute), tc.want)
+	}
+
+	// With host = h1 the first page is "third", "first". Scrolling on from "third" ends the range at
+	// its time, so the page holds only "first": "second" is in range but has another host.
+	filtered := logQuery(hostFilter("="))
+	page := readLogs("host = h1", filtered, base.Add(time.Minute), []string{"third", "first"})
+	_, filtered.ScrollID, _ = logRow(page, 0)
+	readLogs("filtered next page", filtered, base.Add(time.Second), []string{"first"})
 }
 
 // testLiveNominalNumeric queries the temperature channel of source and expects the values of column
@@ -427,7 +486,7 @@ func testLiveNominalSQLLogs(t *testing.T, settings backend.DataSourceInstanceSet
 			t.Errorf("row %d body = %q, want %q (newest first)", i, body, wantBody)
 		}
 		labels := parseLogLabels(t, json.RawMessage(rawLabels))
-		for key, want := range map[string]string{"channel": liveNominalLogChannel, "level": "error", "host": "h1"} {
+		for key, want := range map[string]string{"channel": liveNominalLogChannel, "level": "error", "host": liveNominalLogHost(wantBody)} {
 			if labels[key] != want {
 				t.Errorf("row %d label %q = %q, want %q", i, key, labels[key], want)
 			}
@@ -765,17 +824,19 @@ func createLiveNominalQueryTarget(t *testing.T, settings backend.DataSourceInsta
 	}
 }
 
-// writeLiveNominalLogs writes three log lines. The first two fall inside the same millisecond, both
-// after its start.
 func writeLiveNominalLogs(t *testing.T, ctx context.Context, clients liveNominalAPIClients, datasetRid rid.ResourceIdentifier) {
 	t.Helper()
-	row := func(offset time.Duration, message string) writerapi.LogPoint {
-		args := map[string]string{"level": "error", "host": "h1"}
-		return writerapi.LogPoint{Timestamp: timestampFromTime(liveNominalLogBase.Add(offset)), Value: writerapi.LogValue{Message: message, Args: args}}
+	logs := make([]writerapi.LogPoint, len(liveNominalLogLines))
+	for i, line := range liveNominalLogLines {
+		args := map[string]string{"level": "error", "host": line.host}
+		if line.rack != "" {
+			args["rack"] = line.rack
+		}
+		logs[i] = writerapi.LogPoint{Timestamp: timestampFromTime(liveNominalLogBase.Add(line.offset)), Value: writerapi.LogValue{Message: line.message, Args: args}}
 	}
 	err := clients.writer.WriteLogs(ctx, clients.token, rids.NominalDataSourceOrDatasetRid(datasetRid), writerapi.WriteLogsRequest{
 		Channel: new(nominalapi.Channel(liveNominalLogChannel)),
-		Logs:    []writerapi.LogPoint{row(200*time.Microsecond, "first"), row(500*time.Microsecond, "second"), row(time.Second, "third")},
+		Logs:    logs,
 	})
 	if err != nil {
 		t.Fatalf("failed to write live logs: %v", err)

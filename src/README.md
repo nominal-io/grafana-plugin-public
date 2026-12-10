@@ -47,7 +47,7 @@ Once a channel is set, a Compute query on a numeric or string channel can add ta
 
 The key and value fields suggest tags of the channel in the panel's time range, narrowed by the other rows. You can also type any key or value, or a `$variable`; a multi-value variable expands to several values. A `=` row whose only value is a variable set to All is ignored, so All means no filter. Anywhere else, All expands to the variable's options, and a custom all value is passed through as one literal value, so leave the custom all value empty for variables used in `!=` rows. These keys are not suggested but can be typed: `ASSET_RID`, `DATA_SCOPE`, `RUN_RID`, `NOMINAL_CHANNEL`, and `_nominal_ingest_rid`. On an asset, keys already fixed by the data scope's series tags are not suggested either.
 
-A key that holds a `$variable` with no value, or one that does not exist, fails the query. A value that names no variable is sent as written, so a value such as `$GPGGA` is matched literally. A row with values and no key fails the query. On a dashboard, a row without values is ignored, so removing a row's last value removes its filter. Alert rules and public dashboards send the saved query unchanged, so there a `=` row with a key and no values matches nothing. A `=` row whose values come from variables that resolve to nothing, such as a variable with no options, matches nothing, and such a `!=` row is ignored. If no series match the filters, the panel shows no data and a warning that names them. State timeline and status history panels show "Data does not have a time field" instead of "No data" there, because the warning is attached to a frame with no fields. With filter rows, an asset query whose data scope the asset lacks shows the same warning instead of an error, so an alert rule on it goes to No Data rather than Error. Logs do not use tag filters.
+A key that holds a `$variable` with no value, or one that does not exist, fails the query. A value that names no variable is sent as written, so a value such as `$GPGGA` is matched literally. A row with values and no key fails the query. On a dashboard, a row without values is ignored, so removing a row's last value removes its filter. Alert rules and public dashboards send the saved query unchanged, so there a `=` row with a key and no values matches nothing. A `=` row whose values come from variables that resolve to nothing, such as a variable with no options, matches nothing, and such a `!=` row is ignored. If no series match the filters, the panel shows no data and a warning that names them. State timeline and status history panels show "Data does not have a time field" instead of "No data" there, because the warning is attached to a frame with no fields. With filter rows, an asset query whose data scope the asset lacks shows the same warning instead of an error, so an alert rule on it goes to No Data rather than Error. Log channels have their own filters, described under [Log](#log).
 
 ## SQL queries
 
@@ -115,6 +115,19 @@ A **State Timeline** panel colors each segment by string value over time, making
 Event-style records with a message field. Grafana's **Logs** panel renders Nominal log records inline with other telemetry from the same dashboard; pair it with a numeric or string panel for an at-a-glance correlation between signals and logs.
 
 A log channel query loads the newest 1,000 lines in the time range, and scrolling loads older ones. With the log order set to oldest first, scrolling loads only newer lines, so lines older than the first 1,000 do not load. Use newest first, or shorten the time range. Scrolling stops once the lines shown come within one second of the range's start, so if the last page loaded ended within that second, the lines left in it do not show. Start the time range a few seconds earlier to see them.
+
+A log query can filter on the args of each line and search its message. Both narrow the lines before paging, so scrolling loads further matching lines.
+
+Its filter rows sit in the **Args** section, which works like the **Tags** section of other channels. They offer four operators:
+
+- `=` keeps lines whose arg equals one of the values, and `!=` drops them. Matching is exact.
+- `=~` keeps lines whose arg matches a regular expression, and `!~` drops them. These take one pattern, written as [RE2](https://github.com/google/re2/wiki/Syntax) and matched anywhere in the value unless you anchor it with `^` or `$`.
+
+Rows are combined with AND. On a line without the key, `=` and `=~` match nothing, and `!=` and `!~` match everything. The plugin rejects a pattern that does not compile and fails the query with a message, so nothing reaches Nominal.
+
+The search field under the rows keeps lines whose message contains the text, ignoring case. Switch it to **Regex** to match an RE2 pattern, again anywhere in the message. The search applies when the field loses focus or you press Enter, and it is combined with AND with the rows.
+
+The key and value fields suggest the args of the log lines the panel has loaded while the query is open in the editor. Args seen before a row narrowed the lines stay suggested, so after `host = h1` runs, the value field still offers the other hosts it saw. After the dashboard reloads, only args of lines that match the rows are suggested. You can still type any text or a `$variable`. In a regex row or a Regex search, a single-value variable is used as a pattern, and a multi-value variable becomes an alternation of its values, each matched literally. A Contains search uses a variable's text as it is, so a multi-value variable becomes text such as `{a,b}`. To match any of several values, switch the search to **Regex** and use `(?i)$v` to ignore case.
 
 ## Dashboards and template variables
 

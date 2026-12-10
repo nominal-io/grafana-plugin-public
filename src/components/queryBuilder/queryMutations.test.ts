@@ -61,6 +61,33 @@ describe('queryMutations', () => {
     expect(changeAggregationsQuery({ ...baseQuery, aggregations: current }, selected).aggregations).toEqual(want);
   });
 
+  describe('channel type change', () => {
+    const filtered: NominalQuery = {
+      ...baseQuery,
+      tagFilters: [{ key: 'host', operator: '=', values: ['a'] }],
+      logSearch: 'boom',
+      logSearchMode: 'regex',
+    };
+    const pick = (q: NominalQuery) => ({ f: q.tagFilters, l: q.logSearch, m: q.logSearchMode });
+    it.each([
+      { from: 'log', to: 'numeric', kept: false },
+      { from: 'string', to: 'log', kept: false },
+      { from: 'numeric', to: 'string', kept: true },
+      { from: 'log', to: 'log', kept: true },
+    ])('$from to $to keeps filters: $kept', ({ from, to, kept }) => {
+      const start = { ...filtered, channelDataType: from };
+      const expected = kept ? pick(start) : { f: undefined, l: undefined, m: undefined };
+      expect(pick(changeSelectedChannelQuery(start, { channel: 'x', dataType: to }))).toEqual(expected);
+      expect(pick(inferChannelDataTypeQuery(start, to))).toEqual(expected);
+    });
+
+    it('keeps filters while the old type is unknown', () => {
+      expect(pick(inferChannelDataTypeQuery({ ...filtered, channelDataType: undefined }, 'log'))).toEqual(
+        pick(filtered)
+      );
+    });
+  });
+
   it('updates inferred channel data type without changing other query fields', () => {
     expect(inferChannelDataTypeQuery(baseQuery, 'string')).toEqual(
       expect.objectContaining({ assetRid: 'asset-a', channel: 'temp', channelDataType: 'string' })

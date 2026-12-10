@@ -225,20 +225,22 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 }
 
 func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
-	unsupportedRow := []TagFilter{{"site", ">=", []string{"a"}}}
+	regexRow := []TagFilter{{"site", "=~", []string{"a.*"}}}
 	tests := []struct {
 		name       string
 		channel    string
 		saved      string
 		seriesType api.SeriesDataType_Value
 		tagFilters []TagFilter
+		logSearch  string
 		want       string
 		wantErr    string
 	}{
-		{"string channel saved as numeric", "state", "numeric", api.SeriesDataType_STRING, nil, "string", ""},
+		{"string channel saved as numeric", "state", "numeric", api.SeriesDataType_STRING, nil, "", "string", ""},
 		// Tag rules follow the inferred type, not the saved one.
-		{"log channel saved as numeric skips the tag rules", "app.logs", "numeric", api.SeriesDataType_LOG, unsupportedRow, "log", ""},
-		{"numeric channel saved as log applies the tag rules", "temp", "log", api.SeriesDataType_DOUBLE, unsupportedRow, "", "uses `>=`"},
+		{"log channel saved as numeric accepts a regex row", "app.logs", "numeric", api.SeriesDataType_LOG, regexRow, "", "log", ""},
+		{"numeric channel saved as log rejects a regex row", "temp", "log", api.SeriesDataType_DOUBLE, regexRow, "", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
+		{"numeric channel saved as log rejects a message search", "temp", "log", api.SeriesDataType_DOUBLE, nil, "error", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -286,6 +288,7 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 					ChannelDataType: tt.saved,
 					Aggregations:    []string{AggMean},
 					TagFilters:      tt.tagFilters,
+					LogSearch:       tt.logSearch,
 				}),
 			}
 
@@ -561,6 +564,8 @@ func TestNormalizeTagFilters(t *testing.T) {
 		name     string
 		dataType string
 		rows     []TagFilter
+		search   string
+		mode     string
 		wantRows []TagFilter
 		wantErr  string
 	}{
@@ -573,13 +578,22 @@ func TestNormalizeTagFilters(t *testing.T) {
 		{name: "not-equals without values dropped", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "!=", nil}, {"mode", "=", []string{"a"}}}, wantRows: []TagFilter{{"mode", "=", []string{"a"}}}},
 		{name: "values without key", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"", "=", []string{"a"}}}, wantErr: "no tag key"},
 		{name: "unsupported operator", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", ">=", []string{"a"}}}, wantErr: "Tag filter `site` uses `>=`, which is not supported. Use `=` with one or more values instead."},
+		{name: "regex on numeric", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=~", []string{"a.*"}}}, wantErr: "Tag filter `site` uses `=~`, which only log queries support. Use `=` with several values instead."},
 		{name: "dollar sign in value", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}, wantRows: []TagFilter{{"site", "=", []string{"$GPGGA"}}}},
 		{name: "unresolved variable in key", dataType: ChannelDataTypeNumeric, rows: []TagFilter{{"${key}", "=", []string{"a"}}}, wantErr: "Tag key `${key}` has no value."},
-		{name: "log skips the rules", dataType: ChannelDataTypeLog, rows: []TagFilter{{"site", ">=", nil}}, wantRows: []TagFilter{{"site", ">=", nil}}},
+		{name: "log accepts every operator", dataType: ChannelDataTypeLog, rows: []TagFilter{{"a", "=", []string{"x", "y"}}, {"b", "!=", []string{"x"}}, {"c", "=~", []string{"a.*"}}, {"d", "!~", []string{"a.*"}}}, wantRows: []TagFilter{{"a", "=", []string{"x", "y"}}, {"b", "!=", []string{"x"}}, {"c", "=~", []string{"a.*"}}, {"d", "!~", []string{"a.*"}}}},
+		{name: "log regex that does not compile", dataType: ChannelDataTypeLog, rows: []TagFilter{{"site", "=~", []string{"a("}}}, wantErr: "Tag filter `site` regex does not compile: error parsing regexp"},
+		{name: "regex rows without values dropped", dataType: ChannelDataTypeLog, rows: []TagFilter{{"a", "=~", nil}, {"b", "!~", nil}}, wantRows: []TagFilter{}},
+		{name: "log regex with two values", dataType: ChannelDataTypeLog, rows: []TagFilter{{"site", "=~", []string{"a", "b"}}}, wantErr: "takes one pattern"},
+		{name: "log dollar sign in regex value", dataType: ChannelDataTypeLog, rows: []TagFilter{{"site", "=~", []string{"^$GPGGA$"}}}, wantRows: []TagFilter{{"site", "=~", []string{"^$GPGGA$"}}}},
+		{name: "valid log search regex", dataType: ChannelDataTypeLog, search: "(?i)err(or)?", mode: "regex", wantRows: []TagFilter{}},
+		{name: "invalid log search regex", dataType: ChannelDataTypeLog, search: "err(", mode: "regex", wantErr: "Log search regex does not compile"},
+		{name: "default search mode is not compiled", dataType: ChannelDataTypeLog, search: "err(", wantRows: []TagFilter{}},
+		{name: "other channel types ignore the search", dataType: ChannelDataTypeNumeric, search: "err(", mode: "regex", wantRows: []TagFilter{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			qm := NominalQueryModel{ChannelDataType: tt.dataType, TagFilters: tt.rows}
+			qm := NominalQueryModel{ChannelDataType: tt.dataType, TagFilters: tt.rows, LogSearch: tt.search, LogSearchMode: tt.mode}
 			err := normalizeTagFilters(&qm)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {

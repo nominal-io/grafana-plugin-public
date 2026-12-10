@@ -6,8 +6,11 @@ export const QUERY_TYPE_COMPUTE = 'compute' as const;
 export const QUERY_TYPE_SQL = 'sql' as const;
 export const QUERY_TYPE_EVENTS = 'events' as const;
 
-export type TagFilterOperator = '=' | '!=';
+export type LogSearchMode = 'contains' | 'regex';
 
+export type TagFilterOperator = '=' | '!=' | '=~' | '!~';
+
+/** One row of a tag filter. The regex operators use values[0] as the pattern. */
 export interface TagFilter {
   key: string;
   operator: TagFilterOperator;
@@ -27,6 +30,10 @@ export interface NominalQuery extends DataQuery {
 
   // Rows are validated when the query runs, so a half-filled row can be saved.
   tagFilters?: TagFilter[];
+
+  // Log channels only. A message search, as text or an RE2 pattern; absent mode means contains.
+  logSearch?: string;
+  logSearchMode?: LogSearchMode;
 
   // Saved dashboards may still hold the retired 'timeShift', 'decimation' or 'raw'; treat anything but SQL as Compute.
   queryType?: typeof QUERY_TYPE_COMPUTE | typeof QUERY_TYPE_SQL | typeof QUERY_TYPE_EVENTS;
@@ -51,8 +58,20 @@ export const isDatasetQuery = (q?: Partial<NominalQuery>) => Boolean(q?.datasetR
 export const isCompleteComputeQuery = (q?: Partial<NominalQuery>) =>
   Boolean(q?.channel?.trim() && (isDatasetQuery(q) || (q?.assetRid?.trim() && q?.dataScopeName?.trim())));
 
+export const isRegexOperator = (operator: TagFilterOperator) => operator === '=~' || operator === '!~';
+
+/** The label every log line carries for its channel. It is not a tag. */
+const NOMINAL_CHANNEL_LABEL = 'nominal.channel';
+
 /** Tag keys the pickers never offer. A typed key is still accepted. */
-export const HIDDEN_TAG_KEYS = ['ASSET_RID', 'DATA_SCOPE', 'RUN_RID', 'NOMINAL_CHANNEL', '_nominal_ingest_rid'];
+export const HIDDEN_TAG_KEYS = [
+  'ASSET_RID',
+  'DATA_SCOPE',
+  'RUN_RID',
+  'NOMINAL_CHANNEL',
+  '_nominal_ingest_rid',
+  NOMINAL_CHANNEL_LABEL,
+];
 
 /** The rows a query uses. A row without values is still being edited, so it is ignored. */
 export const usedTagFilters = (filters?: TagFilter[]): TagFilter[] =>

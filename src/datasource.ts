@@ -21,7 +21,7 @@ import { AnnotationEditor } from './components/AnnotationEditor';
 import resourceRoutes from './resourceRoutes.json';
 import { badRequestMessage, searchDatasets } from './utils/api';
 import { ridValueCount } from './utils/rid';
-import { expandTemplateValues, interpolateTagFilters } from './utils/templateValues';
+import { expandTemplateValues, interpolateRegex, interpolateTagFilters } from './utils/templateValues';
 
 const SIGN_IN_REDIRECT_KEY = 'nominal-sign-in-redirect';
 
@@ -84,6 +84,8 @@ interface PageQuery extends NominalQuery {
   // The line a Logs scroll page continues from, and whether the page reads newer lines.
   scrollId?: string;
   scrollNewer?: boolean;
+  // Set on every page that continues a run, including one that has no line to continue from.
+  scrollPage?: boolean;
   // The RID text before interpolation, so backend errors can name the variable.
   templateSources?: { assetRid?: string; datasetRid?: string };
 }
@@ -100,7 +102,18 @@ const widen = (a: Edges, b: Edges): Edges => ({
 });
 // A run's scroll pages repeat its query.
 const querySignature = (q: NominalQuery) =>
-  JSON.stringify([q.queryType, q.rawSql, q.datasetRid, q.assetRid, q.dataScopeName, q.channel, q.channelDataType]);
+  JSON.stringify([
+    q.queryType,
+    q.rawSql,
+    q.datasetRid,
+    q.assetRid,
+    q.dataScopeName,
+    q.channel,
+    q.channelDataType,
+    q.tagFilters,
+    q.logSearch,
+    q.logSearch && q.logSearchMode,
+  ]);
 
 // continuesFrom returns the line a query's scroll page continues from, or undefined for Grafana's range.
 function continuesFrom(run: Run, q: QueryRun, newer: boolean, bound: number): Edge | undefined {
@@ -411,7 +424,12 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       if (run !== last || !q) {
         return target;
       }
-      return { ...target, scrollId: continuesFrom(current, q, newer, bound)?.id, scrollNewer: newer || undefined };
+      return {
+        ...target,
+        scrollId: continuesFrom(current, q, newer, bound)?.id,
+        scrollNewer: newer || undefined,
+        scrollPage: true,
+      };
     });
     return super.query({ ...request, targets }).pipe(
       map((response) => {
@@ -515,6 +533,11 @@ export class DataSource extends DataSourceWithBackend<NominalQuery, NominalDataS
       // query with interpolated RIDs drops it.
       templateSources: Object.values(templateSources).some(Boolean) ? templateSources : undefined,
       tagFilters: query.tagFilters && interpolateTagFilters(query.tagFilters, scopedVars),
+      logSearch:
+        query.logSearch &&
+        (query.logSearchMode === 'regex'
+          ? interpolateRegex(query.logSearch, scopedVars)
+          : getTemplateSrv().replace(query.logSearch, scopedVars)),
     };
   }
 

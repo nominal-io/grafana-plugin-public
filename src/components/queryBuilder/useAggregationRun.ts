@@ -35,11 +35,16 @@ export function useAggregationRun({
   const onRunQueryRef = useRef(onRunQuery);
   onRunQueryRef.current = onRunQuery;
 
-  // Track aggregations and tag filters by normalized value (not array identity) so a
+  // Track aggregations, tag filters and the log search by normalized value (not array identity) so a
   // content-identical array arriving as a new reference (e.g. Grafana re-cloning query targets) doesn't
   // schedule a redundant rerun. Empty aggregations normalize to DEFAULT_AGGREGATIONS; empty filter
   // rows do not count.
-  const runKey = JSON.stringify([getAggregationValue(query?.aggregations), usedTagFilters(query?.tagFilters)]);
+  const runKey = JSON.stringify([
+    getAggregationValue(query?.aggregations),
+    usedTagFilters(query?.tagFilters),
+    // The mode alone changes nothing while the search is empty.
+    query?.logSearch ? [query.logSearch, query.logSearchMode] : null,
+  ]);
   const lastDebouncedRunKeyRef = useRef(runKey);
 
   // Trigger graph update when query is complete. onRunQuery is read through the ref:

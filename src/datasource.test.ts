@@ -50,6 +50,28 @@ const replaceScopedVariable = (
   });
 };
 
+// Fakes template variables by name. Grafana hands a format function the variable's value; without one, a
+// multi-value variable becomes `{a,b}`, or `a,b` for the csv format. Names in allNames are set to All.
+const mockVariables = (vars: Record<string, string | string[]>, allNames: string[] = []) => {
+  mockTemplateSrv.replace.mockImplementation(
+    (text: string, _scopedVars?: unknown, format?: any, interpolations?: VariableInterpolation[]) =>
+      text.replace(/\$(\w+)|\$\{(\w+)(?::\w+)?\}/g, (match, bare, braced) => {
+        const variableName = bare ?? braced;
+        const found = variableName in vars;
+        const value = vars[variableName];
+        interpolations?.push({ match, variableName, value: found ? [value].flat().join(',') : match, found });
+        if (!found) {
+          return match;
+        }
+        if (typeof format === 'function') {
+          return format(value);
+        }
+        return Array.isArray(value) ? (format === 'csv' ? value.join(',') : `{${value.join(',')}}`) : value;
+      })
+  );
+  mockTemplateSrv.getVariables.mockReturnValue(allNames.map((name) => ({ name, current: { value: ['$__all'] } })));
+};
+
 const mockTemplateSrv = { replace: jest.fn(replaceScopedVariable), getVariables: jest.fn((): unknown[] => []) };
 const mockBackendSrv = { post: jest.fn() };
 
@@ -230,7 +252,7 @@ describe('applyTemplateVariables', () => {
   });
 
   it('replaces the dataset RID', () => {
-    mockTemplateSrv.replace.mockImplementation((value: string) => (value === '$dataset' ? 'ri.dataset.1' : value));
+    mockVariables({ dataset: 'ri.dataset.1' });
     const result = createDataSource().applyTemplateVariables({ refId: 'A', datasetRid: '$dataset', channel: 'c' }, {});
     expect(result.datasetRid).toBe('ri.dataset.1');
   });
@@ -241,13 +263,13 @@ describe('tag filter variables', () => {
   // Grafana hands the formatter an array for a multi-value variable and for All, and the custom all value
   // string when the variable defines one.
   const variables: Record<string, string | string[]> = {
-    $env: ['prod', 'dev,eu'],
-    $__all: ['a', 'b', 'c'],
-    $custom: '.*',
-    $none: [],
+    k: 'k',
+    env: ['prod', 'dev,eu'],
+    __all: ['a', 'b', 'c'],
+    custom: '.*',
+    none: [],
+    blank: '',
   };
-  const resolve = (value: string, _scopedVars?: unknown, format?: any) =>
-    value in variables ? format(variables[value]) : value;
 
   const notEqual = (key: string, ...values: string[]) => [{ key, operator: '!=' as const, values }];
 
@@ -255,25 +277,40 @@ describe('tag filter variables', () => {
     ['a multi-value or All variable', filters('$k', '$env'), filters('k', 'prod', 'dev,eu')],
     ['a custom all value', filters('k', '$custom'), filters('k', '.*')],
     ['a variable with no values', filters('k', '$none', 'x'), filters('k', 'x')],
+    ['an empty value', filters('k', ''), filters('k', '')],
     ['plain values', filters('k', 'a', 'b'), filters('k', 'a', 'b')],
     ['a row without values', filters('k'), []],
     ['= on a variable set to All', filters('k', '$__all'), []],
     ['= on a braced variable set to All', filters('k', '${__all:raw}'), []],
     ['!= on a variable set to All', notEqual('k', '$__all'), notEqual('k', 'a', 'b', 'c')],
     ['All next to another value', filters('k', '$__all', 'x'), filters('k', 'a', 'b', 'c', 'x')],
+    [
+      'a regex row as one pattern',
+      [{ key: 'k', operator: '=~' as const, values: ['$env'] }],
+      [{ key: 'k', operator: '=~', values: ['(prod|dev,eu)'] }],
+    ],
+    [
+      'a regex row with an all value that is a pattern',
+      [{ key: 'k', operator: '!~' as const, values: ['$custom'] }],
+      [{ key: 'k', operator: '!~', values: ['.*'] }],
+    ],
+    [
+      'regex rows whose pattern variable is empty',
+      [
+        { key: 'k', operator: '=~' as const, values: ['$none'] },
+        { key: 'k', operator: '!~' as const, values: ['$none'] },
+      ],
+      [],
+    ],
     ['a key variable with no value', filters('$blank', 'x'), filters('$blank', 'x')],
   ])('resolves %s', (_, tagFilters, want) => {
-    mockTemplateSrv.getVariables.mockReturnValue([{ name: '__all', current: { value: ['$__all'] } }]);
-    mockTemplateSrv.replace.mockImplementation((value: string, s?: unknown, format?: any) =>
-      value === '$k' ? 'k' : value === '$blank' ? '' : resolve(value.replace(/^\$\{(\w+):raw\}$/, '$$$1'), s, format)
-    );
+    mockVariables(variables, ['__all']);
     const result = createDataSource().applyTemplateVariables({ refId: 'A', tagFilters }, {});
     expect(result.tagFilters).toEqual(want);
   });
 
   it('keeps a row whose All variable a repeated panel set to one value', () => {
     mockTemplateSrv.getVariables.mockReturnValue([{ name: 'env', current: { value: ['$__all'] } }]);
-    mockTemplateSrv.replace.mockImplementation((value: string, s?: unknown) => replaceScopedVariable(value, s as never));
     const result = createDataSource().applyTemplateVariables(
       { refId: 'A', tagFilters: filters('k', '$env') },
       { env: { text: 'prod', value: 'prod' } }
@@ -282,12 +319,24 @@ describe('tag filter variables', () => {
   });
 });
 
+describe('log search variables', () => {
+  it.each([
+    ['contains', '{a,b}'],
+    ['regex', '(a|b)'],
+  ])('resolves a multi-value variable in %s mode', (logSearchMode, want) => {
+    mockVariables({ v: ['a', 'b'] });
+    const result = createDataSource().applyTemplateVariables(
+      { refId: 'A', logSearch: '$v', logSearchMode: logSearchMode as 'contains' | 'regex' },
+      {}
+    );
+    expect(result.logSearch).toBe(want);
+  });
+});
+
 describe('event queries', () => {
   it('expands a multi-value asset variable into assetRids', () => {
     const ds = createDataSource();
-    mockTemplateSrv.replace.mockImplementation((v: string, _s?: unknown, format?: unknown) =>
-      v === '${asset}' && format === 'csv' ? 'ri.a.1, ri.a.2,' : v
-    );
+    mockVariables({ asset: ['ri.a.1', ' ri.a.2', ''] });
 
     const result = ds.applyTemplateVariables({ refId: 'A', queryType: 'events', assetRid: '${asset}' }, {});
 
@@ -296,9 +345,7 @@ describe('event queries', () => {
 
   it('expands a multi-value label variable and keeps commas in labels', () => {
     const ds = createDataSource();
-    mockTemplateSrv.replace.mockImplementation((v: string, _s?: unknown, format?: any) =>
-      v === '$label' ? format(['a, b', 'c']) : v
-    );
+    mockVariables({ label: ['a, b', 'c'] });
 
     const result = ds.applyTemplateVariables({ refId: 'A', queryType: 'events', eventLabels: ['$label', 'x,y'] }, {});
 
@@ -391,7 +438,7 @@ describe('metricFindQuery routing', () => {
     ['datasets:abc', 'abc'],
     ['datasets($var)', 'abc'],
   ])('query %j searches datasets with text %j and maps them to variable values', async (query, searchText) => {
-    mockTemplateSrv.replace.mockImplementation((v: string) => (v === '$var' ? 'abc' : v));
+    mockVariables({ var: 'abc' });
     mockBackendSrv.post.mockResolvedValue({ datasets: [{ rid: 'ri.dataset.1', name: 'Flight 1', startMs: 5 }], truncated: false });
     await expect(ds.metricFindQuery(query)).resolves.toEqual([{ text: 'Flight 1', value: 'ri.dataset.1' }]);
     expect(mockBackendSrv.post).toHaveBeenCalledWith(
@@ -497,9 +544,7 @@ describe('metricFindQuery template variable resolution', () => {
   });
 
   it('resolves template variable in datascopes query', async () => {
-    mockTemplateSrv.replace.mockImplementation((v: string) =>
-      v === '${asset}' ? 'ri.scout.main.asset.resolved' : v
-    );
+    mockVariables({ asset: 'ri.scout.main.asset.resolved' });
     await ds.metricFindQuery('datascopes(${asset})');
     expect(mockBackendSrv.post).toHaveBeenCalledWith(
       expect.stringContaining('/datascopes'),
@@ -508,15 +553,7 @@ describe('metricFindQuery template variable resolution', () => {
   });
 
   it('resolves template variables in channels query', async () => {
-    mockTemplateSrv.replace.mockImplementation((v: string) => {
-      if (v === '${asset}') {
-        return 'ri.scout.main.asset.resolved';
-      }
-      if (v === '${scope}') {
-        return 'myScope';
-      }
-      return v;
-    });
+    mockVariables({ asset: 'ri.scout.main.asset.resolved', scope: 'myScope' });
     await ds.metricFindQuery('channels(${asset}, ${scope})');
     expect(mockBackendSrv.post).toHaveBeenCalledWith(
       expect.stringContaining('/channelvariables'),
@@ -526,16 +563,6 @@ describe('metricFindQuery template variable resolution', () => {
   });
 
   it('uses scoped variables when resolving chained variable queries', async () => {
-    mockTemplateSrv.replace.mockImplementation((v: string, scopedVars?: any) => {
-      if (v === '${asset}') {
-        return scopedVars?.asset?.value || v;
-      }
-      if (v === '${scope}') {
-        return scopedVars?.scope?.value || v;
-      }
-      return v;
-    });
-
     await ds.metricFindQuery('channels(${asset}, ${scope})', {
       scopedVars: {
         asset: { text: 'Asset 1', value: 'ri.scout.main.asset.scoped' },
@@ -579,14 +606,12 @@ describe('metricFindQuery unresolved variable short-circuits', () => {
   });
 
   it('datascopes with unresolved $var returns empty without backend call', async () => {
-    mockTemplateSrv.replace.mockImplementation((v: string) => v);
     const result = await ds.metricFindQuery('datascopes($asset)');
     expect(result).toEqual([]);
     expect(mockBackendSrv.post).not.toHaveBeenCalled();
   });
 
   it('channels with unresolved assetRid returns empty without backend call', async () => {
-    mockTemplateSrv.replace.mockImplementation((v: string) => v);
     const result = await ds.metricFindQuery('channels($asset)');
     expect(result).toEqual([]);
     expect(mockBackendSrv.post).not.toHaveBeenCalled();
@@ -595,21 +620,13 @@ describe('metricFindQuery unresolved variable short-circuits', () => {
   it.each(['channels($dataset)', 'datascopes($dataset)'])(
     '%s with a multi-value variable names the value count without a backend call',
     async (query) => {
-      mockTemplateSrv.replace.mockImplementation((v: string) =>
-        v === '$dataset' ? '{ri.catalog.main.dataset.a,ri.catalog.main.dataset.b}' : v
-      );
+      mockVariables({ dataset: ['ri.catalog.main.dataset.a', 'ri.catalog.main.dataset.b'] });
       await expect(ds.metricFindQuery(query)).rejects.toThrow('needs one asset or dataset, but its variable has 2 values.');
       expect(mockBackendSrv.post).not.toHaveBeenCalled();
     }
   );
 
   it('channels with unresolved dataScopeName returns empty without backend call', async () => {
-    mockTemplateSrv.replace.mockImplementation((v: string) => {
-      if (v === 'ri.scout.main.asset.1') {
-        return v;
-      }
-      return v; // $scope stays unresolved
-    });
     const result = await ds.metricFindQuery('channels(ri.scout.main.asset.1, $scope)');
     expect(result).toEqual([]);
     expect(mockBackendSrv.post).not.toHaveBeenCalled();
@@ -789,8 +806,8 @@ describe('query', () => {
           ...request,
         } as unknown as DataQueryRequest<any>)
       );
-      const { scrollId, scrollNewer } = mockBackendQuery.mock.calls.at(-1)[0].targets[0];
-      return Object.assign({ scrollId, scrollNewer }, { response });
+      const { scrollId, scrollNewer, scrollPage } = mockBackendQuery.mock.calls.at(-1)[0].targets[0];
+      return Object.assign({ scrollId, scrollNewer, scrollPage }, { response });
     };
     const continues = async (...args: Parameters<typeof scroll>) => {
       const { scrollId, scrollNewer } = await scroll(...args);
@@ -820,6 +837,15 @@ describe('query', () => {
       const start = { range: range(0, 5000) };
       expect(await continues(ds, first.app ? inExplore(start) : start)).toEqual(none);
       expect(await continues(ds, next)).toEqual(want);
+    });
+
+    it('marks a page that continues a run even when it has no line to continue from', async () => {
+      const ds = createDataSource();
+      const start = { range: range(0, 5000) };
+      expect((await scroll(ds, start)).scrollPage).toBeUndefined();
+      await scroll(ds, { range: range(0, 2000) }, [olderPage]);
+      const next = await scroll(ds, { range: range(0, 2500) }, []);
+      expect(next).toMatchObject({ scrollId: undefined, scrollPage: true });
     });
 
     it.each([
@@ -892,7 +918,12 @@ describe('query', () => {
       const withVar = (v: string, request: object = {}) => ({ scopedVars: { v: { value: v } }, ...request });
 
       const changes: Array<[string, (v: string) => object]> = [
+        [
+          'a saved filter',
+          (v) => ({ targets: [{ ...computeTarget('A'), tagFilters: [{ key: 'k', operator: '=', values: [v] }] }] }),
+        ],
         ['a variable in the query', (v) => withVar(v, { targets: [templated] })],
+        ['the log search', (v) => ({ targets: [{ ...computeTarget('A'), logSearch: v }] })],
       ];
 
       it.each(changes)('starts a new run when %s changes between scroll pages', async (_, request) => {

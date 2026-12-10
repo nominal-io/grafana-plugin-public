@@ -47,6 +47,9 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 
 			if result.IsLog {
 				frame := logLinesFrame(qm.Channel, &result.LogLines)
+				if notice := emptyLogNotice(qm, result.LogLines.Len()); notice != "" {
+					frame.AppendNotices(data.Notice{Severity: data.NoticeSeverityWarning, Text: notice})
+				}
 				log.DefaultLogger.Debug("Successfully processed log query",
 					"entries", result.LogLines.Len())
 				response.Frames = append(response.Frames, frame)
@@ -185,13 +188,37 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 	return response
 }
 
-// noMatchNotice warns that a query's tag filters left it without data.
-func noMatchNotice(qm NominalQueryModel) data.Notice {
+// tagFilterRows formats the filter rows of a query for a notice.
+func tagFilterRows(qm NominalQueryModel) string {
 	rows := make([]string, len(qm.TagFilters))
 	for i, f := range qm.TagFilters {
 		rows[i] = fmt.Sprintf("%s %s %s", f.Key, f.Operator, cmp.Or(strings.Join(f.Values, ", "), "(no values)"))
 	}
-	filters := strings.Join(rows, "; ")
+	return strings.Join(rows, "; ")
+}
+
+// emptyLogNotice explains an empty first page of a filtered log query. A continuing page with no
+// lines only means the end of the data, so it gets none.
+func emptyLogNotice(qm NominalQueryModel, lines int) string {
+	if lines > 0 || qm.ScrollPage || (len(qm.TagFilters) == 0 && qm.LogSearch == "") {
+		return ""
+	}
+	text := "No log lines match"
+	if len(qm.TagFilters) > 0 {
+		text += " the filters " + tagFilterRows(qm)
+		if qm.LogSearch != "" {
+			text += " and"
+		}
+	}
+	if qm.LogSearch != "" {
+		text += " the search " + qm.LogSearch
+	}
+	return text + ". Check the filters, the search and the time range."
+}
+
+// noMatchNotice warns that a query's tag filters left it without data.
+func noMatchNotice(qm NominalQueryModel) data.Notice {
+	filters := tagFilterRows(qm)
 	text := fmt.Sprintf("No data for channel %q in data scope %q with the tag filters %s. Check the filters, the data scope and the time range.", qm.Channel, qm.DataScopeName, filters)
 	if qm.DatasetRid != "" {
 		text = fmt.Sprintf("No data for channel %q with the tag filters %s. Check the filters and the time range.", qm.Channel, filters)
