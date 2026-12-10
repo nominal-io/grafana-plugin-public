@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -358,7 +359,10 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 			"queryCount", len(computeRequests),
 		)
 
-		batchResponse, err := e.datasource.computeService.BatchComputeWithUnits(ctx, bearerToken, batchRequest)
+		timeout := e.datasource.computeDeadline()
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		batchResponse, err := e.datasource.computeService.BatchComputeWithUnits(callCtx, bearerToken, batchRequest)
+		cancel()
 		// Kill only when nothing answered: Grafana cancelled the query or the connection dropped.
 		if ctx.Err() != nil || (err != nil && extractErrorDetails(err).Status == 0) {
 			ua, _ := userAgentComponentsFromContext(ctx)
@@ -367,9 +371,13 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 		if err != nil {
 			logErrorWithConjureFields("Batch compute API call failed", err,
 				"chunkStart", chunkStart, "chunkEnd", chunkEnd)
-			errMsg := formatUserError("Batch compute failed", err)
+			errResp := backend.ErrDataResponse(backend.StatusInternal, formatUserError("Batch compute failed", err))
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				errResp = backend.ErrDataResponseWithSource(backend.StatusTimeout, backend.ErrorSourceDownstream,
+					fmt.Sprintf("Compute query timed out after %gs. Narrow the time range.", timeout.Seconds()))
+			}
 			for i := range chunkQueries {
-				put(chunkStart+i, backend.ErrDataResponse(backend.StatusInternal, errMsg))
+				put(chunkStart+i, errResp)
 			}
 			continue
 		}

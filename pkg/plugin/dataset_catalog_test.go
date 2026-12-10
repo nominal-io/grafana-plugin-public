@@ -7,11 +7,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
-	sdklog "github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	datasetsv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/datasets/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -222,20 +220,10 @@ func TestGRPCRouteErrors(t *testing.T) {
 	}
 }
 
-type errorCountingLogger struct {
-	sdklog.Logger
-	errors atomic.Int32
-}
-
-func (l *errorCountingLogger) Error(string, ...any) { l.errors.Add(1) }
-
 // Grafana cancels a dropdown search when a newer one starts. The cancelled search returns an
 // error rather than the pages it already read, and does not log an error.
 func TestHandleDatasetsCancelled(t *testing.T) {
-	logger := &errorCountingLogger{Logger: sdklog.NewNullLogger()}
-	previous := sdklog.DefaultLogger
-	sdklog.DefaultLogger = logger
-	t.Cleanup(func() { sdklog.DefaultLogger = previous })
+	logger := countErrorLogs(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	service := &fakeDatasetService{datasets: testDatasets, cancel: cancel}
