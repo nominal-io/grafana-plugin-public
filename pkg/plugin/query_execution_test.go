@@ -1794,3 +1794,39 @@ func TestQueryDataNullabilityFollowsGrafanaRequest(t *testing.T) {
 		})
 	}
 }
+
+// An array channel query without an index reads element 0 and says so.
+func TestQueryDataNotesTheDefaultArrayIndex(t *testing.T) {
+	want := "Channel `joints` is an array channel; reading element 0. Set an index to read another."
+	for _, tt := range []struct {
+		name, index string
+		want        []string
+	}{
+		{"no index", "", []string{want}},
+		{"index 0", "0", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mockService := &mockComputeService{}
+			mockService.batchComputeResponse.Results = []computeapi.ComputeWithUnitsResult{createMockArrowComputeResult([]float64{1})}
+			ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mockService})
+			qm := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "joints", ChannelDataType: ChannelDataTypeDoubleArray, ArrayIndex: tt.index}
+			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{{RefID: "A", JSON: mustMarshal(qm)}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := resp.Responses["A"]
+			if a.Error != nil || len(a.Frames) != 1 {
+				t.Fatalf("response = %v, %d frames; want one frame", a.Error, len(a.Frames))
+			}
+			var got []string
+			if a.Frames[0].Meta != nil {
+				for _, n := range a.Frames[0].Meta.Notices {
+					got = append(got, n.Text)
+				}
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("notices = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

@@ -253,6 +253,8 @@ func TestBuildComputeRequestAlignsBucketedRequests(t *testing.T) {
 		{"enum buckets from an alert", enum, true, true, "range"},
 		{"numeric struct field buckets", structField(""), false, true, "end"},
 		{"string struct field buckets from an alert", structField(ChannelDataTypeString), true, true, "range"},
+		{"double array element buckets", NominalQueryModel{ChannelDataType: ChannelDataTypeDoubleArray, Aggregations: []string{AggMean}, Points: pointBudget{Count: 100}}, false, true, "end"},
+		{"string array element buckets", NominalQueryModel{ChannelDataType: ChannelDataTypeStringArray, Points: pointBudget{Count: 100}}, false, true, "end"},
 		{"enum with one point", NominalQueryModel{ChannelDataType: ChannelDataTypeString, Points: pointBudget{Count: 1}}, false, false, ""},
 		{"LTTB", NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, Aggregations: []string{AggLTTB}, Points: pointBudget{Count: 100}}, false, false, ""},
 	}
@@ -574,6 +576,50 @@ func TestBuildSeriesPlanReadsStructField(t *testing.T) {
 				node = m[key]
 			}
 			want := `{"type":"selectTags","selectTags":{"input":` + field + `,"tagKeys":` + tt.wantKeys + `}}`
+			if !reflect.DeepEqual(node, jsonValue(t, json.RawMessage(want))) {
+				got, _ := json.Marshal(node)
+				t.Errorf("series node mismatch\n got: %s\nwant: %s", got, want)
+			}
+		})
+	}
+}
+
+// An array channel query reads one element, as a numeric series from an array of numbers or a
+// string series from an array of strings.
+func TestBuildSeriesPlanReadsArrayElement(t *testing.T) {
+	qe := newTestQueryExecution(withCatalog(&Datasource{}), nil)
+	selected := `{"name":{"type":"literal","literal":"joints"},"dataset":{"type":"saved","saved":{"rid":{"type":"literal","literal":"ri.catalog.main.dataset.test"}}}}`
+	element := func(arrayType string, index int) string {
+		return fmt.Sprintf(`{"type":"select1dArrayIndex","select1dArrayIndex":{"input":{"type":"%s","%s":%s},"index":{"type":"literal","literal":%d}}}`,
+			arrayType, arrayType, selected, index)
+	}
+	tests := []struct {
+		name         string
+		dataType     string
+		index        string
+		aggregations []string
+		// path walks from the plan root to the selectTags node, as in TestBuildSeriesPlanMatchesRequestShape.
+		path []string
+		want string
+	}{
+		{"double array, bucketed", ChannelDataTypeDoubleArray, "3", nil, []string{"input", "numeric", "timeShift", "input"}, element("selectNumeric1dArray", 3)},
+		{"double array, LTTB", ChannelDataTypeDoubleArray, "3", []string{AggLTTB}, []string{"input", "numeric"}, element("selectNumeric1dArray", 3)},
+		{"double array, no index", ChannelDataTypeDoubleArray, "", nil, []string{"input", "numeric", "timeShift", "input"}, element("selectNumeric1dArray", 0)},
+		{"string array", ChannelDataTypeStringArray, "1", nil, []string{"input", "enum", "timeShift", "input"}, element("selectEnum1dArray", 1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			qm := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.test", Channel: "joints", ChannelDataType: tt.dataType,
+				ArrayIndex: tt.index, Aggregations: tt.aggregations}
+			node := jsonValue(t, seriesPlanFor(qe, qm))
+			for _, key := range tt.path {
+				m, _ := node.(map[string]any)
+				if key != "input" && m["type"] != key {
+					t.Fatalf("expected %q node, got %v", key, m["type"])
+				}
+				node = m[key]
+			}
+			want := `{"type":"selectTags","selectTags":{"input":` + tt.want + `,"tagKeys":[]}}`
 			if !reflect.DeepEqual(node, jsonValue(t, json.RawMessage(want))) {
 				got, _ := json.Marshal(node)
 				t.Errorf("series node mismatch\n got: %s\nwant: %s", got, want)

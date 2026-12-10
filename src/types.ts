@@ -31,6 +31,8 @@ export interface NominalQuery extends DataQuery {
   // Struct channels only. The field to read, such as `meta.span.max` or `items[0].value`, and its type.
   structFieldPath?: string;
   structFieldType?: StructFieldType;
+  // Array channels only. The element to read, counted from 0, or a variable. Absent means 0.
+  arrayIndex?: string;
 
   // Bucket aggregations, or LTTB alone. Empty means MEAN. Numeric channels only.
   aggregations?: string[];
@@ -64,9 +66,22 @@ export const isCompleteComputeQuery = (q?: Partial<NominalQuery>) =>
       (isDatasetQuery(q) || ((q?.assetRid?.trim() || q?.runRid?.trim()) && q?.dataScopeName?.trim()))
   );
 
-/** The type of the values a query reads: its channel's type, or for a struct channel the type of its field. */
-export const valueDataType = (q?: Partial<NominalQuery>) =>
-  q?.channelDataType === 'struct' ? q.structFieldType ?? 'numeric' : q?.channelDataType;
+export const isArrayChannelType = (channelDataType?: string) =>
+  channelDataType === 'double_array' || channelDataType === 'string_array';
+
+/** The type of the values a query reads: its channel's type, for a struct channel the type of its field, and for an
+ *  array channel the type of its elements. */
+export const valueDataType = (q?: Partial<NominalQuery>) => {
+  switch (q?.channelDataType) {
+    case 'struct':
+      return q.structFieldType ?? 'numeric';
+    case 'double_array':
+      return 'numeric';
+    case 'string_array':
+      return 'string';
+  }
+  return q?.channelDataType;
+};
 
 export const isRegexOperator = (operator: TagFilterOperator) => operator === '=~' || operator === '!~';
 
