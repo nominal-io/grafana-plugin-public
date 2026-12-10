@@ -1,7 +1,8 @@
 ARG grafana_version=latest
-ARG grafana_image=grafana-enterprise
+ARG grafana_image=grafana
+ARG grafana_repository
 
-FROM grafana/${grafana_image}:${grafana_version}
+FROM ${grafana_repository:-grafana/${grafana_image}}:${grafana_version}
 
 ARG anonymous_auth_enabled=true
 ARG development=false
@@ -42,8 +43,8 @@ RUN if [ "${development}" = "true" ]; then \
     fi \
     fi
 
-COPY .config/supervisord/supervisord.conf /etc/supervisor.d/supervisord.ini
-COPY .config/supervisord/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
+COPY supervisord/supervisord.conf /etc/supervisor.d/supervisord.ini
+COPY supervisord/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
 
 # Installing Go
@@ -72,6 +73,6 @@ RUN if [ "${development}" = "true" ]; then \
 RUN sed -i 's|</body>|<script src="http://localhost:35729/livereload.js"></script></body>|g' /usr/share/grafana/public/views/index.html
 
 
-COPY .config/entrypoint.sh /entrypoint.sh
+COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]

@@ -1,4 +1,3 @@
-// eslint-disable-next-line @typescript-eslint/no-deprecated
 import { act, renderHook } from '@testing-library/react';
 import { AggregationType, DEFAULT_AGGREGATIONS, type NominalQuery } from '../../types';
 import { AGGREGATION_RUN_DELAY_MS, useAggregationRun } from './useAggregationRun';

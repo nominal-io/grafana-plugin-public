@@ -1,5 +1,4 @@
 import React from 'react';
-// eslint-disable-next-line @typescript-eslint/no-deprecated
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { CoreApp, dateTime, makeTimeRange, type TimeRange } from '@grafana/data';
 import { QueryEditor } from './QueryEditor';

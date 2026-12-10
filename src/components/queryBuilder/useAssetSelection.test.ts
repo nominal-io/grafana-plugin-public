@@ -1,5 +1,4 @@
 import { StrictMode } from 'react';
-// eslint-disable-next-line @typescript-eslint/no-deprecated
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { NominalQuery } from '../../types';
 import { fetchAnyAssetByRid, searchAssets, type Asset } from '../../utils/api';

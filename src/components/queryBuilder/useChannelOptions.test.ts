@@ -1,4 +1,3 @@
-// eslint-disable-next-line @typescript-eslint/no-deprecated
 import { act, renderHook } from '@testing-library/react';
 import type { NominalQuery } from '../../types';
 import { searchChannels, type Channel } from '../../utils/api';
