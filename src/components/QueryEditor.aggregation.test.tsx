@@ -30,9 +30,17 @@ class IntersectionObserverMock {
   unobserve() {}
 }
 
+const ASSET_RID = 'ri.scout.main.asset.abc123';
+const ASSET = {
+  rid: ASSET_RID,
+  title: 'Test Asset',
+  labels: [],
+  dataScopes: [{ dataScopeName: 'default', dataSource: { type: 'dataset', dataset: 'ri.catalog.main.dataset.1' } }],
+};
+
 const BASE_QUERY: Partial<NominalQuery> = {
   refId: 'A',
-  assetRid: 'ri.scout.main.asset.abc123',
+  assetRid: ASSET_RID,
   dataScopeName: 'default',
   queryType: 'compute',
 };
@@ -67,7 +75,7 @@ describe('Aggregation widget', () => {
   beforeEach(() => {
     post.mockReset();
     publish.mockReset();
-    post.mockResolvedValue({});
+    post.mockImplementation(async (url: string) => (url.endsWith('/assets-by-rid') ? { [ASSET_RID]: ASSET } : {}));
   });
 
   afterEach(() => {

@@ -2,7 +2,7 @@ import { StrictMode } from 'react';
 // eslint-disable-next-line @typescript-eslint/no-deprecated
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { NominalQuery } from '../../types';
-import { fetchAssetByRid, searchAssets, type Asset } from '../../utils/api';
+import { fetchAnyAssetByRid, searchAssets, type Asset } from '../../utils/api';
 import { resolveTemplateValue } from './templateResolution';
 import { useAssetSelection } from './useAssetSelection';
 
@@ -15,11 +15,11 @@ jest.mock('@grafana/runtime', () => ({
 jest.mock('../../utils/api', () => ({
   ...jest.requireActual('../../utils/api'),
   searchAssets: jest.fn(),
-  fetchAssetByRid: jest.fn(),
+  fetchAnyAssetByRid: jest.fn(),
 }));
 
 const mockSearchAssets = searchAssets as jest.MockedFunction<typeof searchAssets>;
-const mockFetchAssetByRid = fetchAssetByRid as jest.MockedFunction<typeof fetchAssetByRid>;
+const mockFetchAnyAssetByRid = fetchAnyAssetByRid as jest.MockedFunction<typeof fetchAnyAssetByRid>;
 
 const ASSET: Asset = {
   rid: 'ri.scout.main.asset.a',
@@ -53,6 +53,7 @@ function args(overrides: Record<string, unknown> = {}) {
     dataScopeResolution: resolveTemplateValue(query.dataScopeName, replace),
     resolveTemplateText: (value: string) => resolveTemplateValue(value, replace),
     hasUserInteracted: false,
+    active: true,
     markInteracted: jest.fn(),
     ...overrides,
   };
@@ -73,7 +74,7 @@ function deferred<T>() {
 // resolve them out of order (newer first, stale last) to exercise the abort guards.
 function deferByRidFetches() {
   const pending = new Map<string, ReturnType<typeof deferred<Asset | null>>>();
-  mockFetchAssetByRid.mockImplementation((_url: string, rid: string) => {
+  mockFetchAnyAssetByRid.mockImplementation((_url: string, rid: string) => {
     const entry = deferred<Asset | null>();
     pending.set(rid, entry);
     return entry.promise;
@@ -144,7 +145,7 @@ function renderAssetSelectionHarness({
 }
 
 async function renderSavedAsset() {
-  mockFetchAssetByRid.mockResolvedValue(ASSET);
+  mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
   const query = makeQuery({ assetRid: ASSET.rid });
   const view = renderHook((nextArgs: ReturnType<typeof args>) => useAssetSelection(nextArgs), {
     initialProps: args({ query }),
@@ -162,7 +163,7 @@ describe('useAssetSelection', () => {
   beforeEach(() => {
     publish.mockReset();
     mockSearchAssets.mockReset().mockResolvedValue([]);
-    mockFetchAssetByRid.mockReset().mockResolvedValue(null);
+    mockFetchAnyAssetByRid.mockReset().mockResolvedValue(null);
     consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
   });
 
@@ -218,7 +219,7 @@ describe('useAssetSelection', () => {
     selectAsset(result, ASSET.rid);
 
     expect(publish).not.toHaveBeenCalled();
-    expect(mockFetchAssetByRid).not.toHaveBeenCalled();
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalled();
   });
 
   it('loader suppresses alert for a search superseded by a $ search', async () => {
@@ -249,7 +250,7 @@ describe('useAssetSelection', () => {
 
   it('selectAsset uses the displayed asset without fetching and marks interaction', async () => {
     mockSearchAssets.mockResolvedValue([ASSET]);
-    mockFetchAssetByRid.mockRejectedValue(new Error('transient fetch failure'));
+    mockFetchAnyAssetByRid.mockRejectedValue(new Error('transient fetch failure'));
     const onChange = jest.fn();
     const markInteracted = jest.fn();
     const hookArgs = args({ onChange, markInteracted });
@@ -261,7 +262,7 @@ describe('useAssetSelection', () => {
 
     expect(markInteracted).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ assetRid: ASSET.rid }));
-    expect(mockFetchAssetByRid).not.toHaveBeenCalled();
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalled();
     expect(result.current.selectedAsset).toEqual(ASSET);
     expect(result.current.dataScopeOptions).toEqual([expect.objectContaining({ value: 'default' })]);
   });
@@ -273,7 +274,7 @@ describe('useAssetSelection', () => {
     const { result } = renderHook(() => useAssetSelection(hookArgs));
     selectAsset(result, 'asset a');
 
-    expect(mockFetchAssetByRid).not.toHaveBeenCalled();
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalled();
     expect(onChange).not.toHaveBeenCalled();
   });
 
@@ -301,22 +302,27 @@ describe('useAssetSelection', () => {
     // ...but persists the raw variable so it resolves once the variable is defined.
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ assetRid: '$missing' }));
     // No by-RID fetch is attempted for the unresolved variable itself.
-    expect(mockFetchAssetByRid).not.toHaveBeenCalled();
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalled();
   });
 
-  it('clears the selected asset when a saved RID is removed', async () => {
+  it.each([
+    { name: 'a saved RID is removed', query: makeQuery({ assetRid: '' }) },
+    { name: 'a dataset replaces the asset', query: makeQuery({ datasetRid: 'ri.scout.main.dataset.d' }) },
+  ])('clears the selected asset when $name', async ({ query }) => {
     const { result, rerender } = await renderSavedAsset();
 
-    rerender(args({ query: makeQuery({ assetRid: '' }) }));
+    rerender(args({ query }));
 
     await waitFor(() => {
       expect(result.current.selectedAsset).toBeNull();
       expect(result.current.dataScopeOptions).toEqual([]);
     });
+    mockSearchAssets.mockResolvedValue([ASSET_B]);
+    expect((await result.current.assetOptions('bbb')).map((o) => o.value)).toEqual([ASSET_B.rid]);
   });
 
   it('restores a saved concrete RID via a single by-RID fetch', async () => {
-    mockFetchAssetByRid.mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
     const hookArgs = args({
       query: makeQuery({ assetRid: ASSET.rid }),
     });
@@ -326,11 +332,11 @@ describe('useAssetSelection', () => {
       expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     });
     expect(mockSearchAssets).not.toHaveBeenCalled();
-    expect(mockFetchAssetByRid).toHaveBeenCalledTimes(1);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
   });
 
   it('restores a legacy saved query that still carries the removed input-method key', async () => {
-    mockFetchAssetByRid.mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
     // Old dashboards persisted assetInputMethod; the stale JSON key must be
     // ignored by the single reconcile path. The cast mimics untyped saved JSON.
     const legacyQuery = { ...makeQuery({ assetRid: ASSET.rid }), assetInputMethod: 'direct' } as NominalQuery;
@@ -340,12 +346,12 @@ describe('useAssetSelection', () => {
     await waitFor(() => {
       expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     });
-    expect(mockFetchAssetByRid).toHaveBeenCalledTimes(1);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
   });
 
   it('selecting a new concrete RID resolves it through the reconcile effect', async () => {
     const pendingFetch = deferred<Asset | null>();
-    mockFetchAssetByRid.mockReturnValue(pendingFetch.promise);
+    mockFetchAnyAssetByRid.mockReturnValue(pendingFetch.promise);
 
     const harness = renderAssetSelectionHarness();
     const { result } = harness;
@@ -353,11 +359,11 @@ describe('useAssetSelection', () => {
 
     expect(harness.currentQuery).toEqual(expect.objectContaining({ assetRid: ASSET_B.rid }));
     // No immediate fetch: the reconcile effect is the single by-RID fetch trigger.
-    expect(mockFetchAssetByRid).not.toHaveBeenCalled();
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalled();
 
     harness.rerenderCurrent();
     await waitFor(() => {
-      expect(mockFetchAssetByRid).toHaveBeenCalledTimes(1);
+      expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
     });
 
     // eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -378,7 +384,7 @@ describe('useAssetSelection', () => {
       dataScopes: [{ ...ASSET.dataScopes[0], dataScopeName: 'new-scope' }],
     };
     const pendingFetch = deferred<Asset | null>();
-    mockFetchAssetByRid.mockResolvedValueOnce(ASSET_A).mockReturnValueOnce(pendingFetch.promise);
+    mockFetchAnyAssetByRid.mockResolvedValueOnce(ASSET_A).mockReturnValueOnce(pendingFetch.promise);
 
     const harness = renderAssetSelectionHarness();
     const { result } = harness;
@@ -395,7 +401,7 @@ describe('useAssetSelection', () => {
 
     harness.rerenderCurrent();
     await waitFor(() => {
-      expect(mockFetchAssetByRid).toHaveBeenCalledTimes(2);
+      expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(2);
     });
 
     // eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -409,7 +415,7 @@ describe('useAssetSelection', () => {
   });
 
   it('clears an empty-resolved template so a later matching RID can show the selected asset', async () => {
-    mockFetchAssetByRid.mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
     const replaceEmpty = (value: string) => (value === '$asset' ? '' : value);
     const onChange = jest.fn();
     const markInteracted = jest.fn();
@@ -445,7 +451,7 @@ describe('useAssetSelection', () => {
     await waitFor(() => {
       expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     });
-    expect(mockFetchAssetByRid).not.toHaveBeenCalledWith('/api/x', '');
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalledWith('/api/x', '');
     expect(resolveTemplateValue('$asset', replaceEmpty).resolved).toBe('');
   });
 
@@ -463,7 +469,7 @@ describe('useAssetSelection', () => {
       dataScopes: [{ ...ASSET.dataScopes[0], dataScopeName: 'b-scope' }],
     };
     const pendingB = deferred<Asset | null>();
-    mockFetchAssetByRid.mockImplementation((_url: string, rid: string) =>
+    mockFetchAnyAssetByRid.mockImplementation((_url: string, rid: string) =>
       rid === ASSET_B.rid ? pendingB.promise : Promise.resolve(ASSET_A_SINGLE_SCOPE)
     );
 
@@ -486,7 +492,7 @@ describe('useAssetSelection', () => {
 
     // Controls hide as soon as the different RID starts resolving (shape asserted
     // in the reducer unit tests), and the stale asset A must not drive a scope write.
-    expect(mockFetchAssetByRid).toHaveBeenCalledWith('/api/x', ASSET_B.rid);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledWith('/api/x', ASSET_B.rid);
     expect(result.current.selectedAsset).toBeNull();
     expect(onChange).not.toHaveBeenCalled();
 
@@ -530,7 +536,7 @@ describe('useAssetSelection', () => {
   });
 
   it('user-selected template RID reconciles through the query-driven path', async () => {
-    mockFetchAssetByRid.mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
     const replace = (value: string) => (value === '$asset' ? ASSET.rid : value);
 
     const harness = renderAssetSelectionHarness({
@@ -547,11 +553,31 @@ describe('useAssetSelection', () => {
     await waitFor(() => {
       expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     });
-    expect(mockFetchAssetByRid).toHaveBeenCalledTimes(1);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the held asset again when a variable that resolved to a non-asset value narrows back to it', async () => {
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
+    let resolvesTo = 'not-a-rid';
+    const replace = (value: string) => (value === '$asset' ? resolvesTo : value);
+    const harness = renderAssetSelectionHarness({
+      initialQuery: makeQuery({ assetRid: ASSET.rid }),
+      hookOverrides: { resolveTemplateText: (value: string) => resolveTemplateValue(value, replace) },
+    });
+    const { result } = harness;
+    await waitFor(() => expect(result.current.selectedAsset?.rid).toBe(ASSET.rid));
+
+    selectAsset(result, '$asset');
+    harness.rerenderCurrent({ assetRidResolution: resolveTemplateValue('$asset', replace) });
+    expect(result.current.assetError).toBe('Not an asset RID');
+
+    resolvesTo = ASSET.rid;
+    harness.rerenderCurrent({ assetRidResolution: resolveTemplateValue('$asset', replace) });
+    await waitFor(() => expect(result.current.selectedAsset?.rid).toBe(ASSET.rid));
   });
 
   it('saved template RID fetches once', async () => {
-    mockFetchAssetByRid.mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
     const replace = (v: string) => (v === '$asset' ? ASSET.rid : v);
     const query = makeQuery({ assetRid: '$asset' });
     const hookArgs = args({
@@ -564,11 +590,11 @@ describe('useAssetSelection', () => {
     await waitFor(() => {
       expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     });
-    expect(mockFetchAssetByRid).toHaveBeenCalledTimes(1);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
   });
 
   it('saved RID under StrictMode restores', async () => {
-    mockFetchAssetByRid.mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
     const hookArgs = args({
       query: makeQuery({ assetRid: ASSET.rid }),
     });
@@ -597,7 +623,7 @@ describe('useAssetSelection', () => {
       ...ASSET,
       dataScopes: scopes.map((name) => ({ ...ASSET.dataScopes[0], dataScopeName: name })),
     };
-    mockFetchAssetByRid.mockResolvedValue(asset);
+    mockFetchAnyAssetByRid.mockResolvedValue(asset);
 
     const harness = renderAssetSelectionHarness({
       initialQuery: makeQuery({ assetRid: asset.rid, dataScopeName: savedScope }),
@@ -623,7 +649,7 @@ describe('useAssetSelection', () => {
       dataScopes: ['scope-1', 'scope-2'].map((name) => ({ ...ASSET.dataScopes[0], dataScopeName: name })),
     };
     const pendingB = deferred<Asset | null>();
-    mockFetchAssetByRid.mockImplementation((_url: string, rid: string) =>
+    mockFetchAnyAssetByRid.mockImplementation((_url: string, rid: string) =>
       rid === ASSET_B.rid ? pendingB.promise : Promise.resolve(ASSET_A)
     );
 
@@ -647,7 +673,7 @@ describe('useAssetSelection', () => {
   });
 
   it('keeps the RID with a fallback asset and alerts when the by-RID fetch fails', async () => {
-    mockFetchAssetByRid.mockRejectedValue(new Error('fetch failed'));
+    mockFetchAnyAssetByRid.mockRejectedValue(new Error('fetch failed'));
     const hookArgs = args({
       query: makeQuery({ assetRid: ASSET.rid }),
     });
@@ -676,14 +702,14 @@ describe('useAssetSelection', () => {
     selectAsset(result, '   ');
 
     expect(markInteracted).toHaveBeenCalledTimes(1);
-    expect(mockFetchAssetByRid).not.toHaveBeenCalled();
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
     expect(result.current.selectedAsset).toBeNull();
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ assetRid: '' }));
   });
 
   it('re-picking the already selected asset does not refetch or hide the selection', async () => {
-    mockFetchAssetByRid.mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockResolvedValue(ASSET);
     const harness = renderAssetSelectionHarness();
     const { result } = harness;
     selectAsset(result, ASSET.rid);
@@ -691,17 +717,17 @@ describe('useAssetSelection', () => {
     await waitFor(() => {
       expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     });
-    expect(mockFetchAssetByRid).toHaveBeenCalledTimes(1);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
     harness.onChange.mockClear();
     selectAsset(result, ASSET.rid);
 
-    expect(mockFetchAssetByRid).toHaveBeenCalledTimes(1);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
     expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     expect(harness.onChange).toHaveBeenCalledWith(expect.objectContaining({ assetRid: ASSET.rid }));
   });
 
   it('re-picking a fallback asset after a failed fetch retries the lookup', async () => {
-    mockFetchAssetByRid.mockRejectedValueOnce(new Error('transient')).mockResolvedValue(ASSET);
+    mockFetchAnyAssetByRid.mockRejectedValueOnce(new Error('transient')).mockResolvedValue(ASSET);
     const harness = renderAssetSelectionHarness();
     const { result } = harness;
     selectAsset(result, ASSET.rid);
@@ -715,10 +741,42 @@ describe('useAssetSelection', () => {
 
     // Same-RID retry fetches immediately (reconcile cannot serve an unchanged RID)
     // and must not be swallowed by the same-RID guard: it recovers the real asset.
-    expect(mockFetchAssetByRid).toHaveBeenCalledTimes(2);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(2);
     await waitFor(() => {
       expect(result.current.selectedAsset?.dataScopes).toEqual(ASSET.dataScopes);
     });
     expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a missing asset as not found until a different RID resolves', async () => {
+    mockFetchAnyAssetByRid.mockImplementation(async (_url: string, rid: string) =>
+      rid === ASSET_B.rid ? ASSET_B : null
+    );
+    const harness = renderAssetSelectionHarness({ initialQuery: makeQuery({ assetRid: ASSET.rid }) });
+    const { result } = harness;
+    await waitFor(() => {
+      expect(result.current.assetError).toBe('Asset not found');
+    });
+    expect(result.current.selectedAsset).toBeNull();
+    expect(result.current.channelSource).toMatchObject({ complete: false, canSearchChannels: false });
+    harness.rerenderCurrent();
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledTimes(1);
+
+    selectAsset(result, ASSET_B.rid);
+    harness.rerenderCurrent();
+    await waitFor(() => {
+      expect(result.current.selectedAsset?.rid).toBe(ASSET_B.rid);
+    });
+    expect(result.current.assetError).toBeUndefined();
+    expect(result.current.channelSource.complete).toBe(true);
+  });
+
+  it('keeps the placeholder without an error for an asset that has no data scopes', async () => {
+    mockFetchAnyAssetByRid.mockResolvedValue({ ...ASSET, dataScopes: [] });
+    const harness = renderAssetSelectionHarness({ initialQuery: makeQuery({ assetRid: ASSET.rid }) });
+    await waitFor(() => {
+      expect(harness.result.current.selectedAsset?.title).toBe('Asset (RID)');
+    });
+    expect(harness.result.current.assetError).toBeUndefined();
   });
 });

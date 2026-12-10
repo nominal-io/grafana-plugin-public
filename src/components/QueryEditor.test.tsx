@@ -1,7 +1,7 @@
 import React from 'react';
 // eslint-disable-next-line @typescript-eslint/no-deprecated
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { CoreApp } from '@grafana/data';
+import { CoreApp, dateTime, makeTimeRange, type TimeRange } from '@grafana/data';
 import { QueryEditor } from './QueryEditor';
 import { NominalQuery } from '../types';
 import { DataSource } from '../datasource';
@@ -117,7 +117,12 @@ jest.mock('@grafana/runtime', () => ({
   getBackendSrv: jest.fn(() => ({ post })),
   getAppEvents: jest.fn(() => ({ publish })),
   getTemplateSrv: jest.fn(() => ({
-    replace: (v: string) => {
+    getVariables: () => [{ name: 'dsvar', label: 'Dataset var' }],
+    replace: (v: string, scopedVars?: Record<string, { value: string }>) => {
+      const scoped = scopedVars?.[v.replace(/^\$/, '')];
+      if (scoped) {
+        return scoped.value;
+      }
       if (v in mockReplaceOverrides) {
         return mockReplaceOverrides[v];
       }
@@ -164,14 +169,75 @@ async function settleEffects(): Promise<void> {
   });
 }
 
+const mockDatasource = { url: DATASOURCE_URL, ...oauthStub } as unknown as DataSource;
+
+let current: NominalQuery;
+let replaceQuery: (query: NominalQuery) => void;
+
+// Holds the query as Grafana would. merge applies onChange the way the alert rule editor does.
+function Host({
+  initial,
+  app,
+  merge = false,
+  range,
+  onChange,
+  onRunQuery = jest.fn(),
+}: {
+  initial: NominalQuery;
+  app?: CoreApp;
+  merge?: boolean;
+  range?: TimeRange;
+  onChange?: jest.Mock;
+  onRunQuery?: jest.Mock;
+}) {
+  const [query, setQuery] = React.useState(initial);
+  current = query;
+  replaceQuery = setQuery;
+  return (
+    <QueryEditor
+      query={query}
+      app={app}
+      range={range}
+      onChange={(next) => {
+        setQuery((prev) => (merge ? { ...prev, ...next } : next));
+        onChange?.(next);
+      }}
+      onRunQuery={onRunQuery}
+      datasource={mockDatasource}
+    />
+  );
+}
+
+const requestsTo = (route: string) => post.mock.calls.filter((call) => call[0].endsWith(`/${route}`));
+const lastWrite = (onChange: jest.Mock) => onChange.mock.calls.at(-1)![0];
+
+async function renderEditor(initialQuery: NominalQuery, range?: TimeRange) {
+  const onChange = jest.fn();
+  render(<Host initial={initialQuery} onChange={onChange} range={range} />);
+  await settleEffects();
+  return onChange;
+}
+
+const editor = (query: NominalQuery, props: Partial<React.ComponentProps<typeof QueryEditor>> = {}) => (
+  <QueryEditor query={query} onChange={jest.fn()} onRunQuery={jest.fn()} datasource={mockDatasource} {...props} />
+);
+
+async function pickOption(testId: string, value: string) {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  act(() => latestComboboxProps(testId)!.onChange({ value }));
+  await settleEffects();
+}
+
+async function loadOptions(testId: string, text: string): Promise<unknown[]> {
+  let options: unknown[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-deprecated
+  await act(async () => {
+    options = await latestComboboxProps(testId)!.options(text);
+  });
+  return options;
+}
+
 describe('query API selection', () => {
-  const mockDatasource = { url: DATASOURCE_URL, ...oauthStub } as unknown as DataSource;
-
-  function EditableQuery({ initialQuery, onChange = jest.fn() }: { initialQuery: NominalQuery; onChange?: jest.Mock }) {
-    const [query, setQuery] = React.useState(initialQuery);
-    return <QueryEditor query={query} onChange={(next) => { setQuery(next); onChange(next); }} onRunQuery={jest.fn()} datasource={mockDatasource} />;
-  }
-
   beforeEach(() => {
     post.mockImplementation(async (url: string) => {
       if (url.endsWith('/assets-by-rid')) { return { [ASSET_RID]: ASSET }; }
@@ -183,7 +249,7 @@ describe('query API selection', () => {
   it('keeps only the active API fields in the query and restores the other API when switching back', async () => {
     const onChange = jest.fn();
     const compute = { refId: 'A', queryType: 'compute' as const, assetRid: '$asset', channel: 'app.logs', channelDataType: 'log', dataScopeName: 'default', aggregations: ['MAX'], hide: true };
-    render(<EditableQuery initialQuery={compute} onChange={onChange} />);
+    render(<Host initial={compute} onChange={onChange} />);
     await settleEffects();
     fireEvent.click(screen.getByRole('radio', { name: 'SQL' }));
     expect(onChange).toHaveBeenLastCalledWith({ refId: 'A', queryType: 'sql', hide: true });
@@ -201,7 +267,7 @@ describe('query API selection', () => {
 
   it('leaves a saved SQL query with Compute fields alone until it is edited, then moves them out', () => {
     const onChange = jest.fn();
-    render(<EditableQuery initialQuery={{ refId: 'A', queryType: 'sql', rawSql: 'SELECT 1', format: 'table', assetRid: '$asset', channel: 'app.logs' }} onChange={onChange} />);
+    render(<Host initial={{ refId: 'A', queryType: 'sql', rawSql: 'SELECT 1', format: 'table', assetRid: '$asset', channel: 'app.logs' }} onChange={onChange} />);
     expect(screen.getByRole('radio', { name: 'SQL' })).toBeChecked();
     expect(onChange).not.toHaveBeenCalled();
     const editor = screen.getByTestId('sql-code-editor').querySelector('textarea')!;
@@ -214,23 +280,13 @@ describe('query API selection', () => {
 
   it('restores Compute fields left in a saved SQL query when switching to Compute without editing', () => {
     const onChange = jest.fn();
-    render(<EditableQuery initialQuery={{ refId: 'A', queryType: 'sql', rawSql: 'SELECT 1', assetRid: '$asset' }} onChange={onChange} />);
+    render(<Host initial={{ refId: 'A', queryType: 'sql', rawSql: 'SELECT 1', assetRid: '$asset' }} onChange={onChange} />);
     fireEvent.click(screen.getByRole('radio', { name: 'Compute' }));
     expect(onChange).toHaveBeenLastCalledWith({ refId: 'A', queryType: 'compute', assetRid: '$asset' });
   });
 
   describe('restoring the other API after the query changes', () => {
     const numeric: NominalQuery = { refId: 'A', queryType: 'compute', assetRid: ASSET_RID, dataScopeName: 'default', channel: 'temp', channelDataType: 'numeric' };
-    let current: NominalQuery;
-    let replaceQuery: (query: NominalQuery) => void;
-
-    // Holds the query as Grafana would. merge applies onChange the way the alert rule editor does.
-    function Host({ initial, app, merge = false }: { initial: NominalQuery; app?: CoreApp; merge?: boolean }) {
-      const [query, setQuery] = React.useState(initial);
-      current = query;
-      replaceQuery = setQuery;
-      return <QueryEditor query={query} app={app} onChange={(next) => setQuery((prev) => (merge ? { ...prev, ...next } : next))} onRunQuery={jest.fn()} datasource={mockDatasource} />;
-    }
     const pick = async (name: 'Compute' | 'SQL') => {
       fireEvent.click(screen.getByRole('radio', { name }));
       await settleEffects();
@@ -343,7 +399,6 @@ describe('channel data type inference effect', () => {
   let channelsResponse: unknown = { channels: [{ name: 'app.logs', dataType: 'log' }] };
   let channelsShouldReject = false;
 
-  const mockDatasource = { url: DATASOURCE_URL, ...oauthStub } as unknown as DataSource;
 
   function makeQuery(overrides: Partial<NominalQuery> = {}): NominalQuery {
     return {
@@ -405,7 +460,7 @@ describe('channel data type inference effect', () => {
   });
 
   it('keeps data scope and channel fields hidden while a saved asset template is unresolved', async () => {
-    // $asset has no value yet, so it resolves to itself: assetComplete stays false.
+    // $asset has no value yet, so it resolves to itself and the source is not complete.
     mockReplaceOverrides['$asset'] = '$asset';
 
     render(
@@ -420,7 +475,7 @@ describe('channel data type inference effect', () => {
     const assetInput = await screen.findByTestId('asset-combobox');
     expect(assetInput).toHaveValue('$asset');
 
-    // With assetComplete false the dependent fields never open...
+    // So the dependent fields never open...
     expect(screen.queryByTestId('data-scope-combobox')).not.toBeInTheDocument();
     expect(screen.queryByTestId('query-editor-channel-aggregation-row')).not.toBeInTheDocument();
 
@@ -653,7 +708,7 @@ describe('channel data type inference effect', () => {
     await waitFor(() => {
       expect(publish).toHaveBeenCalledWith(
         expect.objectContaining({
-          payload: ['Unable to load Nominal channels', 'Check the selected asset, data scope, and data source configuration.'],
+          payload: ['Unable to load Nominal channels', 'Check the selected source and data source configuration.'],
         })
       );
     });
@@ -936,5 +991,513 @@ describe('channel data type inference effect', () => {
       expect(props).toBeDefined();
       expect(props!.value).toBe('$scope');
     });
+  });
+});
+
+describe('dataset source', () => {
+  const DATASET_A = 'ri.scout.main.dataset.aaa';
+  const DATASET_B = 'ri.scout.main.dataset.bbb';
+  const DATASETS: Record<string, { rid: string; name: string; startMs?: number; endMs?: number }> = {
+    [DATASET_A]: {
+      rid: DATASET_A,
+      name: 'Dataset A',
+      startMs: Date.UTC(2026, 0, 2, 3, 4, 5),
+      endMs: Date.UTC(2026, 0, 9),
+    },
+    [DATASET_B]: { rid: DATASET_B, name: 'Dataset B' },
+  };
+  const assetQuery: NominalQuery = {
+    refId: 'A',
+    queryType: 'compute',
+    assetRid: ASSET_RID,
+    dataScopeName: 'default',
+    channel: 'temp',
+    channelDataType: 'numeric',
+  };
+  const datasetQuery: NominalQuery = {
+    refId: 'A',
+    queryType: 'compute',
+    datasetRid: DATASET_A,
+    channel: 'temp',
+    channelDataType: 'numeric',
+  };
+  let channelTypeByRid: Record<string, string>;
+  let datasetsTruncated: boolean;
+
+  beforeEach(() => {
+    channelTypeByRid = { [DATASET_A]: 'numeric', [DATASET_B]: 'string' };
+    datasetsTruncated = false;
+    post.mockImplementation(async (url: string, body: any) => {
+      if (url.endsWith('/assets-by-rid')) {
+        return { [ASSET_RID]: ASSET };
+      }
+      if (url.endsWith('/datasets-by-rid')) {
+        return body.rids.flatMap((rid: string) => (DATASETS[rid] ? [DATASETS[rid]] : []));
+      }
+      if (url.endsWith('/datasets')) {
+        return { datasets: Object.values(DATASETS), truncated: datasetsTruncated };
+      }
+      if (url.endsWith('/channels')) {
+        return { channels: [{ name: 'temp', dataType: channelTypeByRid[body.dataSourceRids[0]] ?? 'numeric' }] };
+      }
+      return {};
+    });
+  });
+
+  it('follows the datasetRid key and shows the saved dataset name', async () => {
+    await renderEditor(datasetQuery);
+    expect(screen.getByRole('radio', { name: 'Dataset' })).toBeChecked();
+    expect(screen.getByTestId('dataset-combobox')).toHaveValue('Dataset A');
+    expect(screen.queryByTestId('asset-combobox')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('data-scope-combobox')).not.toBeInTheDocument();
+    expect(screen.getByTestId('channel-combobox')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: DATASET_A })).toBeInTheDocument();
+    expect(screen.getByTitle('Dataset A')).toHaveTextContent('Dataset A');
+  });
+
+  it.each([
+    ['inside', Date.UTC(2026, 0, 5), Date.UTC(2026, 0, 6), false],
+    ['overlapping the start', Date.UTC(2026, 0, 1), Date.UTC(2026, 0, 3), false],
+    ['before', Date.UTC(2025, 11, 1), Date.UTC(2026, 0, 1), true],
+    ['after', Date.UTC(2026, 0, 10), Date.UTC(2026, 0, 11), true],
+  ])('shows the dataset data range and warns only when the time range misses it: %s', async (_, from, to, warns) => {
+    await renderEditor(datasetQuery, makeTimeRange(dateTime(from), dateTime(to)));
+    expect(screen.getByText('Data:')).toBeInTheDocument();
+    expect(!!screen.queryByText('No data in the selected time range')).toBe(warns);
+  });
+
+  it('writes nothing when the source is switched without a pick', async () => {
+    const onChange = await renderEditor(assetQuery);
+    fireEvent.click(screen.getByRole('radio', { name: 'Dataset' }));
+    expect(screen.getByTestId('dataset-combobox')).toBeInTheDocument();
+    expect(screen.queryByTestId('channel-combobox')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: 'Asset' }));
+    await settleEffects();
+    expect(screen.getByTestId('asset-combobox')).toHaveValue('Test Asset');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('stays on Dataset when an asset lookup started before the switch finishes after it', async () => {
+    let finishLookup!: () => void;
+    const lookup = new Promise<void>((resolve) => (finishLookup = resolve));
+    const route = post.getMockImplementation()!;
+    post.mockImplementation(async (url: string, body: any) => {
+      if (url.endsWith('/assets-by-rid')) {
+        await lookup;
+      }
+      return route(url, body);
+    });
+    const onChange = await renderEditor({ refId: 'A', queryType: 'compute' } as NominalQuery);
+    await pickOption('asset-combobox', ASSET_RID);
+    fireEvent.click(screen.getByRole('radio', { name: 'Dataset' }));
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => finishLookup());
+    await settleEffects();
+    expect(screen.getByRole('radio', { name: 'Dataset' })).toBeChecked();
+    expect(lastWrite(onChange)).not.toHaveProperty('dataScopeName');
+
+    // Back on Asset, the asset's only data scope is filled in.
+    fireEvent.click(screen.getByRole('radio', { name: 'Asset' }));
+    await settleEffects();
+    expect(lastWrite(onChange)).toMatchObject({ assetRid: ASSET_RID, dataScopeName: 'default' });
+  });
+
+  it('looks a dataset up again when it is picked again after a lookup found nothing', async () => {
+    const route = post.getMockImplementation()!;
+    let lookups = 0;
+    post.mockImplementation(async (url: string, body: any) =>
+      url.endsWith('/datasets-by-rid') && lookups++ === 0 ? [] : route(url, body)
+    );
+    await renderEditor(datasetQuery);
+    expect(screen.getByText('Dataset not found')).toBeInTheDocument();
+
+    await pickOption('dataset-combobox', DATASET_A);
+    expect(screen.queryByText('Dataset not found')).not.toBeInTheDocument();
+    expect(screen.getByTestId('dataset-combobox')).toHaveValue('Dataset A');
+    expect(screen.getByTestId('channel-combobox')).toBeInTheDocument();
+  });
+
+  it('drops the other source keys on each pick and writes nothing on a switch between picks', async () => {
+    const onChange = await renderEditor(assetQuery);
+    fireEvent.click(screen.getByRole('radio', { name: 'Dataset' }));
+    await pickOption('dataset-combobox', DATASET_A);
+    const pickedDataset = lastWrite(onChange);
+    expect(pickedDataset).toMatchObject({ datasetRid: DATASET_A, channel: 'temp', channelDataType: 'numeric' });
+    expect(pickedDataset).not.toHaveProperty('assetRid');
+    expect(pickedDataset).not.toHaveProperty('dataScopeName');
+
+    const writes = onChange.mock.calls.length;
+    const channelRequests = requestsTo('channels').length;
+    fireEvent.click(screen.getByRole('radio', { name: 'Asset' }));
+    await settleEffects();
+    expect(onChange).toHaveBeenCalledTimes(writes);
+    expect(requestsTo('channels')).toHaveLength(channelRequests);
+    expect(screen.queryByText('Test Asset')).not.toBeInTheDocument();
+
+    await pickOption('asset-combobox', ASSET_RID);
+    const pickedAsset = lastWrite(onChange);
+    expect(pickedAsset).toMatchObject({ assetRid: ASSET_RID, channel: 'temp' });
+    expect(pickedAsset).not.toHaveProperty('datasetRid');
+  });
+
+  it('holds the source choice across a copy of the query and releases it once the source changes', async () => {
+    const { rerender } = render(editor(assetQuery));
+    await settleEffects();
+    fireEvent.click(screen.getByRole('radio', { name: 'Dataset' }));
+    rerender(editor({ ...assetQuery }));
+    await settleEffects();
+    expect(screen.getByRole('radio', { name: 'Dataset' })).toBeChecked();
+
+    // Explore loading another query from history while the editor stays mounted.
+    rerender(editor({ ...assetQuery, assetRid: 'ri.scout.main.asset.other' }));
+    await settleEffects();
+    expect(screen.getByRole('radio', { name: 'Asset' })).toBeChecked();
+    expect(screen.getByTestId('asset-combobox')).toBeInTheDocument();
+    rerender(editor(assetQuery));
+    await settleEffects();
+    expect(screen.getByRole('radio', { name: 'Asset' })).toBeChecked();
+  });
+
+  it.each([
+    ['a dataset on an asset query', assetQuery, 'Dataset', 'dataset', DATASET_A, ['assetRid', 'dataScopeName']],
+    ['an asset on a dataset query', datasetQuery, 'Asset', 'asset', ASSET_RID, ['datasetRid']],
+  ] as const)(
+    'clears the other source in the alert rule editor when picking %s',
+    async (_, initial, radio, field, rid, cleared) => {
+      render(<Host initial={initial} app={CoreApp.UnifiedAlerting} merge />);
+      await settleEffects();
+      fireEvent.click(screen.getByRole('radio', { name: radio }));
+      await pickOption(`${field}-combobox`, rid);
+      expect(current).toMatchObject({ [`${field}Rid`]: rid, channel: 'temp' });
+      for (const key of cleared) {
+        expect(current[key]).toBeUndefined();
+      }
+    }
+  );
+
+  it('opens an asset query in Asset mode, even with an empty datasetRid', async () => {
+    await renderEditor({ ...assetQuery, datasetRid: '' });
+    expect(screen.getByRole('radio', { name: 'Asset' })).toBeChecked();
+    expect(screen.getByTestId('asset-combobox')).toHaveValue('Test Asset');
+    expect(screen.getByTestId('data-scope-combobox')).toBeInTheDocument();
+    expect(screen.queryByTestId('dataset-combobox')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['dataset', '$ds', DATASET_A, 'Dataset A'],
+    ['asset', '$asset', ASSET_RID, 'Test Asset'],
+  ])(
+    'shows an inline error and fetches nothing when the %s field resolves to a non-RID value',
+    async (field, variable, loadedRid, loadedTitle) => {
+      const query = (
+        field === 'dataset' ? { ...datasetQuery, datasetRid: variable } : { ...assetQuery, assetRid: variable }
+      ) as NominalQuery;
+      mockReplaceOverrides[variable] = loadedRid;
+      const { rerender } = render(editor(query));
+      await settleEffects();
+      expect((screen.getByTestId(`${field}-combobox`) as HTMLInputElement).value).toContain(loadedTitle);
+
+      const wrongTypeMessage = field === 'dataset' ? 'Not a dataset RID' : 'Not an asset RID';
+      for (const [resolved, message] of [
+        [`{${DATASET_A},${DATASET_B}}`, 'Has 2 values. Pick one.'],
+        [`${DATASET_A},${DATASET_B}`, 'Has 2 values. Pick one.'],
+        [field === 'dataset' ? ASSET_RID : DATASET_A, wrongTypeMessage],
+      ]) {
+        const requestsBefore = post.mock.calls.length;
+        mockReplaceOverrides[variable] = resolved;
+        rerender(editor({ ...query }));
+        await settleEffects();
+        expect(screen.getByText(message)).toBeInTheDocument();
+        expect(post.mock.calls.slice(requestsBefore)).toHaveLength(0);
+        expect(screen.queryByText(loadedTitle)).not.toBeInTheDocument();
+        expect((screen.getByTestId(`${field}-combobox`) as HTMLInputElement).value).not.toContain(loadedTitle);
+        expect(screen.queryByTestId('channel-combobox')).not.toBeInTheDocument();
+      }
+    }
+  );
+
+  it.each([
+    ['dataset', datasetQuery, ASSET_RID, 'Not a dataset RID', DATASET_B, 'Asset'],
+    ['asset', assetQuery, DATASET_A, 'Not an asset RID', ASSET_RID, 'Dataset'],
+  ] as const)(
+    'keeps the %s for a typed RID of the other type until a valid pick or a source switch',
+    async (field, query, wrongRid, message, validRid, otherSource) => {
+      const onChange = await renderEditor(query);
+      const submit = (value: string) => pickOption(`${field}-combobox`, value);
+
+      await submit(wrongRid);
+      expect(screen.getByText(message)).toBeInTheDocument();
+      expect(onChange).not.toHaveBeenCalled();
+
+      await submit(validRid);
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+
+      await submit(wrongRid);
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
+      act(() => screen.getByRole('radio', { name: otherSource }).click());
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
+      act(() => screen.getByRole('radio', { name: field === 'dataset' ? 'Dataset' : 'Asset' }).click());
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+    }
+  );
+
+  it("resolves a repeated panel's own value of a multi-value asset variable", async () => {
+    mockReplaceOverrides['$asset'] = `{${ASSET_RID},ri.scout.main.asset.other}`;
+    render(
+      editor(
+        { ...assetQuery, assetRid: '$asset' },
+        { data: { request: { scopedVars: { asset: { value: ASSET_RID } } } } as any }
+      )
+    );
+    await settleEffects();
+    expect((screen.getByTestId('asset-combobox') as HTMLInputElement).value).toContain('Test Asset');
+    expect(screen.getByTestId('channel-combobox')).toBeInTheDocument();
+  });
+
+  it('keeps no empty data scope when a channel is picked on a dataset query', async () => {
+    const onChange = await renderEditor(datasetQuery);
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    act(() =>
+      latestComboboxProps('channel-combobox')!.onChange({ value: 'pressure', label: 'pressure', dataType: 'numeric' })
+    );
+    expect(lastWrite(onChange)).not.toHaveProperty('dataScopeName');
+  });
+
+  it('re-infers a kept channel type after the source changes and not on mount', async () => {
+    const onChange = await renderEditor(datasetQuery);
+    expect(requestsTo('channels')).toHaveLength(0);
+
+    await pickOption('dataset-combobox', DATASET_B);
+    await waitFor(() =>
+      expect(lastWrite(onChange)).toMatchObject({ datasetRid: DATASET_B, channelDataType: 'string' })
+    );
+  });
+
+  it.each([
+    ['a kept', 'temp'],
+    ['a templated', '$chan'],
+  ])('shows the type %s channel has on a dataset a variable switches to, without writing it', async (_, channel) => {
+    channelTypeByRid[DATASET_B] = 'log';
+    mockReplaceOverrides.$chan = 'temp';
+    const routes = post.getMockImplementation()!;
+    let releaseA: () => void = () => undefined;
+    post.mockImplementation((url: string, body: any) =>
+      url.endsWith('/channels') && body.dataSourceRids[0] === DATASET_A
+        ? new Promise((resolve) => (releaseA = () => resolve(routes(url, body))))
+        : routes(url, body)
+    );
+    const onChange = jest.fn();
+    const query = { ...datasetQuery, datasetRid: '$ds', channel };
+    const showDataset = async (rid: string) => {
+      mockReplaceOverrides.$ds = rid;
+      rerender(editor(query, { onChange }));
+      await settleEffects();
+    };
+    mockReplaceOverrides.$ds = DATASET_A;
+    const { rerender } = render(editor(query, { onChange }));
+    await settleEffects();
+    expect(screen.getByTestId('aggregation-multi-combobox')).toBeInTheDocument();
+
+    await showDataset(DATASET_B);
+    expect(screen.getByDisplayValue('Logs (raw)')).toBeInTheDocument();
+
+    // The saved type stands in while the lookup for A is pending, and its late answer is dropped.
+    await showDataset(DATASET_A);
+    expect(screen.getByTestId('aggregation-multi-combobox')).toBeInTheDocument();
+    await showDataset(DATASET_B);
+    expect(screen.getByDisplayValue('Logs (raw)')).toBeInTheDocument();
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => releaseA());
+    expect(screen.getByDisplayValue('Logs (raw)')).toBeInTheDocument();
+    expect(screen.queryByTestId('aggregation-multi-combobox')).not.toBeInTheDocument();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('re-infers a kept channel type after the data scope changes', async () => {
+    const twoScopeAsset = {
+      ...ASSET,
+      dataScopes: [
+        { dataScopeName: 'default', dataSource: { type: 'dataset', dataset: DATASET_A } },
+        { dataScopeName: 'other', dataSource: { type: 'dataset', dataset: DATASET_B } },
+      ],
+    };
+    const routes = post.getMockImplementation()!;
+    post.mockImplementation(async (url: string, body: any) =>
+      url.endsWith('/assets-by-rid') ? { [ASSET_RID]: twoScopeAsset } : routes(url, body)
+    );
+    const onChange = await renderEditor(assetQuery);
+    expect(requestsTo('channels')).toHaveLength(0);
+
+    await pickOption('data-scope-combobox', 'other');
+    await waitFor(() =>
+      expect(lastWrite(onChange)).toMatchObject({ dataScopeName: 'other', channelDataType: 'string' })
+    );
+  });
+
+  it('lists datasets with their start time and lists variables for $ text', async () => {
+    await renderEditor(datasetQuery);
+    expect(await loadOptions('dataset-combobox', 'a')).toEqual([
+      { label: 'Dataset A', value: DATASET_A, description: expect.stringContaining('2026') },
+      { label: 'Dataset B', value: DATASET_B, description: undefined },
+    ]);
+    expect(requestsTo('datasets').at(-1)![1]).toEqual({ searchText: 'a' });
+    expect(await loadOptions('dataset-combobox', '$dsv')).toEqual([
+      { value: '$dsvar', description: 'Dashboard variable: Dataset var' },
+    ]);
+  });
+
+  it('tells the user while the dataset menu is open that its search left out matches', async () => {
+    await renderEditor(datasetQuery);
+    // The Combobox marks its input expanded while the menu is open.
+    const setMenuOpen = (open: boolean) =>
+      screen.getByTestId('dataset-combobox').setAttribute('aria-expanded', String(open));
+    const search = (text: string) => loadOptions('dataset-combobox', text);
+    const noticeShown = () => {
+      const notice = screen.queryByText('More datasets may match. Refine your search.');
+      return notice !== null && getComputedStyle(notice).display !== 'none';
+    };
+    datasetsTruncated = true;
+
+    setMenuOpen(true);
+    await search('');
+    expect(noticeShown()).toBe(true);
+    setMenuOpen(false);
+    expect(noticeShown()).toBe(false);
+
+    setMenuOpen(true);
+    await search('a');
+    expect(noticeShown()).toBe(true);
+    post.mockRejectedValueOnce(new Error('search failed'));
+    await search('ab');
+    expect(noticeShown()).toBe(false);
+
+    let resolveSearch!: (result: unknown) => void;
+    post.mockImplementationOnce(() => new Promise((resolve) => (resolveSearch = resolve)));
+    const lateSearch = latestComboboxProps('dataset-combobox')!.options('a');
+    datasetsTruncated = false;
+    await search('ab');
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      resolveSearch({ datasets: Object.values(DATASETS), truncated: true });
+      await lateSearch;
+    });
+    expect(noticeShown()).toBe(false);
+
+    datasetsTruncated = true;
+    await search('a');
+    expect(noticeShown()).toBe(true);
+    await search('$');
+    expect(noticeShown()).toBe(false);
+  });
+
+  it('does not alert for a dataset search superseded by a $ search', async () => {
+    await renderEditor(datasetQuery);
+    let rejectSearch!: (error: Error) => void;
+    post.mockImplementationOnce(() => new Promise((_, reject) => (rejectSearch = reject)));
+    const loader = latestComboboxProps('dataset-combobox')!.options;
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      const superseded = loader('a');
+      await loader('$dsv');
+      rejectSearch(new Error('superseded'));
+      await superseded;
+    });
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['dataset', 'Asset'],
+    ['asset', 'Dataset'],
+  ])('does not alert for a %s search that fails after a switch to %s', async (picker, other) => {
+    await renderEditor(picker === 'dataset' ? datasetQuery : assetQuery);
+    let rejectSearch!: (error: Error) => void;
+    post.mockImplementationOnce(() => new Promise((_, reject) => (rejectSearch = reject)));
+    const search = latestComboboxProps(`${picker}-combobox`)!.options('a');
+    fireEvent.click(screen.getByRole('radio', { name: other }));
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      rejectSearch(new Error('late'));
+      await search;
+    });
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('shows the backend message for a dataset search it rejected', async () => {
+    await renderEditor(datasetQuery);
+    post.mockRejectedValueOnce({ status: 400, data: { error: 'Datasets need an https Nominal API base URL' } });
+    await loadOptions('dataset-combobox', 'a');
+    expect(publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: ['Unable to load Nominal datasets', 'Datasets need an https Nominal API base URL'],
+      })
+    );
+  });
+
+  it('raises a toast for a partial dataset search and still returns the datasets', async () => {
+    await renderEditor(datasetQuery);
+    post.mockResolvedValueOnce({ datasets: Object.values(DATASETS), truncated: true, partial: true });
+    expect(await loadOptions('dataset-combobox', 'a')).toHaveLength(Object.keys(DATASETS).length);
+    expect(publish).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: ['Unable to load all Nominal datasets', expect.any(String)] })
+    );
+  });
+
+  it('keeps a dataset usable when its name lookup fails', async () => {
+    const respond = post.getMockImplementation()!;
+    post.mockImplementation(async (url: string, body: any) => {
+      if (url.endsWith('/datasets-by-rid')) {
+        throw new Error('lookup failed');
+      }
+      return respond(url, body);
+    });
+    await renderEditor(datasetQuery);
+    expect(publish).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: ['Unable to load Nominal dataset', expect.any(String)] })
+    );
+    expect(screen.queryByText('Dataset not found')).not.toBeInTheDocument();
+    expect(screen.getByTestId('channel-combobox')).toBeInTheDocument();
+  });
+
+  it('shows the invalid state for a dataset that is not found', async () => {
+    await renderEditor({ ...datasetQuery, datasetRid: 'ri.scout.main.dataset.missing' });
+    expect(screen.getByText('Dataset not found')).toBeInTheDocument();
+    expect(requestsTo('channels')).toHaveLength(0);
+    expect(screen.queryByTestId('channel-combobox')).not.toBeInTheDocument();
+  });
+
+  it('shows the invalid state for an asset that is not found, and looks it up again when picked again', async () => {
+    const route = post.getMockImplementation()!;
+    let lookups = 0;
+    post.mockImplementation(async (url: string, body: any) =>
+      url.endsWith('/assets-by-rid') && lookups++ === 0 ? {} : route(url, body)
+    );
+    await renderEditor(assetQuery);
+    expect(screen.getByText('Asset not found')).toBeInTheDocument();
+    expect(screen.queryByTestId('data-scope-combobox')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('channel-combobox')).not.toBeInTheDocument();
+    expect(requestsTo('channels')).toHaveLength(0);
+    expect(requestsTo('assets-by-rid')).toHaveLength(1);
+
+    await pickOption('asset-combobox', ASSET_RID);
+    expect(requestsTo('assets-by-rid')).toHaveLength(2);
+    expect(screen.queryByText('Asset not found')).not.toBeInTheDocument();
+    expect(screen.getByTestId('channel-combobox')).toBeInTheDocument();
+  });
+
+  it('searches channels in the data scope a templated scope resolves to', async () => {
+    const multiScopeAsset = {
+      ...ASSET,
+      dataScopes: [
+        { dataScopeName: 'scope-a', dataSource: { type: 'dataset', dataset: DATASET_A } },
+        { dataScopeName: 'scope-b', dataSource: { type: 'dataset', dataset: DATASET_B } },
+      ],
+    };
+    post.mockImplementation(async (url: string) =>
+      url.endsWith('/assets-by-rid') ? { [ASSET_RID]: multiScopeAsset } : { channels: [] }
+    );
+    mockReplaceOverrides['$scope'] = 'scope-b';
+    await renderEditor({ ...assetQuery, dataScopeName: '$scope' });
+    await loadOptions('channel-combobox', '');
+    expect(requestsTo('channels').at(-1)![1]).toMatchObject({ dataSourceRids: [DATASET_B] });
   });
 });
