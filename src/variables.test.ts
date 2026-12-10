@@ -8,7 +8,7 @@ import {
   createDataFrame,
   dateTime,
 } from '@grafana/data';
-import { getAppEvents, getBackendSrv, getTemplateSrv } from '@grafana/runtime';
+import { getAppEvents, getTemplateSrv } from '@grafana/runtime';
 import { DataSource } from './datasource';
 import { NominalVariableQuery, toVariableQuery } from './types';
 import { framesToVariableOptions, NominalVariableSupport } from './variables';
@@ -19,9 +19,11 @@ jest.mock('@grafana/runtime', () => ({
     constructor(settings: { uid: string }) {
       this.uid = settings.uid;
     }
+    postResource(path: string, data: unknown, options: unknown) {
+      return mockBackendSrv.post(`/resources/${path}`, data, options);
+    }
   },
   getTemplateSrv: jest.fn(),
-  getBackendSrv: jest.fn(),
   getAppEvents: jest.fn(),
 }));
 
@@ -31,7 +33,6 @@ const mockAppEvents = { publish: jest.fn() };
 beforeEach(() => {
   jest.clearAllMocks();
   (getTemplateSrv as jest.Mock).mockReturnValue({ replace: (v: string) => v });
-  (getBackendSrv as jest.Mock).mockReturnValue(mockBackendSrv);
   (getAppEvents as jest.Mock).mockReturnValue(mockAppEvents);
 });
 

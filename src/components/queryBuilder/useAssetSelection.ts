@@ -6,6 +6,7 @@ import {
   resolveDataSourceRids,
   searchAssets,
   type Asset,
+  type ResourceClient,
   type TagSource,
 } from '../../utils/api';
 import { buildAssetOptions, buildDataScopeOptions, getAssetSelectValue, resolvedRidError } from './queryBuilderOptions';
@@ -27,7 +28,7 @@ import type { AssetOption, PickerOptionsLoader, ChannelSource, DataScopeOption }
 interface UseAssetSelectionArgs {
   query: NominalQuery;
   onChange: (query: NominalQuery) => void;
-  datasourceUrl: string;
+  datasource: ResourceClient;
   assetRidResolution: TemplateValueResolution;
   dataScopeResolution: TemplateValueResolution;
   resolveTemplateText: (value: string) => TemplateValueResolution;
@@ -61,7 +62,7 @@ export interface AssetSelectionModel {
 export function useAssetSelection({
   query,
   onChange,
-  datasourceUrl,
+  datasource,
   assetRidResolution: queryAssetRidResolution,
   dataScopeResolution,
   resolveTemplateText,
@@ -119,7 +120,7 @@ export function useAssetSelection({
       };
 
       try {
-        const foundAsset = await fetchAnyAssetByRid(datasourceUrl, resolvedRid);
+        const foundAsset = await fetchAnyAssetByRid(datasource, resolvedRid);
         if (signal?.aborted) {
           return;
         }
@@ -138,7 +139,7 @@ export function useAssetSelection({
         signal?.removeEventListener('abort', cancelResolving);
       }
     },
-    [datasourceUrl, resolutionCoordinator]
+    [datasource, resolutionCoordinator]
   );
 
   // A multi-value asset with a run resolves to the one asset the run picks, keeping its variable.
@@ -179,7 +180,7 @@ export function useAssetSelection({
         return dashboardVariableOptions(searchText);
       }
       try {
-        const found = await searchAssets(datasourceUrl, searchText);
+        const found = await searchAssets(datasource, searchText);
         if (resolutionCoordinator.isCurrentAssetOptionsRequest(requestId)) {
           latestAssetOptionsAssetsRef.current = found;
         }
@@ -199,7 +200,7 @@ export function useAssetSelection({
         return [];
       }
     },
-    [datasourceUrl, resolutionCoordinator]
+    [datasource, resolutionCoordinator]
   );
 
   // A dataset query keeps no asset, so the one picked before it is cleared like a removed RID.

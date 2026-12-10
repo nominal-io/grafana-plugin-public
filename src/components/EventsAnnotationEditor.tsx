@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { QueryEditorProps } from '@grafana/data';
 import { Combobox, ComboboxOption, InlineField, MultiCombobox, Stack, Text } from '@grafana/ui';
 import type { DataSource } from '../datasource';
 import { NominalDataSourceOptions, NominalQuery, QUERY_TYPE_EVENTS } from '../types';
 import { fetchAnyAssetByRid, searchAllAssets, searchEventLabels } from '../utils/api';
 import { dashboardVariableOptions } from './queryBuilder/variableOptions';
+import { notifyError } from './queryBuilder/notifyError';
 
 type Props = QueryEditorProps<DataSource, NominalQuery, NominalDataSourceOptions>;
 
@@ -22,34 +23,45 @@ export function EventsAnnotationEditor({ query, onChange, datasource }: Props) {
       return;
     }
     let cancelled = false;
-    fetchAnyAssetByRid(datasource.url, rid)
+    fetchAnyAssetByRid(datasource, rid)
       .then((asset) => !cancelled && asset && setSavedTitle({ rid, title: asset.title }))
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [datasource.url, query.assetRid]);
+  }, [datasource, query.assetRid]);
   const assetValue =
     savedTitle && savedTitle.rid === query.assetRid
       ? { value: savedTitle.rid, label: savedTitle.title }
       : query.assetRid;
 
+  // Counts searches so only the latest failed one reports its error.
+  const searches = useRef({ assets: 0, labels: 0 });
+
   const loadAssets = async (text: string): Promise<Array<ComboboxOption<string>>> => {
     const variables = dashboardVariableOptions(text);
+    const search = ++searches.current.assets;
     try {
-      const assets = await searchAllAssets(datasource.url, text);
+      const assets = await searchAllAssets(datasource, text);
       return [...variables, ...assets.map((a) => ({ value: a.rid, label: a.title }))];
     } catch {
+      if (search === searches.current.assets) {
+        notifyError('Unable to load Nominal assets', 'Check the data source configuration and try again.');
+      }
       return variables;
     }
   };
 
   const loadLabels = async (text: string): Promise<Array<ComboboxOption<string>>> => {
     const variables = dashboardVariableOptions(text);
+    const search = ++searches.current.labels;
     try {
-      const labels = await searchEventLabels(datasource.url, text);
+      const labels = await searchEventLabels(datasource, text);
       return [...variables, ...labels.map((value) => ({ value }))];
     } catch {
+      if (search === searches.current.labels) {
+        notifyError('Unable to load Nominal event labels', 'Check the data source configuration and try again.');
+      }
       return variables;
     }
   };

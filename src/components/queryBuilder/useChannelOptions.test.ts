@@ -28,6 +28,7 @@ jest.mock('./queryBuilderOptions', () => {
 });
 
 const mockSearchChannels = searchChannels as jest.MockedFunction<typeof searchChannels>;
+const DS = { uid: 'x', resource: jest.fn() };
 const mockBuildChannelOptions = buildChannelOptions as jest.MockedFunction<typeof buildChannelOptions>;
 const mockGetChannelSelectValue = getChannelSelectValue as jest.MockedFunction<typeof getChannelSelectValue>;
 
@@ -52,7 +53,7 @@ function args(overrides: Record<string, unknown> = {}) {
     onChange: jest.fn(),
     dataSourceRids: [DATASET_A],
     channelResolution: resolveTemplateValue(query.channel, replace),
-    datasourceUrl: '/api/x',
+    datasource: DS,
     hasUserInteracted: false,
     markInteracted: jest.fn(),
     ...overrides,
@@ -103,12 +104,9 @@ describe('useChannelOptions', () => {
       options = await result.current.channelOptions('temp');
     });
 
-    expect(mockSearchChannels).toHaveBeenCalledWith(
-      '/api/x',
-      ['ri.scout.main.dataset.a'],
-      'temp',
-      { requestId: expect.stringMatching(/^nominal-channel-options-\d+$/) }
-    );
+    expect(mockSearchChannels).toHaveBeenCalledWith(DS, ['ri.scout.main.dataset.a'], 'temp', {
+      requestId: expect.stringMatching(/^nominal-channel-options-\d+$/),
+    });
     expect(options).toEqual([expect.objectContaining({ label: 'temp', value: 'temp', dataType: 'numeric' })]);
   });
 
@@ -122,9 +120,7 @@ describe('useChannelOptions', () => {
       await result.current.channelOptions('pressure');
     });
 
-    const calls = mockSearchChannels.mock.calls as unknown as Array<
-      [string, string[], string, { requestId?: string }]
-    >;
+    const calls = mockSearchChannels.mock.calls as unknown as Array<[unknown, string[], string, { requestId?: string }]>;
     const firstRequestId = calls[0][3]?.requestId;
     expect(firstRequestId).toEqual(expect.stringMatching(/^nominal-channel-options-\d+$/));
     expect(calls[1][3]).toEqual({ requestId: firstRequestId });
@@ -223,7 +219,7 @@ describe('useChannelOptions', () => {
   ])(
     'keeps filters only while a $channel shown as log is still log in the next source: $typeOnB',
     async ({ typeOnB, keepsFilters }) => {
-      mockSearchChannels.mockImplementation(async (_url, rids) => [
+      mockSearchChannels.mockImplementation(async (_ds, rids) => [
         { name: 'app.x', dataSource: 'ds', description: '', dataType: rids[0] === DATASET_A ? 'log' : typeOnB },
       ]);
       const onChange = jest.fn();
@@ -396,14 +392,14 @@ describe('useChannelOptions', () => {
     await act(async () => {
       await result.current.channelOptions('');
     });
-    expect(mockSearchChannels).toHaveBeenLastCalledWith('/api/x', [DATASET_A], '', expect.anything());
+    expect(mockSearchChannels).toHaveBeenLastCalledWith(DS, [DATASET_A], '', expect.anything());
 
     rerender({ dataSourceRids: [DATASET_B] });
     // eslint-disable-next-line @typescript-eslint/no-deprecated
     await act(async () => {
       await result.current.channelOptions('');
     });
-    expect(mockSearchChannels).toHaveBeenLastCalledWith('/api/x', [DATASET_B], '', expect.anything());
+    expect(mockSearchChannels).toHaveBeenLastCalledWith(DS, [DATASET_B], '', expect.anything());
   });
 
   it('does not rebuild options when resolution references change but primitive fields do not', () => {

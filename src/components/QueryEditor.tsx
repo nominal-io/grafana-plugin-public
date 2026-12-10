@@ -196,7 +196,7 @@ function BuilderQueryEditor({
     query,
     onChange: onChangeIfChanged,
     onRunQuery,
-    datasourceUrl: datasource.url,
+    datasource,
     mode,
     timeZone,
     scopedVars: data?.request?.scopedVars,

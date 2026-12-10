@@ -13,14 +13,14 @@ const publish = jest.fn();
 
 jest.mock('@grafana/runtime', () => ({
   DataSourceWithBackend: class {},
-  getBackendSrv: jest.fn(() => ({ post })),
   getAppEvents: jest.fn(() => ({ publish })),
   getTemplateSrv: jest.fn(() => ({ replace: (v: string) => v })),
 }));
 
 const signedOutState = { signedIn: undefined, signIns: 0 };
 const mockDatasource = {
-  url: '/api/datasources/uid/test/resources',
+  uid: 'test',
+  resource: (route: string, body: unknown) => post(`/api/datasources/uid/test/resources/${route}`, body),
   subscribeOAuthState: () => () => {},
   getOAuthState: () => signedOutState,
 } as unknown as DataSource;

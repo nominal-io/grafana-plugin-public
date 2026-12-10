@@ -13,11 +13,11 @@ import {
   TimeRange,
   toDataFrame,
 } from '@grafana/data';
-import { config, getTemplateSrv, getBackendSrv, type VariableInterpolation } from '@grafana/runtime';
+import { config, getTemplateSrv, type VariableInterpolation } from '@grafana/runtime';
 import { lastValueFrom, of } from 'rxjs';
 
 const mockBackendQuery = jest.fn();
-const mockPostResource = jest.fn();
+const mockBackendSrv = { post: jest.fn() };
 
 jest.mock('@grafana/runtime', () => ({
   DataSourceWithBackend: class {
@@ -28,8 +28,8 @@ jest.mock('@grafana/runtime', () => ({
     query(request: unknown) {
       return mockBackendQuery(request);
     }
-    postResource(...args: unknown[]) {
-      return mockPostResource(...args);
+    postResource(path: string, data: unknown, options: unknown) {
+      return mockBackendSrv.post(`/resources/${path}`, data, options);
     }
   },
   getDataSourceSrv: () => ({
@@ -39,7 +39,6 @@ jest.mock('@grafana/runtime', () => ({
     }),
   }),
   getTemplateSrv: jest.fn(),
-  getBackendSrv: jest.fn(),
   config: { appSubUrl: '/grafana', bootData: { user: { authenticatedBy: 'password' } } },
 }));
 
@@ -83,12 +82,10 @@ const mockVariables = (vars: Record<string, string | string[]>, allNames: string
 };
 
 const mockTemplateSrv = { replace: jest.fn(replaceScopedVariable), getVariables: jest.fn((): unknown[] => []) };
-const mockBackendSrv = { post: jest.fn() };
 
 beforeEach(() => {
   jest.clearAllMocks();
   (getTemplateSrv as jest.Mock).mockReturnValue(mockTemplateSrv);
-  (getBackendSrv as jest.Mock).mockReturnValue(mockBackendSrv);
   mockTemplateSrv.replace.mockImplementation(replaceScopedVariable);
   mockTemplateSrv.getVariables.mockReturnValue([]);
 });
@@ -302,12 +299,61 @@ describe("Grafana's query and resource cache", () => {
 
   it('asks Grafana not to cache the sign-in routes', async () => {
     const ds = newDataSource('oauth');
-    mockPostResource.mockResolvedValue({ signedIn: true, authorizeUrl: 'https://nominal.test' });
+    mockBackendSrv.post.mockResolvedValue({ signedIn: true, authorizeUrl: 'https://nominal.test' });
     await ds.refreshOAuthStatus();
     await ds.startOAuthSignIn();
     await ds.signOutOAuth();
-    expect(mockPostResource).toHaveBeenCalledTimes(3);
-    mockPostResource.mock.calls.forEach((call) => expect(call[2]).toEqual(noCache));
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(3);
+    mockBackendSrv.post.mock.calls.forEach((call) => expect(call[2].headers).toEqual(noCache.headers));
+  });
+
+  // Grafana's own error toast is off because each caller shows its own error, or none.
+  it.each([
+    ['Nominal sign-in', 'oauth', { 'X-Cache-Skip': 'true' }],
+    ['an API key', undefined, undefined],
+  ])('with %s, resource calls skip the toast, and the cache only with sign-in', async (_name, authMode, headers) => {
+    mockBackendSrv.post.mockResolvedValue([]);
+    await newDataSource(authMode).resource('runs', { searchText: 'a' }, 'R2');
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      '/resources/runs',
+      { searchText: 'a' },
+      { requestId: 'R2', showErrorAlert: false, headers }
+    );
+  });
+
+  // The backend ends a sign-in when Nominal rejects its token, so oauth/status then reports signed out.
+  it.each([
+    ['ends', false],
+    ['keeps', true],
+  ])('a 401 from a lookup %s the sign-in as oauth/status reports', async (_name, statusAfter) => {
+    const ds = newDataSource('oauth');
+    let signedIn = true;
+    mockBackendSrv.post.mockImplementation(async (url: string) => {
+      if (url.endsWith('/oauth/status')) {
+        return { signedIn };
+      }
+      throw { status: 401 };
+    });
+    await ds.refreshOAuthStatus();
+    mockBackendSrv.post.mockClear();
+    signedIn = statusAfter;
+
+    await expect(ds.resource('runs')).rejects.toEqual({ status: 401 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(ds.getOAuthState().signedIn).toBe(statusAfter);
+    expect(mockBackendSrv.post.mock.calls.map(([url]) => url)).toEqual(['/resources/runs', '/resources/oauth/status']);
+
+    // Signing in again counts as a new sign-in, which reloads the editor's failed lookups.
+    signedIn = true;
+    await ds.refreshOAuthStatus();
+    expect(ds.getOAuthState()).toEqual({ signedIn: true, signIns: statusAfter ? 0 : 1 });
+  });
+
+  it('a 401 with an API key does not check a sign-in', async () => {
+    mockBackendSrv.post.mockRejectedValue({ status: 401 });
+    await expect(newDataSource().resource('runs')).rejects.toEqual({ status: 401 });
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(1);
   });
 });
 
