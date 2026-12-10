@@ -492,7 +492,7 @@ func (h *NominalResourceHandler) handleOAuthCallback(ctx context.Context, req *b
 		if pending.returnTo == "" {
 			message += " Close this window and try again."
 		}
-		return callbackErrorResponse(sender, http.StatusBadGateway, message, pending.returnTo)
+		return callbackErrorResponse(withErrorSource(sender, backend.ErrorSourceDownstream), http.StatusBadGateway, message, pending.returnTo)
 	}
 	session := &oauthSession{}
 	session.updateAccessToken(tokens)

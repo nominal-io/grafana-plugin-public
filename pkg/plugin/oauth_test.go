@@ -194,6 +194,9 @@ func TestOAuthCallbackFailureLinksBackToReturnTo(t *testing.T) {
 			if strings.Contains(string(resp.Body), "Close this window") {
 				t.Fatalf("error page %q tells the user to close a window that is not a popup", resp.Body)
 			}
+			if query.Has("code") && resp.ErrorSource != backend.ErrorSourceDownstream {
+				t.Fatalf("a code exchange Nominal auth refused has error source %q, want downstream", resp.ErrorSource)
+			}
 		})
 	}
 

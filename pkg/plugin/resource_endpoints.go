@@ -98,7 +98,7 @@ func (h *NominalResourceHandler) handleChannelsSearch(ctx context.Context, req *
 	channelsResponse, err := d.datasourceService.SearchChannels(ctx, bearerToken, searchChannelsRequest)
 	if err != nil {
 		logErrorWithConjureFields("Channels search API call failed", err)
-		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Channels search failed", err))
+		return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Channels search failed", err))
 	}
 
 	channels := make([]channelSearchResult, 0, len(channelsResponse.Results))
@@ -140,7 +140,7 @@ func (h *NominalResourceHandler) handleAssetsVariable(ctx context.Context, req *
 	result, err := d.templateVariableCatalog.Assets(ctx, config, searchRequest)
 	if err != nil {
 		logErrorWithConjureFields("Failed to fetch assets", err)
-		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Failed to fetch assets", err))
+		return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Failed to fetch assets", err))
 	}
 
 	log.DefaultLogger.Debug("Assets variable request successful", "assetCount", len(result))
@@ -184,7 +184,7 @@ func (h *NominalResourceHandler) handleDatascopesVariable(ctx context.Context, r
 	result, err := d.templateVariableCatalog.Datascopes(ctx, config, searchRequest)
 	if err != nil {
 		logErrorWithConjureFields("Failed to fetch asset", err, "assetRid", searchRequest.AssetRid)
-		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Failed to fetch asset", err))
+		return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Failed to fetch asset", err))
 	}
 
 	log.DefaultLogger.Debug("Datascopes variable request successful", "datascopeCount", len(result))
@@ -230,10 +230,10 @@ func (h *NominalResourceHandler) handleChannelVariables(ctx context.Context, req
 		var catalogErr *templateVariableCatalogError
 		if errors.As(err, &catalogErr) && catalogErr.kind == templateVariableAssetFetchError {
 			logErrorWithConjureFields("Failed to fetch asset", err, "assetRid", searchRequest.AssetRid)
-			return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Failed to fetch asset", err))
+			return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Failed to fetch asset", err))
 		}
 		logErrorWithConjureFields("Channels search API call failed", err)
-		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Channels search failed", err))
+		return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Channels search failed", err))
 	}
 
 	log.DefaultLogger.Debug("Channel variables request successful", "channelCount", len(result))
@@ -281,7 +281,7 @@ func (h *NominalResourceHandler) handleEventLabels(ctx context.Context, req *bac
 	result, err := d.metadataService.SearchLabels(ctx, bearertoken.Token(config.Secrets.AuthToken), request)
 	if err != nil {
 		logErrorWithConjureFields("Failed to search event labels", err)
-		return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Failed to search event labels", err))
+		return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Failed to search event labels", err))
 	}
 	labels := make([]string, len(result.Labels))
 	for i, l := range result.Labels {
@@ -437,7 +437,7 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 			logErrorWithConjureFields("Tag search failed", err)
 		}
 		if failed == len(ids) || ctx.Err() != nil {
-			return jsonErrorResponse(sender, upstreamStatus(err), appendInstanceID("Tag search failed", err))
+			return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Tag search failed", err))
 		}
 	}
 	resp := tagSearchResponse{Values: values, TotalSources: len(ids), FailedSources: failed}

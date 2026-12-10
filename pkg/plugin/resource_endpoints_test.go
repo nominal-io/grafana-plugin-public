@@ -975,6 +975,8 @@ func TestHandleChannelVariables(t *testing.T) {
 	})
 }
 
+// Nominal's statuses pass through and count as downstream errors in Grafana. The plugin's own rejections, and calls
+// Nominal never answered, count as plugin errors.
 func TestVariableAndChannelRoutesPassOnUpstreamStatus(t *testing.T) {
 	assetRid := "ri.scout.main.asset.up123"
 	datasetRid := "ri.scout.main.data-source.ds1"
@@ -995,13 +997,15 @@ func TestVariableAndChannelRoutesPassOnUpstreamStatus(t *testing.T) {
 		channelsErr error // error from the channel search
 		wantStatus  int
 		wantMessage string
+		wantSource  backend.ErrorSource
 	}{
-		{"assets 401", "assets", []byte(`{}`), http.StatusUnauthorized, nil, http.StatusUnauthorized, "Failed to fetch assets"},
-		{"datascopes 404", "datascopes", assetBody, http.StatusNotFound, nil, http.StatusNotFound, "Failed to fetch asset"},
-		{"channelvariables asset 403", "channelvariables", assetBody, http.StatusForbidden, nil, http.StatusForbidden, "Failed to fetch asset"},
-		{"channelvariables search 401", "channelvariables", assetBody, 0, &apiError{Status: http.StatusUnauthorized}, http.StatusUnauthorized, "Channels search failed"},
-		{"channels 403", "channels", channelsBody, 0, &apiError{Status: http.StatusForbidden}, http.StatusForbidden, "Channels search failed"},
-		{"channels without an answer", "channels", channelsBody, 0, fmt.Errorf("connection reset"), http.StatusBadGateway, "Channels search failed"},
+		{"channels without RIDs", "channels", []byte(`{}`), 0, nil, http.StatusBadRequest, "No valid data source RIDs provided", ""},
+		{"assets 401", "assets", []byte(`{}`), http.StatusUnauthorized, nil, http.StatusUnauthorized, "Failed to fetch assets", backend.ErrorSourceDownstream},
+		{"datascopes 404", "datascopes", assetBody, http.StatusNotFound, nil, http.StatusNotFound, "Failed to fetch asset", backend.ErrorSourceDownstream},
+		{"channelvariables asset 403", "channelvariables", assetBody, http.StatusForbidden, nil, http.StatusForbidden, "Failed to fetch asset", backend.ErrorSourceDownstream},
+		{"channelvariables search 401", "channelvariables", assetBody, 0, &apiError{Status: http.StatusUnauthorized}, http.StatusUnauthorized, "Channels search failed", backend.ErrorSourceDownstream},
+		{"channels 403", "channels", channelsBody, 0, &apiError{Status: http.StatusForbidden}, http.StatusForbidden, "Channels search failed", backend.ErrorSourceDownstream},
+		{"channels without an answer", "channels", channelsBody, 0, fmt.Errorf("connection reset"), http.StatusBadGateway, "Channels search failed", backend.ErrorSourcePlugin},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1022,6 +1026,9 @@ func TestVariableAndChannelRoutesPassOnUpstreamStatus(t *testing.T) {
 			}
 			if !strings.Contains(string(resp.Body), tt.wantMessage) {
 				t.Fatalf("body = %s, want it to contain %q", string(resp.Body), tt.wantMessage)
+			}
+			if resp.ErrorSource != tt.wantSource {
+				t.Fatalf("error source = %q, want %q", resp.ErrorSource, tt.wantSource)
 			}
 		})
 	}
