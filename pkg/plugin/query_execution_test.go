@@ -1264,7 +1264,7 @@ func TestPanicInOneResultTransformAffectsOnlyItsQuery(t *testing.T) {
 			Model: NominalQueryModel{Channel: "chan-healthy", ChannelDataType: ChannelDataTypeString},
 		},
 	}
-	e := newTestQueryExecution(&Datasource{computeService: mock}, nil)
+	e := newTestQueryExecution(withCatalog(&Datasource{computeService: mock}), nil)
 
 	results := e.executePreparedBatches(context.Background(), prepared)
 
