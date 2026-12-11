@@ -39,7 +39,6 @@ func TestUnsupportedComputeResponseArmsReturnErrors(t *testing.T) {
 		"numericHistogram":          arm(computeapi.NewComputeNodeResponseFromNumericHistogram),
 		"enumHistogram":             arm(computeapi.NewComputeNodeResponseFromEnumHistogram),
 		"curveFit":                  arm(computeapi.NewComputeNodeResponseFromCurveFit),
-		"array":                     arm(computeapi.NewComputeNodeResponseFromArray),
 		"bucketedStruct":            arm(computeapi.NewComputeNodeResponseFromBucketedStruct),
 		"fullResolution":            arm(computeapi.NewComputeNodeResponseFromFullResolution),
 		"arrowBucketedMultivariate": arm(computeapi.NewComputeNodeResponseFromArrowBucketedMultivariate),

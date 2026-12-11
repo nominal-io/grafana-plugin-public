@@ -42,6 +42,9 @@ type NominalQueryModel struct {
 	// ArrayIndexSource is its text before interpolation, set when it holds a variable.
 	ArrayIndex       string `json:"arrayIndex,omitempty"`
 	ArrayIndexSource string `json:"arrayIndexSource,omitempty"`
+	// ArrayAllElements reads every element of an array channel instead of one index, as the last
+	// array in each time bucket.
+	ArrayAllElements bool `json:"arrayAllElements,omitempty"`
 	// TemplateSources holds each templated field's text before interpolation, so errors can name the
 	// variable and a channel whose name or source a variable picked has its type looked up.
 	TemplateSources templateSources `json:"templateSources"`
@@ -144,6 +147,11 @@ func (qm NominalQueryModel) isArray() bool {
 	return qm.ChannelDataType == ChannelDataTypeDoubleArray || qm.ChannelDataType == ChannelDataTypeStringArray
 }
 
+// wholeArray reports whether the query reads every element of an array channel.
+func (qm NominalQueryModel) wholeArray() bool {
+	return qm.isArray() && qm.ArrayAllElements
+}
+
 // seriesName names the query's series: the channel, followed by the field of a struct channel or
 // the index of an array channel.
 func (qm NominalQueryModel) seriesName() string {
@@ -160,7 +168,7 @@ func (qm NominalQueryModel) seriesName() string {
 // defaultIndexNotice says that an array channel query without an index reads element 0. The editor
 // sets the index, so this is a templated channel, an older saved query or an API caller.
 func (qm NominalQueryModel) defaultIndexNotice() string {
-	if !qm.isArray() || strings.TrimSpace(qm.ArrayIndex) != "" {
+	if !qm.isArray() || qm.wholeArray() || strings.TrimSpace(qm.ArrayIndex) != "" {
 		return ""
 	}
 	return fmt.Sprintf("Channel `%s` is an array channel; reading element 0. Set an index to read another.", qm.Channel)
@@ -558,7 +566,11 @@ func finishComputeQuery(p preparedQuery, savedType string) (preparedQuery, *back
 		}
 		qm.StructFieldPath = strings.TrimSpace(qm.StructFieldPath)
 	}
-	if qm.isArray() {
+	if qm.wholeArray() {
+		// Each bucket holds the last array, so there is nothing to aggregate. Split keys would add
+		// labels next to the index label the per-element fields are told apart by.
+		qm.Aggregations, qm.SplitByTags = nil, nil
+	} else if qm.isArray() {
 		if _, err := qm.arrayIndex(); err != nil {
 			response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, err.Error())
 			return preparedQuery{}, &response
@@ -570,8 +582,10 @@ func finishComputeQuery(p preparedQuery, savedType string) (preparedQuery, *back
 		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, fmt.Sprintf("Channel `%s` is %s in this source, but the query's filters were written for a log channel.", qm.Channel, qm.ChannelDataType))
 		return preparedQuery{}, &response
 	}
-	if prepErr := normalizeAggregations(&qm); prepErr != nil {
-		return preparedQuery{}, prepErr
+	if !qm.wholeArray() {
+		if prepErr := normalizeAggregations(&qm); prepErr != nil {
+			return preparedQuery{}, prepErr
+		}
 	}
 	if err := normalizeTagFilters(&qm); err != nil {
 		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, err.Error())

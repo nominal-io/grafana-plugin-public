@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { SelectableValue } from '@grafana/data';
-import { isCompleteComputeQuery, usedTagFilters, valueDataType, type NominalQuery } from '../../types';
+import {
+  isArrayChannelType,
+  isCompleteComputeQuery,
+  usedTagFilters,
+  valueDataType,
+  type NominalQuery,
+} from '../../types';
 import { getAggregationValue, NUMERIC_AGG_OPTIONS } from './queryBuilderOptions';
 import { changeAggregationsQuery } from './queryMutations';
 import type { AggregationState } from './queryBuilderTypes';
@@ -41,6 +47,7 @@ export function useAggregationRun({
   const channelDataTypeRef = useRef(channelDataType);
   channelDataTypeRef.current = channelDataType;
   const valueType = valueDataType({ channelDataType, structFieldType: query?.structFieldType });
+  const allElements = isArrayChannelType(channelDataType) && Boolean(query?.arrayAllElements);
 
   // The fields a debounced rerun follows, compared by value so a content-identical copy (Grafana
   // re-clones query targets) does not rerun. Rows without values and blank split keys do not count.
@@ -52,7 +59,7 @@ export function useAggregationRun({
     query?.logSearch ? [query.logSearch, query.logSearchMode] : null,
     query?.structFieldPath ? [query.structFieldPath, query.structFieldType] : null,
     // An empty index reads element 0.
-    query?.arrayIndex || '0',
+    query?.arrayAllElements ? 'all' : query?.arrayIndex || '0',
   ]);
   const lastDebouncedRunKeyRef = useRef(runKey);
 
@@ -100,6 +107,15 @@ export function useAggregationRun({
   );
 
   const aggregationState = useMemo<AggregationState>(() => {
+    if (allElements) {
+      return {
+        kind: 'array',
+        tooltip:
+          'All reads the last array in each time bucket, so each element shows its last value rather than a Mean, Min or Max. To aggregate an element, choose Index, or add one query per index.',
+        value: ['Last'],
+        options: NUMERIC_AGG_OPTIONS,
+      };
+    }
     if (valueType === 'string') {
       return {
         kind: 'string',
@@ -122,7 +138,7 @@ export function useAggregationRun({
       value: getAggregationValue(query?.aggregations),
       options: NUMERIC_AGG_OPTIONS,
     };
-  }, [query?.aggregations, valueType]);
+  }, [allElements, query?.aggregations, valueType]);
 
   return { aggregationState, changeAggregations };
 }

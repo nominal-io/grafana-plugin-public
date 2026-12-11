@@ -33,6 +33,9 @@ export interface NominalQuery extends DataQuery {
   structFieldType?: StructFieldType;
   // Array channels only. The element to read, counted from 0, or a variable. Absent means 0.
   arrayIndex?: string;
+  // Array channels only. Read every element, each as its own series, from the last array in each time bucket,
+  // instead of arrayIndex.
+  arrayAllElements?: boolean;
 
   // Bucket aggregations, or LTTB alone. Empty means MEAN. Numeric channels only.
   aggregations?: string[];
@@ -65,6 +68,9 @@ export const isCompleteComputeQuery = (q?: Partial<NominalQuery>) =>
     q?.channel?.trim() &&
       (isDatasetQuery(q) || ((q?.assetRid?.trim() || q?.runRid?.trim()) && q?.dataScopeName?.trim()))
   );
+
+/** The longest array an All query reads, as the backend checks it. */
+export const MAX_ARRAY_ELEMENTS = 256;
 
 export const isArrayChannelType = (channelDataType?: string) =>
   channelDataType === 'double_array' || channelDataType === 'string_array';

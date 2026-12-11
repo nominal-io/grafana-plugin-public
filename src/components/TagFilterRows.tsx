@@ -136,15 +136,19 @@ export function TagSection({
   filters,
   splitKeys,
   model,
+  canSplit = true,
 }: {
   filters: TagFilter[];
   splitKeys: string[];
   model: TagFilterModel;
+  /** False for a query that returns one series per array element, which has no Split by. */
+  canSplit?: boolean;
 }) {
   const styles = useStyles2(getStyles);
   const used = usedTagFilters(filters);
   // Log channels cannot split.
-  const split = model.isLog ? [] : splitKeys.filter((key) => key.trim());
+  const splits = canSplit && !model.isLog;
+  const split = splits ? splitKeys.filter((key) => key.trim()) : [];
   const [open, setOpen] = React.useState(used.length > 0 || split.length > 0);
   if (!open) {
     const summary = [
@@ -164,7 +168,7 @@ export function TagSection({
           {model.isLog ? 'Args' : 'Tags'}
         </InlineLabel>
         <span className={summary ? styles.summary : styles.hint}>
-          {summary || (model.isLog ? 'Filter by' : 'Filter by · Split by')}
+          {summary || (splits ? 'Filter by · Split by' : 'Filter by')}
         </span>
       </Stack>
     );
@@ -185,7 +189,7 @@ export function TagSection({
         </InlineLabel>
         <TagFilterRows filters={filters} model={model} />
       </Stack>
-      {!model.isLog && <SplitByTags keys={splitKeys} model={model} />}
+      {splits && <SplitByTags keys={splitKeys} model={model} />}
     </Stack>
   );
 }

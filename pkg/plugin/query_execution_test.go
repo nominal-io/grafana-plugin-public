@@ -44,9 +44,17 @@ func TestPartitionPreparedQueriesKeepsQueryModelPairs(t *testing.T) {
 			Model: NominalQueryModel{Channel: "state", ChannelDataType: "string"},
 			Kind:  preparedQueryBatchable,
 		},
+		{
+			Query: backend.DataQuery{RefID: "joints"},
+			Model: NominalQueryModel{Channel: "joints", ChannelDataType: ChannelDataTypeDoubleArray, ArrayAllElements: true},
+			Kind:  preparedQueryBatchable,
+		},
 	}
 
-	logBatch, otherBatch := partitionPreparedQueries(prepared)
+	logBatch, wholeArrays, otherBatch := partitionPreparedQueries(prepared)
+	if len(wholeArrays) != 1 || wholeArrays[0].Query.RefID != "joints" {
+		t.Fatalf("whole arrays = %+v, want the joints query alone", wholeArrays)
+	}
 
 	if len(logBatch.queries) != 1 || len(logBatch.models) != 1 {
 		t.Fatalf("expected one log query/model pair, got %d queries and %d models", len(logBatch.queries), len(logBatch.models))
@@ -550,18 +558,21 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 		dataset + "/events": api.SeriesDataType_LOG,
 		dataset + "/pose":   api.SeriesDataType_STRUCT,
 		dataset + "/tags":   api.SeriesDataType_STRING_ARRAY,
+		dataset + "/joints": api.SeriesDataType_DOUBLE_ARRAY,
 		dataset + "/clip":   api.SeriesDataType_VIDEO,
 		dataset + "/flaky":  api.SeriesDataType_STRING,
 		dataset + "/odd":    api.SeriesDataType_DOUBLE,
 	}
 	// The series kind compute accepts for each channel. It rejects any other kind, and every kind for
 	// a channel not listed. It reads pose only through a field and tags only through an element.
-	accepts := map[string]string{"state": "enum", "temp": "numeric", "events": "log", "pose": "numeric", "tags": "enum"}
-	readThrough := map[string]string{"pose": "extractFromStruct", "tags": "select1dArrayIndex"}
+	accepts := map[string]string{"state": "enum", "temp": "numeric", "events": "log", "pose": "numeric", "tags": "enum", "joints": "array"}
+	readThrough := map[string]string{"pose": "extractFromStruct", "tags": "select1dArrayIndex", "joints": "selectNumeric1dArray"}
 	query := func(channel, saved string) NominalQueryModel {
 		return NominalQueryModel{DatasetRid: dataset, Channel: channel, ChannelDataType: saved}
 	}
 	tagsElement := query("tags", "string")
+	allJoints := query("joints", "numeric")
+	allJoints.ArrayAllElements = true
 	tagsElement.ArrayIndex = "2"
 	poseField := query("pose", "numeric")
 	poseField.StructFieldPath = "meta.span.max"
@@ -634,6 +645,13 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 			wantNotices: map[string]string{"0": "Channel `tags` is an array channel; reading element 0. Set an index to read another."},
 			wantBatches: []int{1, 1},
 			wantLookups: [][]string{{dataset + "/tags"}},
+		},
+		{
+			// The retry reads the whole array over gRPC.
+			name:        "array channel read whole gets no element notice",
+			queries:     []NominalQueryModel{allJoints},
+			wantBatches: []int{1},
+			wantLookups: [][]string{{dataset + "/joints"}},
 		},
 		{
 			name:        "array channel with an index",
@@ -711,6 +729,7 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 			}}
 			metadata := &mockChannelMetadata{types: metadataTypes, failCalls: tt.failedLookups}
 			ds := withCatalog(&Datasource{computeService: compute, channelMetadata: metadata})
+			withComputeService(t, ds, &fakeComputeService{answer: answerArrays(2, arrayOutcome([]float64{1, 2}))})
 			queries := make([]backend.DataQuery, len(tt.queries))
 			for i, model := range tt.queries {
 				queries[i] = backend.DataQuery{RefID: strconv.Itoa(i), JSON: mustMarshal(model)}

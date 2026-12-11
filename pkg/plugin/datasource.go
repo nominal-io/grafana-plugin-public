@@ -107,7 +107,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 	userAgent := formatUserAgent(userAgentComponentsFromPluginContext(backend.PluginConfigFromContext(ctx)))
 	grpcConn, err := dialNominalGRPC(baseURL, userAgent)
 	if err != nil {
-		log.DefaultLogger.FromContext(ctx).Warn("SQL queries, datasets, runs and samples are unavailable for this data source", "error", err)
+		log.DefaultLogger.FromContext(ctx).Warn("SQL queries, datasets, runs, whole-array queries and samples are unavailable for this data source", "error", err)
 	}
 
 	ds := &Datasource{
@@ -126,6 +126,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		oauthSessions:       newSessionStore(),
 		defaultSQLWorkspace: newTTLCache[string](catalogCacheTTL),
 		runCache:            newTTLCache[*runItem](runCacheTTL),
+		arrayLengths:        newTTLCache[*int](arrayLengthTTL),
 		grpcConn:            grpcConn,
 		grpcErr:             err,
 	}
@@ -168,11 +169,13 @@ type Datasource struct {
 	sqlService     sqlv1.SqlServiceClient
 	datasetService datasetsv1.DatasetServiceClient
 	runService     runv1.RunServiceClient
-	// computeGRPC serves samples.
+	// computeGRPC serves whole-array queries and samples.
 	computeGRPC computev1.ComputeServiceClient
 	// runCache holds runs by RID, or by user and RID in OAuth mode. A run that does not exist is cached as nil.
 	runCache *ttlCache[*runItem]
-	grpcConn *grpc.ClientConn
+	// arrayLengths holds the latest length of array channels that whole-array queries read.
+	arrayLengths *ttlCache[*int]
+	grpcConn     *grpc.ClientConn
 	// grpcErr says why grpcConn is nil.
 	grpcErr error
 	// defaultSQLWorkspace caches the default workspace of the API key, or of each user in OAuth mode,

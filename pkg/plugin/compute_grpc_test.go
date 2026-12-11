@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	computev1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/compute/v1"
 	"github.com/palantir/pkg/uuid"
 	"google.golang.org/grpc"
@@ -91,6 +92,25 @@ func withComputeService(t *testing.T, ds *Datasource, service *fakeComputeServic
 	return ds
 }
 
+// answerArrays answers samples with an array of length elements, or with no value for a negative
+// length, and whole-array queries with result.
+func answerArrays(length int, result *computev1.ComputationOutcomeWithUnits) func(context.Context, *computev1.ExecutionInput) *computev1.ComputationOutcomeWithUnits {
+	return func(_ context.Context, in *computev1.ExecutionInput) *computev1.ComputationOutcomeWithUnits {
+		if in.GetComputation().GetSelection() == nil {
+			return result
+		}
+		if length < 0 {
+			return sampleOutcome(0, &computev1.ComputeValue{Kind: &computev1.ComputeValue_Array{Array: &computev1.ComputeValueArray{}}})
+		}
+		values := make([]*computev1.NullableComputeValue, length)
+		for i := range values {
+			values[i] = &computev1.NullableComputeValue{Kind: &computev1.NullableComputeValue_Value{Value: &computev1.ComputeValue{
+				Kind: &computev1.ComputeValue_Scalar{Scalar: &computev1.ScalarValue{Kind: &computev1.ScalarValue_Float64Value{Float64Value: 1}}}}}}
+		}
+		return sampleOutcome(1, &computev1.ComputeValue{Kind: &computev1.ComputeValue_Array{Array: &computev1.ComputeValueArray{Values: values}}})
+	}
+}
+
 func success(result *computev1.ComputationResult) *computev1.ComputationOutcomeWithUnits {
 	return &computev1.ComputationOutcomeWithUnits{Outcome: &computev1.ComputationOutcome{Kind: &computev1.ComputationOutcome_Success{Success: result}}}
 }
@@ -98,6 +118,16 @@ func success(result *computev1.ComputationResult) *computev1.ComputationOutcomeW
 func sampleOutcome(seconds int64, value *computev1.ComputeValue) *computev1.ComputationOutcomeWithUnits {
 	return success(&computev1.ComputationResult{Kind: &computev1.ComputationResult_ValueSample{ValueSample: &computev1.OptionalValueSampleResult{
 		Sample: &computev1.ValueSample{Timestamp: protoTimestamp(time.Unix(seconds, 0)), Value: value}}}})
+}
+
+// arrayOutcome answers a whole-array query like createMockArrayComputeResult.
+func arrayOutcome[T float64 | string](rows ...[]T) *computev1.ComputationOutcomeWithUnits {
+	binary, isEnum := createTestArrowArray(rows)
+	shape := computev1.ArrowResultShape_ARROW_RESULT_SHAPE_NUMERIC_ARRAY_BUCKETS
+	if isEnum {
+		shape = computev1.ArrowResultShape_ARROW_RESULT_SHAPE_CATEGORICAL_ARRAY_BUCKETS
+	}
+	return success(&computev1.ComputationResult{Kind: &computev1.ComputationResult_Arrow{Arrow: &computev1.ArrowResult{IpcStream: binary, Shape: shape}}})
 }
 
 func failureOutcome(code int32, errorType string) *computev1.ComputationOutcomeWithUnits {
@@ -113,6 +143,12 @@ func sameProto(t *testing.T, got proto.Message, want string) bool {
 		t.Fatalf("want: %v", err)
 	}
 	return proto.Equal(got, expected)
+}
+
+// wholeArrayQuery is a saved All query on joints in a dataset.
+func wholeArrayQuery(refID, dataType string) backend.DataQuery {
+	return backend.DataQuery{RefID: refID, TimeRange: backend.TimeRange{From: arrayBase, To: arrayBase.Add(time.Hour)}, MaxDataPoints: 100,
+		JSON: mustMarshal(NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "joints", ChannelDataType: dataType, ArrayAllElements: true})}
 }
 
 // gRPC compute requests name the source as the Conjure requests do: the data scope and, for a run,
@@ -185,6 +221,129 @@ func TestGRPCDatasetFilterTree(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A saved All query reads the last array of each bucket, one bucket per data point, under the
+// caller's credentials and request ID, and its frames come from the raw Arrow bytes.
+func TestWholeArrayQueryOverGRPC(t *testing.T) {
+	for _, tt := range []struct {
+		dataType, arm string
+		result        *computev1.ComputationOutcomeWithUnits
+		want          []any
+	}{
+		{ChannelDataTypeDoubleArray, "numeric", arrayOutcome([]float64{1, 2}), []any{1.0, 2.0}},
+		{ChannelDataTypeStringArray, "categorical", arrayOutcome([]string{"a", "b"}), []any{"a", "b"}},
+	} {
+		t.Run(tt.dataType, func(t *testing.T) {
+			tt.result.Units = &computev1.ComputationUnits{Kind: &computev1.ComputationUnits_Single{Single: &computev1.ComputedUnit{Kind: &computev1.ComputedUnit_Symbol{Symbol: "m"}}}}
+			service := &fakeComputeService{answer: answerArrays(2, tt.result)}
+			ds := withComputeService(t, withCatalog(&Datasource{settings: testDatasourceSettings()}), service)
+			// The index, aggregations and split keys an All query still holds play no part.
+			query := wholeArrayQuery("A", tt.dataType)
+			query.JSON = json.RawMessage(`{"datasetRid":"ri.catalog.main.dataset.1","channel":"joints","channelDataType":"` + tt.dataType +
+				`","arrayAllElements":true,"arrayIndex":"x","aggregations":["MAX"],"splitByTags":["vehicle"]}`)
+			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{query}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := resp.Responses["A"]
+			if a.Error != nil || len(a.Frames) != 1 || len(a.Frames[0].Fields) != 3 {
+				t.Fatalf("response = %+v, want one frame with time and two elements", a)
+			}
+			for i, f := range a.Frames[0].Fields[1:] {
+				if got := f.At(0); !equalValue(got, tt.want[i]) {
+					t.Errorf("%s = %v, want %v", f.Name, got, tt.want[i])
+				}
+			}
+			samples, arrays := service.inputs()
+			if len(samples) != 1 || len(arrays) != 1 {
+				t.Fatalf("samples = %d, whole-array inputs = %d; want one each", len(samples), len(arrays))
+			}
+			sel := `{"seriesSelection":{"name":{"literal":"joints"},"dataset":{"dataSource":{"literal":"ri.catalog.main.dataset.1"}}}}`
+			series := `{"array":{"` + tt.arm + `":{"tagSelection":{"input":` + sel + `,"keys":{"keys":{"literal":{}}}}}}}`
+			want := `{"seriesSummary":{"input":` + series + `,"outputFormat":"COMPUTE_OUTPUT_FORMAT_ARROW","summarization":{"bucketCount":{"bucketCount":100}}}}`
+			in := arrays[0]
+			if !sameProto(t, in.GetComputation(), want) {
+				t.Errorf("computation = %s\nwant %s", protojson.Format(in.GetComputation()), want)
+			}
+			if _, err := uuid.ParseUUID(in.GetRequestId()); err != nil || in.GetStart().GetSeconds() != arrayBase.Unix() || in.GetEnd().GetSeconds() != arrayBase.Add(time.Hour).Unix() {
+				t.Errorf("request id = %q, start = %v, end = %v; want a UUID and the query range", in.GetRequestId(), in.GetStart(), in.GetEnd())
+			}
+			if service.auth[0] != "Bearer test-key" {
+				t.Errorf("authorization = %q, want the API key", service.auth[0])
+			}
+		})
+	}
+}
+
+func equalValue(got, want any) bool {
+	if p, ok := got.(*float64); ok && p != nil {
+		return *p == want
+	}
+	if p, ok := got.(*string); ok && p != nil {
+		return *p == want
+	}
+	return got == want
+}
+
+// failArrays fails whole-array calls as failTimes does, and lets samples through.
+func failArrays(n int, err error) func(*computev1.ExecutionInput) error {
+	fail := failTimes(n, err)
+	return func(in *computev1.ExecutionInput) error {
+		if in.GetComputation().GetSelection() != nil {
+			return nil
+		}
+		return fail(in)
+	}
+}
+
+// Per-query failures map as Conjure ones do. Failed calls map through the gRPC status, and only a
+// call that got no answer is killed, since cancelling the call does not stop the query.
+func TestWholeArrayQueryErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		result     *computev1.ComputationOutcomeWithUnits
+		err        error
+		wantStatus backend.Status
+		wantError  string
+		wantCalls  int
+		wantKill   bool
+	}{
+		{"asset not found", failureOutcome(404, "Scout:AssetNotFound"), nil, backend.StatusNotFound, "Asset `` not found.", 1, false},
+		{"read quota", failureOutcome(429, "Compute:ReadQuotaExceeded"), nil, backend.StatusTooManyRequests, "Nominal's read quota for this account was used up.", 1, false},
+		{"throttled", nil, status.Error(codes.ResourceExhausted, "Too many concurrent queries"), backend.StatusTooManyRequests,
+			"Batch compute failed: Too many Nominal queries are running at once for this account.", 2, false},
+		{"busy", nil, status.Error(codes.Unavailable, "draining"), backend.Status(http.StatusServiceUnavailable), "Batch compute failed: Nominal is busy. Retry shortly.", 2, false},
+		{"signed out", nil, status.Error(codes.Unauthenticated, "token expired"), backend.StatusUnauthorized, "Batch compute failed: Unauthenticated token expired", 1, false},
+		{"forbidden", nil, status.Error(codes.PermissionDenied, "no access"), backend.StatusForbidden, "Batch compute failed: PermissionDenied no access", 1, false},
+		{"server timeout", nil, status.Error(codes.DeadlineExceeded, "too slow"), backend.StatusTimeout, "Compute query timed out after 60s. Narrow the time range.", 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := &fakeComputeService{answer: answerArrays(2, tt.result)}
+			if tt.err != nil {
+				service.fail = failArrays(0, tt.err)
+			}
+			conjure := &mockComputeService{}
+			ds := withComputeService(t, withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: conjure, kill: killCoalescer{interval: time.Millisecond}}), service)
+			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{wholeArrayQuery("A", ChannelDataTypeDoubleArray)}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := resp.Responses["A"]
+			if a.Error == nil || a.Status != tt.wantStatus || !strings.Contains(a.Error.Error(), tt.wantError) {
+				t.Errorf("response = %d %v, want %d containing %q", a.Status, a.Error, tt.wantStatus, tt.wantError)
+			}
+			if _, arrays := service.inputs(); len(arrays) != tt.wantCalls {
+				t.Errorf("whole-array calls = %d, want %d", len(arrays), tt.wantCalls)
+			}
+			assertKill(t, conjure, tt.wantKill, service.lastArrayRequestID)
+		})
+	}
+}
+
+func (f *fakeComputeService) lastArrayRequestID() string {
+	_, arrays := f.inputs()
+	return arrays[len(arrays)-1].GetRequestId()
 }
 
 // assertKill checks that exactly one kill of the request ID went out when wantKill, and none otherwise.
@@ -324,5 +483,115 @@ func TestChannelSampleUsesSignIn(t *testing.T) {
 		channelSampleRequest{Source: tagSearchSource{DatasetRid: "ri.catalog.main.dataset.1"}, Channel: "pose", ChannelDataType: "struct", From: 1, To: 2})})
 	if resp.Status != http.StatusOK || len(service.auth) != 1 || service.auth[0] != "Bearer alice-token" {
 		t.Errorf("status = %d, authorization = %q; want 200 with alice's token", resp.Status, service.auth)
+	}
+}
+
+// A result the plugin cannot read is the plugin's error, not Nominal's.
+func TestWholeArrayUnexpectedResult(t *testing.T) {
+	service := &fakeComputeService{answer: answerArrays(2, success(&computev1.ComputationResult{}))}
+	ds := withComputeService(t, withCatalog(&Datasource{settings: testDatasourceSettings()}), service)
+	resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{wholeArrayQuery("A", ChannelDataTypeDoubleArray)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := resp.Responses["A"]
+	if a.Status != backend.StatusInternal || a.ErrorSource != backend.ErrorSourcePlugin || a.Error == nil || !strings.Contains(a.Error.Error(), "unexpected compute result") {
+		t.Errorf("response = %d %q %v, want a plugin 500 naming the unexpected result", a.Status, a.ErrorSource, a.Error)
+	}
+}
+
+// A response past the size limit fails at once with the 400 the user can act on, and only its own
+// query fails.
+func TestWholeArrayResponseSizeLimit(t *testing.T) {
+	huge := success(&computev1.ComputationResult{Kind: &computev1.ComputationResult_Arrow{Arrow: &computev1.ArrowResult{
+		IpcStream: make([]byte, maxComputeResponseBytes), Shape: computev1.ArrowResultShape_ARROW_RESULT_SHAPE_NUMERIC_ARRAY_BUCKETS}}})
+	service := &fakeComputeService{answer: answerArrays(2, huge)}
+	conjure := &mockComputeService{}
+	conjure.batchComputeResponse.Results = []computeapi.ComputeWithUnitsResult{createMockArrowComputeResult([]float64{1})}
+	ds := withComputeService(t, withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: conjure, kill: killCoalescer{interval: time.Millisecond}}), service)
+	numeric := backend.DataQuery{RefID: "A", TimeRange: wholeArrayQuery("A", "").TimeRange,
+		JSON: mustMarshal(NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "temp", ChannelDataType: ChannelDataTypeNumeric})}
+	resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{numeric, wholeArrayQuery("B", ChannelDataTypeDoubleArray)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := resp.Responses["A"]; a.Error != nil || len(a.Frames) != 1 {
+		t.Errorf("A: error = %v, frames = %d; want one frame", a.Error, len(a.Frames))
+	}
+	want := "The response from Nominal was too large. Narrow the time range or lower Max data points."
+	if b := resp.Responses["B"]; b.Error == nil || b.Status != backend.StatusBadRequest || b.ErrorSource != backend.ErrorSourceDownstream || b.Error.Error() != want {
+		t.Errorf("B: %d %s %v, want a downstream 400 %q", b.Status, b.ErrorSource, b.Error, want)
+	}
+	if _, arrays := service.inputs(); len(arrays) != 1 {
+		t.Errorf("whole-array calls = %d, want 1 with no retry", len(arrays))
+	}
+	assertKill(t, conjure, false, nil)
+}
+
+// Cancelling the query ends the call, and the query is killed by its request ID.
+func TestWholeArrayCancelKills(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	service := &fakeComputeService{answer: func(callCtx context.Context, in *computev1.ExecutionInput) *computev1.ComputationOutcomeWithUnits {
+		if in.GetComputation().GetSelection() != nil {
+			return answerArrays(2, nil)(callCtx, in)
+		}
+		close(started)
+		<-callCtx.Done()
+		return nil
+	}}
+	conjure := &mockComputeService{}
+	ds := withComputeService(t, withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: conjure, kill: killCoalescer{interval: time.Millisecond}}), service)
+	go func() {
+		<-started
+		cancel()
+	}()
+	resp := newTestQueryExecution(ds, nil).Execute(ctx, []backend.DataQuery{wholeArrayQuery("A", ChannelDataTypeDoubleArray)})
+	if a := resp.Responses["A"]; a.Error == nil {
+		t.Errorf("response = %+v, want an error", a)
+	}
+	assertKill(t, conjure, true, service.lastArrayRequestID)
+}
+
+// With a base URL the gRPC client cannot use, an All query fails with the client's reason
+// before its length check, and nothing is sent.
+func TestWholeArraysUnusableBaseURL(t *testing.T) {
+	_, dialErr := dialNominalGRPC("http://nominal.internal/api", "")
+	if dialErr == nil {
+		t.Fatal("an http base URL off this machine must be unusable for gRPC")
+	}
+	conjure := &mockComputeService{}
+	ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: conjure, grpcErr: dialErr})
+	resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{wholeArrayQuery("A", ChannelDataTypeDoubleArray)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := resp.Responses["A"]; a.Status != backend.StatusBadRequest || a.Error == nil || !strings.Contains(a.Error.Error(), dialErr.Error()) {
+		t.Errorf("query = %d %v, want 400 containing %q", a.Status, a.Error, dialErr)
+	}
+	if conjure.batchComputeCalls != 0 || conjure.singleComputeCalls != 0 {
+		t.Errorf("Conjure calls = %d, want none", conjure.batchComputeCalls+conjure.singleComputeCalls)
+	}
+}
+
+// In sign-in mode an All query and its length check carry the signed-in user's token.
+func TestWholeArrayQueryUsesSignIn(t *testing.T) {
+	service := &fakeComputeService{answer: answerArrays(2, arrayOutcome([]float64{1}))}
+	ds := newOAuthTestDatasource("oauth-arrays", "https://unused.test", http.DefaultClient)
+	ds = withComputeService(t, withCatalog(ds), service)
+	ctx := oauthTestContext("alice")
+	ds.oauthSessions.putSession(oauthUser(ctx), &oauthSession{accessToken: "alice-token", expiry: time.Now().Add(time.Hour)})
+	resp, err := ds.QueryData(ctx, &backend.QueryDataRequest{
+		PluginContext: backend.PluginContext{DataSourceInstanceSettings: &ds.settings},
+		Queries:       []backend.DataQuery{wholeArrayQuery("A", ChannelDataTypeDoubleArray)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := resp.Responses["A"]; a.Error != nil {
+		t.Fatal(a.Error)
+	}
+	if len(service.auth) != 2 || service.auth[0] != "Bearer alice-token" || service.auth[1] != "Bearer alice-token" {
+		t.Errorf("authorization = %q, want alice's token on the length check and the query", service.auth)
 	}
 }

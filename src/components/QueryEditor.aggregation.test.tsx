@@ -524,6 +524,36 @@ describe('Array index', () => {
     expect(onRunQuery).toHaveBeenCalledTimes(1);
   });
 
+  it('All hides the index, Split by and the aggregations, and reruns the query', async () => {
+    jest.useFakeTimers();
+    const onChange = jest.fn();
+    const onRunQuery = jest.fn();
+    const query = makeQuery({ channel: 'joints', channelDataType: 'double_array', aggregations: ['MAX'] });
+    const { rerender } = render(
+      <QueryEditor query={query} onChange={onChange} onRunQuery={onRunQuery} datasource={mockDatasource} />
+    );
+    await settleInitialEffects();
+    expect(screen.getByText('Filter by · Split by')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('radio', { name: 'All' }));
+    const all = onChange.mock.lastCall[0];
+    expect(all).toEqual({
+      ...makeQuery({ channel: 'joints', channelDataType: 'double_array' }),
+      arrayAllElements: true,
+    });
+
+    rerender(<QueryEditor query={all} onChange={onChange} onRunQuery={onRunQuery} datasource={mockDatasource} />);
+    expect(indexInput()).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue('Last')).toBeInTheDocument();
+    expect(screen.getByText('Filter by')).toBeInTheDocument();
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      jest.advanceTimersByTime(AGGREGATION_RUN_DELAY_MS);
+      await Promise.resolve();
+    });
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
+  });
+
   it('does not rerun when an empty index becomes 0, since both read element 0', async () => {
     jest.useFakeTimers();
     const onRunQuery = jest.fn();
@@ -785,16 +815,44 @@ describe('Channel sample', () => {
     { length: 5, index: '7', text: 'Latest value has 5 elements (indices 0 to 4).', past: 'Index 7 is past the end.' },
     { length: 0, index: '', text: 'Latest value has no elements.', past: 'Index 0 is past the end.' },
     { length: 1, index: '$i', text: 'Latest value has 1 element (indices 0 to 0).', past: undefined },
-  ])('shows the length $length of an array for index "$index", and closes', async ({ length, index, text, past }) => {
-    fetchMock.mockReturnValue(of({ data: { time: 1, length } }));
-    render(<Editor initial={makeQuery({ channel: 'joints', channelDataType: 'double_array', arrayIndex: index })} />);
-    await settleInitialEffects();
-    fireEvent.click(screen.getByRole('button', { name: 'Show length' }));
-    expect(fetchMock.mock.calls[0][0].data).toMatchObject({ channel: 'joints', channelDataType: 'double_array' });
-    expect(screen.getByText(text)).toBeInTheDocument();
-    expect(screen.queryByText(/is past the end/)?.textContent).toBe(past);
+    { length: 0, all: true, text: 'Latest value has no elements.', past: undefined },
+    {
+      length: 300,
+      all: true,
+      text: 'Latest value has 300 elements (indices 0 to 299).',
+      past: undefined,
+      cut: 'Too long for All mode, which reads up to 256 elements.',
+    },
+    {
+      length: 300,
+      index: '2',
+      text: 'Latest value has 300 elements (indices 0 to 299).',
+      past: undefined,
+      cut: 'Too long for All mode, which reads up to 256 elements.',
+    },
+  ])(
+    'shows the length $length of an array for index "$index", and closes',
+    async ({ length, index, all, text, past, cut }) => {
+      fetchMock.mockReturnValue(of({ data: { time: 1, length } }));
+      render(
+        <Editor
+          initial={makeQuery({
+            channel: 'joints',
+            channelDataType: 'double_array',
+            arrayIndex: index,
+            arrayAllElements: all,
+          })}
+        />
+      );
+      await settleInitialEffects();
+      fireEvent.click(screen.getByRole('button', { name: 'Show length' }));
+      expect(fetchMock.mock.calls[0][0].data).toMatchObject({ channel: 'joints', channelDataType: 'double_array' });
+      expect(screen.getByText(text)).toBeInTheDocument();
+      expect(screen.queryByText(/is past the end/)?.textContent).toBe(past);
+      expect(screen.queryByText(/Too long for All mode/)?.textContent).toBe(cut);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Close sample' }));
-    expect(screen.queryByText(text)).not.toBeInTheDocument();
-  });
+      fireEvent.click(screen.getByRole('button', { name: 'Close sample' }));
+      expect(screen.queryByText(text)).not.toBeInTheDocument();
+    }
+  );
 });
