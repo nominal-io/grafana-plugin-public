@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,8 @@ import (
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
+	"github.com/nominal-io/nominal-api-go/timeseries/channelmetadata"
+	channelmetadataapi "github.com/nominal-io/nominal-api-go/timeseries/channelmetadata/api"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/rid"
 	"golang.org/x/sync/singleflight"
@@ -34,17 +37,15 @@ const catalogCacheTTL = 5 * time.Minute
 const failedLookupCacheTTL = 30 * time.Second
 
 // A cache-miss load runs detached from its caller, so this is the only bound on
-// that work. For a metadata lookup it covers the asset fetch plus the channel
-// search.
+// that work. For a channel type lookup it covers the asset fetch plus the channel
+// metadata call.
 const detachedLookupTimeout = 30 * time.Second
 
 const maxChannelVariables = 5000
 
-// channelMetadataCacheEntry holds a cached channel metadata inference result.
-type channelMetadataCacheEntry struct {
-	channelDataType string // a getChannelDataType value
-	unit            string // raw Nominal canonical unit symbol; "" if Unit was nil or missing
-}
+// channelTypeWait bounds how long queries wait for channel types. Past it they run with their saved
+// type, and the lookup goes on to fill the cache for the next refresh.
+const channelTypeWait = 3 * time.Second
 
 // ttlCacheEntry is a cached load result, either a value or an error.
 type ttlCacheEntry[V any] struct {
@@ -159,20 +160,24 @@ func recoverLoad[V any](ctx context.Context, load func(context.Context) (V, erro
 type NominalCatalog struct {
 	resourceHTTPClient *http.Client
 	datasourceService  datasourceservice.DataSourceServiceClient
+	channelMetadata    channelmetadata.ChannelMetadataServiceClient
 
-	assetCache           *ttlCache[*SingleAssetResponse]
-	assetBatches         singleflight.Group
-	channelMetadataCache *ttlCache[channelMetadataCacheEntry]
+	assetCache   *ttlCache[*SingleAssetResponse]
+	assetBatches singleflight.Group
+	// channelTypes holds getChannelDataType values by channelKey, "" for a channel not found.
+	channelTypes       *ttlCache[string]
+	channelTypeBatches singleflight.Group
 }
 
-func newNominalCatalog(resourceHTTPClient *http.Client, datasourceService datasourceservice.DataSourceServiceClient) *NominalCatalog {
-	channelMetadataCache := newTTLCache[channelMetadataCacheEntry](catalogCacheTTL)
-	channelMetadataCache.failureTTL = failedLookupCacheTTL
+func newNominalCatalog(resourceHTTPClient *http.Client, datasourceService datasourceservice.DataSourceServiceClient, channelMetadata channelmetadata.ChannelMetadataServiceClient) *NominalCatalog {
+	channelTypes := newTTLCache[string](catalogCacheTTL)
+	channelTypes.failureTTL = failedLookupCacheTTL
 	return &NominalCatalog{
-		resourceHTTPClient:   resourceHTTPClient,
-		datasourceService:    datasourceService,
-		assetCache:           newTTLCache[*SingleAssetResponse](catalogCacheTTL),
-		channelMetadataCache: channelMetadataCache,
+		resourceHTTPClient: resourceHTTPClient,
+		datasourceService:  datasourceService,
+		channelMetadata:    channelMetadata,
+		assetCache:         newTTLCache[*SingleAssetResponse](catalogCacheTTL),
+		channelTypes:       channelTypes,
 	}
 }
 
@@ -472,44 +477,131 @@ func (c *NominalCatalog) FetchAssetsForVariable(ctx context.Context, config *mod
 	return allResults, nil
 }
 
-// InferChannelMetadata verifies (or backfills) channel metadata — both data type
-// and unit symbol — against the actual ChannelMetadata returned by SearchChannels.
-func (c *NominalCatalog) InferChannelMetadata(ctx context.Context, config *models.PluginSettings, qm *NominalQueryModel) {
-	if qm == nil || c.datasourceService == nil || strings.TrimSpace(qm.Channel) == "" {
-		return
-	}
-
-	sourceRid, dataScopeName := qm.AssetRid, qm.DataScopeName
-	if qm.DatasetRid != "" {
-		sourceRid, dataScopeName = qm.DatasetRid, ""
-	} else if strings.TrimSpace(sourceRid) == "" || strings.TrimSpace(dataScopeName) == "" {
-		return
-	}
-	channel := qm.Channel
-	cacheKey := channelMetadataCacheKey(sourceRid, dataScopeName, channel)
-	lookup := func(lookupCtx context.Context) (channelMetadataCacheEntry, error) {
-		dataSourceRids, err := c.sourceDataSourceRids(lookupCtx, config, sourceRid, dataScopeName)
-		if err != nil {
-			log.DefaultLogger.Warn("Failed to fetch asset for channel metadata inference", "sourceRid", sourceRid, "error", err)
-			return channelMetadataCacheEntry{}, err
-		}
-		if len(dataSourceRids) == 0 {
-			return channelMetadataCacheEntry{}, errChannelMetadataUnavailable
-		}
-		return c.searchChannelMetadata(lookupCtx, config, sourceRid, dataSourceRids, channel)
-	}
-
-	entry, err := c.channelMetadataCache.get(ctx, oauthCacheKey(ctx, config.UsesOAuth(), config.Secrets.AuthToken, cacheKey), lookup)
-	if err != nil {
-		// Metadata enrichment is best-effort.
-		return
-	}
-	applyChannelMetadata(qm, entry)
+// channelKey names a channel in a dataset, or in a data scope of an asset.
+type channelKey struct {
+	source  string // a dataset or asset RID
+	scope   string // the asset's data scope; empty for a dataset
+	channel string
 }
 
-// errChannelMetadataUnavailable marks an exit before any channel search ran. It
-// is an error so it is cached only briefly: a stale asset can hide a scope.
+// ChannelTypes returns the getChannelDataType value of each channel it finds. Uncached channels share
+// one asset lookup and one channel metadata call. A channel is left out when it was not found, its
+// lookup failed, or the lookup took longer than channelTypeWait. With recheckFailures, a channel
+// whose last lookup failed is looked up again instead of waiting out the cached failure.
+func (c *NominalCatalog) ChannelTypes(ctx context.Context, config *models.PluginSettings, channels []channelKey, recheckFailures bool) map[channelKey]string {
+	cacheKey := func(k channelKey) string {
+		return oauthCacheKey(ctx, config.UsesOAuth(), config.Secrets.AuthToken, fmt.Sprintf("%q|%q|%q", k.source, k.scope, k.channel))
+	}
+	types := make(map[channelKey]string)
+	var missing []channelKey
+	var missingKeys []string
+	for _, k := range channels {
+		if entry, hit := c.channelTypes.lookup(cacheKey(k)); hit && (!recheckFailures || entry.err == nil) {
+			if entry.value != "" {
+				types[k] = entry.value
+			}
+		} else if !slices.Contains(missing, k) {
+			missing = append(missing, k)
+			missingKeys = append(missingKeys, cacheKey(k))
+		}
+	}
+	if len(missing) == 0 || c.channelMetadata == nil {
+		return types
+	}
+	// Callers asking for the same channels share one lookup.
+	slices.Sort(missingKeys)
+	waitCtx, cancel := context.WithTimeout(ctx, channelTypeWait)
+	defer cancel()
+	fetched, err := detachedFlight(waitCtx, &c.channelTypeBatches, strings.Join(missingKeys, "\x00"), func(loadCtx context.Context) (map[channelKey]string, error) {
+		fetched, err := c.fetchChannelTypes(loadCtx, config, missing)
+		if err != nil {
+			log.DefaultLogger.Warn("Channel type lookup failed; queries use their saved type", "channels", len(missing), "error", err)
+		}
+		for _, k := range missing {
+			if t, ok := fetched[k]; ok {
+				c.channelTypes.store(cacheKey(k), t, nil)
+			} else {
+				// A failed lookup, or an asset or data scope that is not found and may be stale, is tried again soon.
+				c.channelTypes.store(cacheKey(k), "", cmp.Or(err, errChannelMetadataUnavailable))
+			}
+		}
+		return fetched, nil
+	})
+	if err != nil {
+		// The caller stopped waiting: the wait cap passed or the request ended.
+		log.DefaultLogger.Debug("Channel types not ready; queries use their saved type", "channels", len(missing), "error", err)
+	}
+	for k, t := range fetched {
+		if t != "" {
+			types[k] = t
+		}
+	}
+	return types
+}
+
+// errChannelMetadataUnavailable marks a channel whose asset or data scope was not found.
 var errChannelMetadataUnavailable = errors.New("channel metadata unavailable")
+
+// fetchChannelTypes looks up channel types with one asset lookup, for the assets not cached, and one
+// channel metadata call. A channel that its data sources do not have gets "". A channel whose asset
+// or data scope is not found is left out. When the asset lookup fails, the channels of datasets are
+// still looked up, and the error is returned with their types.
+func (c *NominalCatalog) fetchChannelTypes(ctx context.Context, config *models.PluginSettings, channels []channelKey) (map[channelKey]string, error) {
+	var assetRids []string
+	for _, k := range channels {
+		if !ridHasType(k.source, "dataset") && !slices.Contains(assetRids, k.source) {
+			assetRids = append(assetRids, k.source)
+		}
+	}
+	var assetErr error
+	if len(assetRids) > 0 {
+		// This fills the asset cache, which sourceDataSourceRids reads below.
+		_, assetErr = c.FetchAssetsByRid(ctx, config, assetRids)
+	}
+	sources := make(map[channelKey][]rids.DataSourceRid, len(channels))
+	var requests []channelmetadataapi.GetChannelMetadataRequest
+	for _, k := range channels {
+		if assetErr != nil && !ridHasType(k.source, "dataset") {
+			continue
+		}
+		dataSources, err := c.sourceDataSourceRids(ctx, config, k.source, k.scope)
+		if err != nil {
+			return nil, err
+		}
+		if len(dataSources) == 0 {
+			continue
+		}
+		sources[k] = dataSources
+		for _, dataSource := range dataSources {
+			requests = append(requests, channelmetadataapi.GetChannelMetadataRequest{ChannelIdentifier: channelmetadataapi.ChannelIdentifier{
+				ChannelName: api.Channel(k.channel), DataSourceRid: dataSource,
+			}})
+		}
+	}
+	types := make(map[channelKey]string, len(sources))
+	if len(requests) == 0 {
+		return types, assetErr
+	}
+	resp, err := c.channelMetadata.BatchGetChannelMetadata(ctx, bearertoken.Token(config.Secrets.AuthToken),
+		channelmetadataapi.BatchGetChannelMetadataRequest{Requests: requests})
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[channelmetadataapi.ChannelIdentifier]string, len(resp.Responses))
+	for _, metadata := range resp.Responses {
+		found[metadata.ChannelIdentifier] = getChannelDataType(metadata.DataType)
+	}
+	for k, dataSources := range sources {
+		types[k] = ""
+		for _, dataSource := range dataSources {
+			if t := found[channelmetadataapi.ChannelIdentifier{ChannelName: api.Channel(k.channel), DataSourceRid: dataSource}]; t != "" {
+				types[k] = t
+				break
+			}
+		}
+	}
+	return types, assetErr
+}
 
 // sourceDataSourceRids returns the data sources behind a source: the dataset
 // itself for a dataset RID, otherwise the data sources behind the asset's data
@@ -526,35 +618,6 @@ func (c *NominalCatalog) sourceDataSourceRids(ctx context.Context, config *model
 		return nil, nil
 	}
 	return c.DataSourceRidsForScope(asset, dataScopeName), nil
-}
-
-// searchChannelMetadata performs an uncached exact-match search. A completed
-// search that matches nothing returns an empty entry, which is cached so the
-// search is not repeated. Every other exit returns an error, which is cached only
-// briefly. sourceRid names the asset or dataset in log fields.
-func (c *NominalCatalog) searchChannelMetadata(ctx context.Context, config *models.PluginSettings, sourceRid string, dataSourceRids []rids.DataSourceRid, channel string) (channelMetadataCacheEntry, error) {
-	bearerToken := bearertoken.Token(config.Secrets.AuthToken)
-	searchRequest := datasourceapi.SearchChannelsRequest{
-		// The API filters on ExactMatch (case-insensitive contains) but orders by
-		// similarity to FuzzySearchText. Without it the wanted row can page out.
-		FuzzySearchText: fuzzySearchTextFor(channel),
-		ExactMatch:      []string{channel},
-		DataSources:     dataSourceRids,
-	}
-	channelsResponse, err := c.datasourceService.SearchChannels(ctx, bearerToken, searchRequest)
-	if err != nil {
-		log.DefaultLogger.Warn("Failed to search channels for channel metadata inference", "sourceRid", sourceRid, "error", err)
-		return channelMetadataCacheEntry{}, err
-	}
-
-	if entry, ok := channelMetadataEntryForExactMatch(channelsResponse.Results, channel); ok {
-		return entry, nil
-	}
-
-	// Absent, paged out, or present without a data type or unit.
-	log.DefaultLogger.Debug("No usable channel metadata for inference",
-		"sourceRid", sourceRid, "channel", channel, "results", len(channelsResponse.Results))
-	return channelMetadataCacheEntry{}, nil
 }
 
 func (c *NominalCatalog) SearchChannelsForVariables(ctx context.Context, bearerToken bearertoken.Token, dataSourceRids []rids.DataSourceRid, searchText string) ([]datasourceapi.ChannelMetadata, error) {
@@ -616,31 +679,6 @@ func fuzzySearchTextFor(channel string) string {
 	return ""
 }
 
-func channelMetadataEntryForExactMatch(channels []datasourceapi.ChannelMetadata, channelName string) (channelMetadataCacheEntry, bool) {
-	// Nominal enforces unique DataScopeName per asset (CreateAssetDataScope conjure
-	// doc + DuplicateDataScopeNames error), so SearchChannels-exact-match returns
-	// at most one case-exact result. Pick the first match with usable metadata.
-	for _, channel := range channels {
-		if string(channel.Name) != channelName {
-			continue
-		}
-		entry := channelMetadataCacheEntry{
-			channelDataType: getChannelDataType(channel), // "" if ChannelMetadata.DataType is nil
-			unit:            getChannelUnit(channel),     // "" if Unit is nil
-		}
-		if entry.channelDataType == "" && entry.unit == "" {
-			continue
-		}
-		return entry, true
-	}
-	return channelMetadataCacheEntry{}, false
-}
-
-// Quoted components prevent separator collisions in cache keys.
-func channelMetadataCacheKey(sourceRid, dataScopeName, channel string) string {
-	return fmt.Sprintf("%q|%q|%q", sourceRid, dataScopeName, channel)
-}
-
 // getChannelMetadataDescription extracts description from channel metadata
 func getChannelMetadataDescription(channel datasourceapi.ChannelMetadata) string {
 	if channel.Description != nil {
@@ -649,24 +687,15 @@ func getChannelMetadataDescription(channel datasourceapi.ChannelMetadata) string
 	return fmt.Sprintf("Channel: %s", string(channel.Name))
 }
 
-// getChannelUnit extracts the raw UCUM symbol from channel metadata.
-// Returns "" if Unit is nil — treated as "no unit" downstream.
-func getChannelUnit(channel datasourceapi.ChannelMetadata) string {
-	if channel.Unit == nil {
-		return ""
-	}
-	return strings.TrimSpace(channel.Unit.Symbol)
-}
-
 // getChannelDataType normalizes the API's SeriesDataType to "numeric", "string" or "log".
 // Any other type, including one added to the API later, comes back as its lowercased name,
 // which supportedChannelDataType rejects. Returns "" when the channel has no type, and an
 // untyped channel is queried as numeric.
-func getChannelDataType(channel datasourceapi.ChannelMetadata) string {
-	if channel.DataType == nil {
+func getChannelDataType(dataType *api.SeriesDataType) string {
+	if dataType == nil {
 		return ""
 	}
-	switch channel.DataType.Value() {
+	switch dataType.Value() {
 	case api.SeriesDataType_DOUBLE, api.SeriesDataType_INT, api.SeriesDataType_UINT:
 		return ChannelDataTypeNumeric
 	case api.SeriesDataType_STRING:
@@ -674,7 +703,7 @@ func getChannelDataType(channel datasourceapi.ChannelMetadata) string {
 	case api.SeriesDataType_LOG:
 		return ChannelDataTypeLog
 	default:
-		return strings.ToLower(channel.DataType.String())
+		return strings.ToLower(dataType.String())
 	}
 }
 

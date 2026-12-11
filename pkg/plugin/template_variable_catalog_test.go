@@ -34,7 +34,7 @@ func TestTemplateVariableCatalogAssetsFiltersAndShapesMetricFindValues(t *testin
 	server := newTestAssetServer(t, nil, searchResults)
 	defer server.Close()
 
-	nominalCatalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	nominalCatalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 	templateCatalog := newTemplateVariableCatalog(nominalCatalog)
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
@@ -71,7 +71,7 @@ func TestTemplateVariableCatalogDatascopesFiltersAndHandlesUnresolvedVariables(t
 	}, nil)
 	defer server.Close()
 
-	nominalCatalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	nominalCatalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 	templateCatalog := newTemplateVariableCatalog(nominalCatalog)
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
@@ -123,7 +123,7 @@ func TestTemplateVariableCatalogChannelVariablesDedupesAndHandlesUnresolvedVaria
 			},
 		},
 	}
-	nominalCatalog := newNominalCatalog(server.Client(), mockDS)
+	nominalCatalog := newNominalCatalog(server.Client(), mockDS, nil)
 	templateCatalog := newTemplateVariableCatalog(nominalCatalog)
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
@@ -165,7 +165,7 @@ func TestTemplateVariableCatalogDatasetRidReadsNoAsset(t *testing.T) {
 			Results: []datasourceapi.ChannelMetadata{{Name: api.Channel("rpm")}},
 		},
 	}
-	templateCatalog := newTemplateVariableCatalog(newNominalCatalog(server.Client(), mockDS))
+	templateCatalog := newTemplateVariableCatalog(newNominalCatalog(server.Client(), mockDS, nil))
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
 		Secrets: &models.SecretPluginSettings{AuthToken: "test-key"},

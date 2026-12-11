@@ -84,7 +84,7 @@ func executeTestSQLQuery(t *testing.T, ctx context.Context, e *NominalQueryExecu
 	t.Helper()
 	// The range ends inside a millisecond, so a test can see whether a format moves the end.
 	timeRange := backend.TimeRange{To: time.Date(2026, 10, 12, 10, 0, 0, 123_000_000, time.UTC)}
-	prepared, response := e.prepareQuery(context.Background(), backend.DataQuery{RefID: "A", TimeRange: timeRange, JSON: []byte(queryJSON)})
+	prepared, response := prepareOne(e, backend.DataQuery{RefID: "A", TimeRange: timeRange, JSON: []byte(queryJSON)})
 	if response != nil {
 		t.Fatalf("prepareQuery() error = %v", response.Error)
 	}
@@ -104,7 +104,7 @@ func TestPrepareQuerySQL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := backend.DataQuery{RefID: "A", Interval: time.Minute, JSON: []byte(tc.json)}
-			prepared, response := e.prepareQuery(context.Background(), q)
+			prepared, response := prepareOne(e, q)
 			if response != nil {
 				t.Fatalf("prepareQuery() error = %v", response.Error)
 			}
@@ -116,7 +116,7 @@ func TestPrepareQuerySQL(t *testing.T) {
 			}
 		})
 	}
-	_, response := e.prepareQuery(context.Background(), backend.DataQuery{JSON: []byte(`{"queryType":"sql","rawSql":" "}`)})
+	_, response := prepareOne(e, backend.DataQuery{JSON: []byte(`{"queryType":"sql","rawSql":" "}`)})
 	if response == nil || response.Error.Error() != "SQL query is empty" {
 		t.Errorf("prepareQuery(blank SQL) = %v, want %q", response, "SQL query is empty")
 	}

@@ -2,12 +2,15 @@ package plugin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +30,8 @@ import (
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
 	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
+	"github.com/nominal-io/nominal-api-go/timeseries/channelmetadata"
+	channelmetadataapi "github.com/nominal-io/nominal-api-go/timeseries/channelmetadata/api"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/safelong"
 	"github.com/palantir/pkg/uuid"
@@ -111,6 +116,53 @@ func (m *mockDatasourceService) SearchChannels(ctx context.Context, authHeader b
 		return m.searchChannelsFunc(ctx, authHeader, queryArg)
 	}
 	return m.searchChannelsResponse, m.searchChannelsError
+}
+
+// mockChannelMetadata answers BatchGetChannelMetadata with the type of each requested channel it
+// knows, keyed by "<data source RID>/<channel>", and leaves the others out as the API does.
+type mockChannelMetadata struct {
+	channelmetadata.ChannelMetadataServiceClient
+	types map[string]api.SeriesDataType_Value
+	err   error
+	// failCalls is how many of the first calls fail.
+	failCalls int
+	// wait, when set, runs before each call returns.
+	wait func(ctx context.Context)
+
+	mu       sync.Mutex
+	requests [][]string // the channels each call asked for
+}
+
+func (m *mockChannelMetadata) BatchGetChannelMetadata(ctx context.Context, _ bearertoken.Token, req channelmetadataapi.BatchGetChannelMetadataRequest) (channelmetadataapi.BatchGetChannelMetadataResponse, error) {
+	var asked []string
+	var resp channelmetadataapi.BatchGetChannelMetadataResponse
+	for _, r := range req.Requests {
+		id := r.ChannelIdentifier
+		key := id.DataSourceRid.String() + "/" + string(id.ChannelName)
+		asked = append(asked, key)
+		if t, ok := m.types[key]; ok {
+			dataType := api.New_SeriesDataType(t)
+			resp.Responses = append(resp.Responses, channelmetadataapi.ChannelMetadata{ChannelIdentifier: id, DataType: &dataType})
+		}
+	}
+	m.mu.Lock()
+	m.requests = append(m.requests, asked)
+	failing := len(m.requests) <= m.failCalls
+	m.mu.Unlock()
+	if m.wait != nil {
+		m.wait(ctx)
+	}
+	if m.err != nil || failing {
+		return channelmetadataapi.BatchGetChannelMetadataResponse{}, cmp.Or(m.err, errors.New("unavailable"))
+	}
+	return resp, nil
+}
+
+// calls returns the channels each call asked for.
+func (m *mockChannelMetadata) calls() [][]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.requests)
 }
 
 func (m *mockDatasourceService) searchChannelsCallCount() int {
@@ -274,7 +326,7 @@ func newTestDatasource(baseURL string, authSvc authapi.AuthenticationServiceV2Cl
 
 // withCatalog wires a test Datasource to a catalog the way NewDatasource does.
 func withCatalog(ds *Datasource) *Datasource {
-	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService)
+	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService, ds.channelMetadata)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
 	return ds
 }
@@ -984,4 +1036,13 @@ func countErrorLogs(t *testing.T) *errorCountingLogger {
 	sdklog.DefaultLogger = logger
 	t.Cleanup(func() { sdklog.DefaultLogger = previous })
 	return logger
+}
+
+// prepareOne prepares a single query the way Execute does.
+func prepareOne(e *NominalQueryExecution, q backend.DataQuery) (preparedQuery, *backend.DataResponse) {
+	prepared, failed := e.prepareQueries(context.Background(), []backend.DataQuery{q})
+	if response, ok := failed[q.RefID]; ok {
+		return preparedQuery{}, &response
+	}
+	return prepared[0], nil
 }

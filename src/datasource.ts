@@ -123,8 +123,15 @@ interface PageQuery extends NominalQuery {
   skipAdHocArgs?: string[];
   // The dashboard's ad hoc filters, kept apart so a log query can leave out one whose arg no line has.
   adHocFilters?: TagFilter[];
-  // The RID text before interpolation, so backend errors can name the variable.
-  templateSources?: { assetRid?: string; datasetRid?: string; runRid?: string };
+  // The text of templated fields before interpolation, so backend errors can name the variable and the backend
+  // looks up the type of a channel that a variable picked or that sits in a source a variable picked.
+  templateSources?: {
+    assetRid?: string;
+    datasetRid?: string;
+    runRid?: string;
+    channel?: string;
+    dataScopeName?: string;
+  };
 }
 
 const sessions = new Map<string, ScrollSession>();
@@ -750,7 +757,11 @@ export class DataSource
   ): NominalQuery[] {
     return queries.map((query) => {
       const applied = this.applyTemplateVariables(query, scopedVars, filters);
-      const { adHocFilters = [], ...rest } = applied;
+      const { adHocFilters = [], ...interpolated } = applied;
+      // The copy holds the values a variable picked, where the saved channel type may not hold, so the backend
+      // looks the type up.
+      const { channelDataType, ...untyped } = interpolated;
+      const rest = applied.templateSources ? untyped : interpolated;
       const missing = missingArgHints.get(`${this.uid}|${querySignature(applied)}`) ?? [];
       // Uses the query's saved channel type. The backend checks the channel's current type, which can differ.
       const usable = (row: TagFilter) =>
@@ -785,11 +796,13 @@ export class DataSource
     // A run variable on All sends no run. With an asset the query reads the whole asset; without one the
     // backend reports the variable.
     const runOnAll = isAllSelected(query.runRid ?? '', scopedVars);
-    const templated = (rid?: string) => (rid?.includes('$') ? rid : undefined);
+    const templated = (text?: string) => (getTemplateSrv().containsTemplate(text) ? text : undefined);
     const templateSources: PageQuery['templateSources'] = {
       assetRid: templated(query.assetRid),
       datasetRid: templated(query.datasetRid),
       runRid: query.assetRid && runOnAll ? undefined : templated(query.runRid),
+      channel: templated(query.channel),
+      dataScopeName: templated(query.dataScopeName),
     };
     return {
       ...query,
@@ -798,8 +811,7 @@ export class DataSource
       runRid: runOnAll ? undefined : getTemplateSrv().replace(query.runRid || '', scopedVars),
       channel: getTemplateSrv().replace(query.channel || '', scopedVars),
       dataScopeName: getTemplateSrv().replace(query.dataScopeName || '', scopedVars),
-      // The RID text before interpolation, so backend errors can name the variable. Always assigned so a copied
-      // query with interpolated RIDs drops it.
+      // Always assigned so a copied query with interpolated fields drops it.
       templateSources: Object.values(templateSources).some(Boolean) ? templateSources : undefined,
       tagFilters: rows.length ? rows : undefined,
       adHocFilters: adHoc.length ? adHoc : undefined,
