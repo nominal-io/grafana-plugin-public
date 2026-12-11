@@ -59,6 +59,8 @@ Each series is named after the channel followed by `key=value` pairs, sorted by 
 
 Filters and a split work together: the filters pick the series and the split separates them. Aggregations multiply with groups, so MEAN and MAX over two vehicles give four series, each with a `nominal.aggregation` label.
 
+A split can return a very large amount of data, so before it runs, the query counts the series it would return: the values of the split key in its source, filters and time range, rounded out to 5 minutes. With several split keys it counts the combinations of their values. The size estimate is series × points × aggregations, with LTTB points counted twice and string points 8 times, because they take more space. A dashboard query fails when the estimate is above 2,000,000, and an alert query when it is above 4,000,000. A split of more than 10,000 series always fails. The error tells you to add tag filters, use fewer aggregations, or lower **Max data points** (for an alert rule, under **Options** on the query). For example, a dashboard split with 1000 points and one aggregation can return up to 2000 series. Counts are kept for 5 minutes. If the count fails, the query fails with that error. A dashboard shows at most 500 split series and adds a warning when there are more. An alert query returns every series. Each split query runs on its own, so a failed split does not affect the other queries of the panel.
+
 ## SQL queries
 
 SQL queries run Nominal SQL in the data source's workspace. They need an `https` Base URL, and telemetry tables such as `points_double` must filter on `dataset_rid`:

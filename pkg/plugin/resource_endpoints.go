@@ -371,14 +371,7 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 	}
 
 	tagFilters := searchableTagFilters(body.TagFilters)
-	filters := tagapi.TagSearchFilters{Range: api.Range{
-		Start: timestampFromTime(time.UnixMilli(*body.From)),
-		End:   timestampFromTime(time.UnixMilli(*body.To)),
-	}}
-	if body.Channel != "" {
-		channel := api.Channel(body.Channel)
-		filters.Channel = &channel
-	}
+	filters := tagSearchFilters(body.Channel, time.UnixMilli(*body.From), time.UnixMilli(*body.To))
 	token := bearertoken.Token(config.Secrets.AuthToken)
 	service := h.datasource.tagSearchService
 
@@ -400,21 +393,7 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 
 	var fetch tagBatchFetch
 	if forValues {
-		fetch = func(pending map[string]string) (map[string][]string, map[string]string, error) {
-			req := tagapi.BatchGetAvailableTagValuesRequest{
-				Requests: map[string]tagapi.BatchGetAvailableTagValuesEntry{}, TagName: api.TagName(body.Key), Filters: filters,
-				PageTokens: map[string]api.TagValue{}, PageSize: new(tagSearchPageSize),
-			}
-			for id, next := range pending {
-				req.Requests[id] = tagapi.BatchGetAvailableTagValuesEntry{Scope: scopes[id], Context: computeapi1.Context{}}
-				if next != "" {
-					req.PageTokens[id] = api.TagValue(next)
-				}
-			}
-			resp, err := service.BatchGetAvailableTagValues(ctx, token, req)
-			results, next := batchPages(resp.Results, resp.NextPageTokens)
-			return results, next, err
-		}
+		fetch = tagValuesFetch(ctx, service, token, body.Key, filters, scopes)
 	} else {
 		fetch = func(pending map[string]string) (map[string][]string, map[string]string, error) {
 			req := tagapi.BatchGetAvailableTagKeysRequest{
@@ -450,6 +429,36 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 		resp.Error = formatUserError("Tag search failed", err)
 	}
 	return jsonMarshalResponse(sender, http.StatusOK, resp)
+}
+
+// tagSearchFilters narrows a tag search to the series of channel, or of every channel when it is
+// empty, with points between from and to.
+func tagSearchFilters(channel string, from, to time.Time) tagapi.TagSearchFilters {
+	filters := tagapi.TagSearchFilters{Range: api.Range{Start: timestampFromTime(from), End: timestampFromTime(to)}}
+	if channel != "" {
+		filters.Channel = new(api.Channel(channel))
+	}
+	return filters
+}
+
+// tagValuesFetch reads pages of the values of key in the scopes, by request id.
+func tagValuesFetch(ctx context.Context, service tagapi.TagSearchServiceClient, token bearertoken.Token, key string,
+	filters tagapi.TagSearchFilters, scopes map[string]computeapi1.Dataset) tagBatchFetch {
+	return func(pending map[string]string) (map[string][]string, map[string]string, error) {
+		req := tagapi.BatchGetAvailableTagValuesRequest{
+			Requests: map[string]tagapi.BatchGetAvailableTagValuesEntry{}, TagName: api.TagName(key), Filters: filters,
+			PageTokens: map[string]api.TagValue{}, PageSize: new(tagSearchPageSize),
+		}
+		for id, next := range pending {
+			req.Requests[id] = tagapi.BatchGetAvailableTagValuesEntry{Scope: scopes[id], Context: computeapi1.Context{}}
+			if next != "" {
+				req.PageTokens[id] = api.TagValue(next)
+			}
+		}
+		resp, err := service.BatchGetAvailableTagValues(ctx, token, req)
+		results, next := batchPages(resp.Results, resp.NextPageTokens)
+		return results, next, err
+	}
 }
 
 // searchableTagFilters drops the rows still being edited (no values yet) and those a query would reject.
@@ -525,7 +534,7 @@ func (b *batchSearch) search(ctx context.Context, batch []string) error {
 		b.failed += len(batch)
 		return nil
 	}
-	err := readTagBatch(b.fetch, batch, b.found)
+	_, err := readTagBatch(b.fetch, batch, b.found, tagSearchMaxResults)
 	switch {
 	case err == nil:
 		return nil
@@ -556,16 +565,17 @@ func oneSourceCouldCause(err error) bool {
 	return true
 }
 
-// readTagBatch follows the page tokens of one batch until they run out or tagSearchMaxResults values are found.
-func readTagBatch(fetch tagBatchFetch, ids []string, found map[string]struct{}) error {
+// readTagBatch follows the page tokens of one batch until they run out or limit values are found.
+// more reports whether pages were left unread.
+func readTagBatch(fetch tagBatchFetch, ids []string, found map[string]struct{}, limit int) (more bool, err error) {
 	pending := make(map[string]string, len(ids))
 	for _, id := range ids {
 		pending[id] = ""
 	}
-	for len(pending) > 0 && len(found) < tagSearchMaxResults {
+	for len(pending) > 0 && len(found) < limit {
 		results, next, err := fetch(pending)
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, page := range results {
 			for _, v := range page {
@@ -575,5 +585,5 @@ func readTagBatch(fetch tagBatchFetch, ids []string, found map[string]struct{}) 
 		maps.DeleteFunc(next, func(id, _ string) bool { return len(results[id]) == 0 })
 		pending = next
 	}
-	return nil
+	return len(pending) > 0, nil
 }

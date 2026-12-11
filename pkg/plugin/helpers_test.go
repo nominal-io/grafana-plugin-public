@@ -230,9 +230,18 @@ type fakeTagSearchService struct {
 	tagapi.TagSearchServiceClient
 	keys        func(tagapi.BatchGetAvailableTagKeysRequest) (tagapi.BatchGetAvailableTagKeysResponse, error)
 	values      func(tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error)
+	fullTags    func(tagapi.GetFullTagsForChannelRequest) (tagapi.GetFullTagsForChannelResponse, error)
 	keyRequests []tagapi.BatchGetAvailableTagKeysRequest
 	valRequests []tagapi.BatchGetAvailableTagValuesRequest
+	setRequests []tagapi.GetFullTagsForChannelRequest
 	mu          sync.Mutex
+}
+
+func (f *fakeTagSearchService) GetFullTagsForChannel(_ context.Context, _ bearertoken.Token, req tagapi.GetFullTagsForChannelRequest) (tagapi.GetFullTagsForChannelResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.setRequests = append(f.setRequests, req)
+	return f.fullTags(req)
 }
 
 func (f *fakeTagSearchService) BatchGetAvailableTagKeys(_ context.Context, _ bearertoken.Token, req tagapi.BatchGetAvailableTagKeysRequest) (tagapi.BatchGetAvailableTagKeysResponse, error) {
@@ -329,6 +338,7 @@ func withCatalog(ds *Datasource) *Datasource {
 	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService, ds.channelMetadata)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
 	ds.arrayLengths = newTTLCache[*int](arrayLengthTTL)
+	ds.splitGroupCounts = newTTLCache[int](catalogCacheTTL)
 	return ds
 }
 

@@ -27,12 +27,16 @@ type NominalQueryExecution struct {
 	config     *models.PluginSettings
 	fromAlert  bool        // the request came from Grafana Alerting
 	nulls      nullability // which value fields are sent nullable
+	// computeCalls holds a slot for each compute call of the request in flight, from its send until
+	// its result is transformed, so at most maxComputeCallsInFlight responses are held at once.
+	computeCalls chan struct{}
 }
 
 func newNominalQueryExecution(datasource *Datasource, config *models.PluginSettings) *NominalQueryExecution {
 	return &NominalQueryExecution{
-		datasource: datasource,
-		config:     config,
+		datasource:   datasource,
+		config:       config,
+		computeCalls: make(chan struct{}, maxComputeCallsInFlight),
 	}
 }
 
@@ -187,33 +191,38 @@ func (e *NominalQueryExecution) executePreparedBatches(ctx context.Context, prep
 		return nil
 	}
 
-	logBatch, wholeArrays, otherBatch := partitionPreparedQueries(prepared)
-	var logResults, arrayResults map[string]backend.DataResponse
+	logBatch, isolated, otherBatch := partitionPreparedQueries(prepared)
+	var logResults, isolatedResults map[string]backend.DataResponse
 	var wg sync.WaitGroup
 	wg.Go(func() { logResults = e.fetchLogPages(ctx, logBatch) })
-	// A whole array can make a response past the size limit, so each goes alone and fails alone.
-	wg.Go(func() {
-		arrayResults = executeConcurrently(ctx, wholeArrays, func(ctx context.Context, p preparedQuery) backend.DataResponse {
-			if e.datasource.computeGRPC == nil {
-				return backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
-					"Reading every element of an array channel is unavailable: "+e.datasource.grpcErr.Error())
-			}
-			if response := e.checkArrayLength(ctx, p); response != nil {
-				return *response
-			}
-			batch := queryBatch{wholeArrays: true}
-			batch.add(p)
-			return e.executeBatchQuery(ctx, batch)[0]
-		})
-	})
+	wg.Go(func() { isolatedResults = executeConcurrently(ctx, isolated, e.executeIsolated) })
 	results := byRefID(otherBatch.queries, e.executeBatchQuery(ctx, otherBatch))
 	wg.Wait()
 	maps.Copy(results, logResults)
-	maps.Copy(results, arrayResults)
+	maps.Copy(results, isolatedResults)
 	for _, p := range prepared {
 		noteSkippedAdHoc(results[p.Query.RefID], p.Model)
 	}
 	return results
+}
+
+// executeIsolated runs a whole array or split query, whose response can be very large, in its own
+// compute call after checking its size, so it fails alone.
+func (e *NominalQueryExecution) executeIsolated(ctx context.Context, p preparedQuery) backend.DataResponse {
+	batch := queryBatch{wholeArrays: p.Model.wholeArray()}
+	check := e.checkSplitSize
+	if batch.wholeArrays {
+		if e.datasource.computeGRPC == nil {
+			return backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
+				"Reading every element of an array channel is unavailable: "+e.datasource.grpcErr.Error())
+		}
+		check = e.checkArrayLength
+	}
+	if response := check(ctx, p); response != nil {
+		return *response
+	}
+	batch.add(p)
+	return e.executeBatchQuery(ctx, batch)[0]
 }
 
 // fetchLogPages fetches log pages. Ad hoc filters reach every panel, so a key from another panel's series
@@ -354,29 +363,51 @@ func (e *NominalQueryExecution) checkArrayLength(ctx context.Context, p prepared
 	return &response
 }
 
-func partitionPreparedQueries(prepared []preparedQuery) (logBatch queryBatch, wholeArrays []preparedQuery, otherBatch queryBatch) {
+func partitionPreparedQueries(prepared []preparedQuery) (logBatch queryBatch, isolated []preparedQuery, otherBatch queryBatch) {
 	for _, query := range prepared {
 		switch {
 		case query.Model.ChannelDataType == ChannelDataTypeLog:
 			logBatch.add(query)
-		case query.Model.wholeArray():
-			wholeArrays = append(wholeArrays, query)
+		case query.Model.wholeArray() || len(query.Model.SplitByTags) > 0:
+			isolated = append(isolated, query)
 		default:
 			otherBatch.add(query)
 		}
 	}
-	return logBatch, wholeArrays, otherBatch
+	return logBatch, isolated, otherBatch
 }
 
-func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch queryBatch) (results []backend.DataResponse) {
-	results = make([]backend.DataResponse, len(batch.queries))
-	set := make([]bool, len(batch.queries))
+// executeBatchQuery runs the batch in chunks of maxBatchComputeSubrequests, maxComputeCallsInFlight
+// at a time, and returns the responses in the order of its queries.
+func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch queryBatch) []backend.DataResponse {
+	results := make([]backend.DataResponse, len(batch.queries))
+	if len(batch.queries) != len(batch.models) {
+		for i := range batch.queries {
+			results[i] = backend.ErrDataResponse(backend.StatusInternal, "Batch query internal error: query/model count mismatch")
+		}
+		return results
+	}
+	var g errgroup.Group
+	g.SetLimit(maxComputeCallsInFlight)
+	for chunkStart := 0; chunkStart < len(batch.queries); chunkStart += maxBatchComputeSubrequests {
+		chunkEnd := min(chunkStart+maxBatchComputeSubrequests, len(batch.queries))
+		g.Go(func() error {
+			e.executeChunk(ctx, batch, chunkStart, results[chunkStart:chunkEnd])
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return results
+}
+
+// executeChunk runs the queries of batch from chunkStart in one compute call and puts their
+// responses in results.
+func (e *NominalQueryExecution) executeChunk(ctx context.Context, batch queryBatch, chunkStart int, results []backend.DataResponse) {
+	set := make([]bool, len(results))
 	put := func(i int, response backend.DataResponse) {
 		results[i], set[i] = response, true
 	}
-
-	// After a panic the function returns its named result, so results keeps what was
-	// collected and only queries still without one get the error.
+	// A panic leaves the responses already put, and gives the rest of the chunk the error.
 	var panicked backend.DataResponse
 	defer func() {
 		if panicked.Error != nil {
@@ -389,101 +420,89 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 	}()
 	defer recoverQuery(ctx, "Batch query", &panicked)
 
-	bearerToken := bearertoken.Token(e.config.Secrets.AuthToken)
-
-	if len(batch.queries) != len(batch.models) {
-		for i := range batch.queries {
-			put(i, backend.ErrDataResponse(
-				backend.StatusInternal,
-				"Batch query internal error: query/model count mismatch",
-			))
+	chunkEnd := chunkStart + len(results)
+	if ctx.Err() != nil {
+		// The caller is gone; stop minting requestIDs for work that would
+		// only fail client-side and enqueue kills the server never saw.
+		errResp := nominalErrorResponse("Batch compute cancelled", ctx.Err(), false)
+		for i := range results {
+			put(i, errResp)
 		}
-		return results
+		return
 	}
 
-	for chunkStart := 0; chunkStart < len(batch.queries); chunkStart += maxBatchComputeSubrequests {
-		if ctx.Err() != nil {
-			// The caller is gone; stop minting requestIDs for work that would
-			// only fail client-side and enqueue kills the server never saw.
-			errResp := nominalErrorResponse("Batch compute cancelled", ctx.Err(), false)
-			for i := chunkStart; i < len(batch.queries); i++ {
-				put(i, errResp)
-			}
-			break
+	select {
+	case e.computeCalls <- struct{}{}:
+		defer func() { <-e.computeCalls }()
+	case <-ctx.Done():
+		errResp := nominalErrorResponse("Batch compute cancelled", ctx.Err(), false)
+		for i := range results {
+			put(i, errResp)
 		}
+		return
+	}
 
-		chunkEnd := chunkStart + maxBatchComputeSubrequests
-		if chunkEnd > len(batch.queries) {
-			chunkEnd = len(batch.queries)
+	bearerToken := bearertoken.Token(e.config.Secrets.AuthToken)
+	chunkQueries := batch.queries[chunkStart:chunkEnd]
+	chunkModels := batch.models[chunkStart:chunkEnd]
+	// A shared request ID lets one kill cancel the entire chunk.
+	requestID := uuid.NewUUID()
+
+	log.DefaultLogger.Debug(
+		"Making batch compute API call",
+		"chunkStart", chunkStart,
+		"chunkEnd", chunkEnd,
+		"queryCount", len(chunkModels),
+	)
+
+	timeout := e.datasource.computeDeadline()
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	batchResults, err := e.computeChunk(callCtx, bearerToken, batch.wholeArrays, chunkQueries, chunkModels, requestID)
+	cancel()
+	// Kill only when nothing answered: Grafana cancelled the query or the connection dropped.
+	if needsKill(ctx, err) {
+		ua, _ := userAgentComponentsFromContext(ctx)
+		e.datasource.enqueueKill(requestID, killTarget{token: bearerToken, ua: ua})
+	}
+	if err != nil {
+		logErrorWithConjureFields("Batch compute API call failed", err,
+			"chunkStart", chunkStart, "chunkEnd", chunkEnd)
+		errResp := nominalErrorResponse("Batch compute failed", err, !e.config.UsesOAuth())
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			errResp = backend.ErrDataResponseWithSource(backend.StatusTimeout, backend.ErrorSourceDownstream,
+				fmt.Sprintf("Compute query timed out after %gs. Narrow the time range.", timeout.Seconds()))
 		}
-
-		chunkQueries := batch.queries[chunkStart:chunkEnd]
-		chunkModels := batch.models[chunkStart:chunkEnd]
-		// A shared request ID lets one kill cancel the entire batch.
-		requestID := uuid.NewUUID()
-
-		log.DefaultLogger.Debug(
-			"Making batch compute API call",
-			"chunkStart", chunkStart,
-			"chunkEnd", chunkEnd,
-			"queryCount", len(chunkModels),
-		)
-
-		timeout := e.datasource.computeDeadline()
-		callCtx, cancel := context.WithTimeout(ctx, timeout)
-		batchResults, err := e.computeChunk(callCtx, bearerToken, batch.wholeArrays, chunkQueries, chunkModels, requestID)
-		cancel()
-		// Kill only when nothing answered: Grafana cancelled the query or the connection dropped.
-		if needsKill(ctx, err) {
-			ua, _ := userAgentComponentsFromContext(ctx)
-			e.datasource.enqueueKill(requestID, killTarget{token: bearerToken, ua: ua})
+		for i := range results {
+			put(i, errResp)
 		}
-		if err != nil {
-			logErrorWithConjureFields("Batch compute API call failed", err,
-				"chunkStart", chunkStart, "chunkEnd", chunkEnd)
-			errResp := nominalErrorResponse("Batch compute failed", err, !e.config.UsesOAuth())
-			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-				errResp = backend.ErrDataResponseWithSource(backend.StatusTimeout, backend.ErrorSourceDownstream,
-					fmt.Sprintf("Compute query timed out after %gs. Narrow the time range.", timeout.Seconds()))
-			}
-			for i := range chunkQueries {
-				put(chunkStart+i, errResp)
-			}
+		return
+	}
+
+	log.DefaultLogger.Debug(
+		"Batch compute successful",
+		"chunkStart", chunkStart,
+		"chunkEnd", chunkEnd,
+		"resultCount", len(batchResults),
+	)
+
+	for i := range chunkQueries {
+		if i >= len(batchResults) {
+			put(i, backend.ErrDataResponse(backend.StatusInternal, "Missing result in batch response"))
 			continue
 		}
-
-		log.DefaultLogger.Debug(
-			"Batch compute successful",
-			"chunkStart", chunkStart,
-			"chunkEnd", chunkEnd,
-			"resultCount", len(batchResults),
-		)
-
-		for i := range chunkQueries {
-			if i >= len(batchResults) {
-				put(chunkStart+i, backend.ErrDataResponse(
-					backend.StatusInternal,
-					"Missing result in batch response",
-				))
-				continue
-			}
-
-			if err := batchResults[i].err; err != nil {
-				put(chunkStart+i, backend.ErrDataResponseWithSource(backend.StatusInternal, backend.ErrorSourcePlugin, "Batch compute failed: "+err.Error()))
-				continue
-			}
-			qm := chunkModels[i]
-			response := e.transformBatchResult(batchResults[i].ComputeWithUnitsResult, qm)
-			for _, notice := range []string{qm.Points.Notice, qm.defaultIndexNotice()} {
-				if notice != "" && len(response.Frames) > 0 {
-					response.Frames[0].AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: notice})
-				}
-			}
-			put(chunkStart+i, response)
+		if err := batchResults[i].err; err != nil {
+			put(i, backend.ErrDataResponseWithSource(backend.StatusInternal, backend.ErrorSourcePlugin, "Batch compute failed: "+err.Error()))
+			continue
 		}
+		qm := chunkModels[i]
+		response := e.transformBatchResult(batchResults[i].ComputeWithUnitsResult, qm)
+		for _, notice := range []string{qm.Points.Notice, qm.defaultIndexNotice()} {
+			if notice != "" && len(response.Frames) > 0 {
+				response.Frames[0].AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: notice})
+			}
+		}
+		put(i, response)
 	}
-
-	return results
 }
 
 // chunkResult is one query's compute result, or err when the plugin cannot read it.
