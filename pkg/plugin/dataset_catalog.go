@@ -24,10 +24,11 @@ const (
 	maxDatasetSearchPages = 20
 )
 
-// The SQL, dataset and run services share one gRPC connection, which needs an https base URL.
+// The SQL, dataset and run services share one gRPC connection, which needs an https base URL, or an
+// http one on this machine.
 var (
-	errNoSQLService  = errors.New("SQL queries need an https Nominal API base URL")
-	errNoGRPCService = status.Error(codes.FailedPrecondition, "Datasets and runs need an https Nominal API base URL")
+	errNoSQLService  = errors.New("SQL queries need an https Nominal API base URL, or an http one when Nominal runs on the same machine (e.g. Nominal Desktop)")
+	errNoGRPCService = status.Error(codes.FailedPrecondition, "Datasets and runs need an https Nominal API base URL, or an http one when Nominal runs on the same machine (e.g. Nominal Desktop)")
 )
 
 type datasetItem struct {
