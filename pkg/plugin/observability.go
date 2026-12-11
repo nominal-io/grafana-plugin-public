@@ -205,13 +205,6 @@ func appendInstanceID(msg string, err error) string {
 	return fmt.Sprintf("%s (errorInstanceId: %s)", msg, id)
 }
 
-// instanceIDFromError returns the Conjure errorInstanceId carried by err,
-// reading from either the typed Conjure error or the raw-HTTP *apiError type.
-// Returns "" when neither is present.
-func instanceIDFromError(err error) string {
-	return extractErrorDetails(err).InstanceID
-}
-
 // apiError is the typed error returned by the raw-HTTP fetchers. It carries
 // only the Conjure classification triple (errorCode, errorName, errorInstanceId)
 // — never the response body's free-form text or the `parameters` map, both of

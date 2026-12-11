@@ -793,7 +793,6 @@ export class DataSource
     };
     return {
       ...query,
-      queryText: getTemplateSrv().replace(query.queryText || '', scopedVars),
       assetRid: getTemplateSrv().replace(query.assetRid || '', scopedVars),
       datasetRid: getTemplateSrv().replace(query.datasetRid || '', scopedVars),
       runRid: runOnAll ? undefined : getTemplateSrv().replace(query.runRid || '', scopedVars),
@@ -828,7 +827,7 @@ export class DataSource
       return !!query.assetRid?.trim();
     }
 
-    return !!query.queryText?.trim() || isCompleteComputeQuery(query);
+    return isCompleteComputeQuery(query);
   }
 
   /** Resolves catalog variable queries. The forms are listed under "Dashboards and template variables" in src/README.md. */

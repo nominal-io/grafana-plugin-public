@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
@@ -48,16 +47,12 @@ func (e *NominalQueryExecution) Execute(ctx context.Context, queries []backend.D
 		}
 
 		switch prepared.Kind {
-		case preparedQueryConnectionTest:
-			response.Responses[q.RefID] = e.handleConnectionTestQuery(ctx)
 		case preparedQueryBatchable:
 			batchable = append(batchable, prepared)
 		case preparedQuerySQL:
 			sqlQueries = append(sqlQueries, prepared)
 		case preparedQueryEvents:
 			eventQueries = append(eventQueries, prepared)
-		case preparedQueryLegacy:
-			response.Responses[q.RefID] = e.handleLegacyQuery(prepared.Model, q.TimeRange)
 		}
 	}
 
@@ -408,45 +403,4 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 	}
 
 	return results
-}
-
-func (e *NominalQueryExecution) handleConnectionTestQuery(ctx context.Context) backend.DataResponse {
-	var response backend.DataResponse
-
-	log.DefaultLogger.Debug("Processing connectionTest query")
-
-	bearerToken := bearertoken.Token(e.config.Secrets.AuthToken)
-	profile, err := e.datasource.authService.GetMyProfile(ctx, bearerToken)
-	if err != nil {
-		logErrorWithConjureFields("Connection test failed", err)
-		message, _ := classifyConnectionError(err)
-		return backend.ErrDataResponse(backend.StatusInternal, message)
-	}
-
-	log.DefaultLogger.Debug("Connection test successful", "profileRid", profile.Rid)
-
-	frame := data.NewFrame("connectionTest")
-	frame.Fields = append(frame.Fields,
-		data.NewField("status", nil, []string{"success"}),
-		data.NewField("message", nil, []string{"Successfully connected to Nominal API"}),
-	)
-
-	response.Frames = append(response.Frames, frame)
-	return response
-}
-
-// handleLegacyQuery handles legacy queries that don't have asset/channel
-func (e *NominalQueryExecution) handleLegacyQuery(qm NominalQueryModel, timeRange backend.TimeRange) backend.DataResponse {
-	var response backend.DataResponse
-
-	log.DefaultLogger.Debug("Using legacy query support")
-
-	frame := data.NewFrame("response")
-	frame.Fields = append(frame.Fields,
-		data.NewField("time", nil, []time.Time{timeRange.From, timeRange.To}),
-		data.NewField("values", nil, []float64{qm.Constant, qm.Constant + 10}),
-	)
-
-	response.Frames = append(response.Frames, frame)
-	return response
 }

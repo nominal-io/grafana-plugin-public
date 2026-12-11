@@ -22,20 +22,15 @@ import (
 	"github.com/palantir/pkg/rid"
 )
 
-func TestPrepareQueryAppliesTemplateVariablesAndDefaultsAggregations(t *testing.T) {
+func TestPrepareQueryDefaultsAggregations(t *testing.T) {
 	ds := withCatalog(&Datasource{})
 	config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
 	query := backend.DataQuery{
 		RefID: "A",
 		JSON: mustMarshal(NominalQueryModel{
-			AssetRid:      "${asset}",
-			Channel:       "$channel",
-			DataScopeName: "$scope",
-			TemplateVariables: map[string]interface{}{
-				"asset":   "ri.scout.main.asset.1",
-				"channel": "temperature",
-				"scope":   "default",
-			},
+			AssetRid:      "ri.scout.main.asset.1",
+			Channel:       "temperature",
+			DataScopeName: "default",
 		}),
 	}
 
@@ -159,26 +154,15 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 			wantPreparedQueryKind: preparedQueryBatchable,
 		},
 		{
-			name: "connection test skips normal validation",
-			model: NominalQueryModel{
-				QueryType: "connectionTest",
-			},
-			wantPreparedQueryKind: preparedQueryConnectionTest,
+			name:    "query without a source is rejected",
+			model:   NominalQueryModel{},
+			wantErr: "query must have a channel and an asset, run or dataset",
 		},
 		{
-			name: "legacy constant query is prepared as legacy",
+			name: "dataset channel query is batchable without a data scope",
 			model: NominalQueryModel{
-				Constant: 42,
-			},
-			wantAggregations:      []string{AggMean},
-			wantPreparedQueryKind: preparedQueryLegacy,
-		},
-		{
-			name: "templated dataset channel query is batchable without a data scope",
-			model: NominalQueryModel{
-				DatasetRid:        "${dataset}",
-				Channel:           "temperature",
-				TemplateVariables: map[string]interface{}{"dataset": "ri.catalog.main.dataset.1"},
+				DatasetRid: "ri.catalog.main.dataset.1",
+				Channel:    "temperature",
 			},
 			wantAggregations:      []string{AggMean},
 			wantPreparedQueryKind: preparedQueryBatchable,
@@ -538,8 +522,8 @@ func TestValidateQueryComputeSource(t *testing.T) {
 		{"templated run multi-value", NominalQueryModel{RunRid: "{" + run + ",ri.scout.main.run.2}", Channel: "c", DataScopeName: "s", TemplateSources: templateSources{RunRid: "$run"}}, "Run `$run` has 2 values. The Run field needs one run."},
 		{"templated run resolves empty with an asset", NominalQueryModel{AssetRid: asset, Channel: "c", DataScopeName: "s", TemplateSources: templateSources{RunRid: "$run"}}, "Run is `$run`, currently empty. Check that variable."},
 		{"templated run on All or empty without an asset", NominalQueryModel{Channel: "c", DataScopeName: "s", TemplateSources: templateSources{RunRid: "$run"}}, "Run is `$run`, which is on All or empty. Pick an asset, or pick one run."},
-		{"neither", NominalQueryModel{Channel: "c"}, "dataset/channel or asset/channel"},
-		{"dataset without channel", NominalQueryModel{DatasetRid: dataset}, "dataset/channel or asset/channel"},
+		{"neither", NominalQueryModel{Channel: "c"}, "channel and an asset, run or dataset"},
+		{"dataset without channel", NominalQueryModel{DatasetRid: dataset}, "channel and an asset, run or dataset"},
 		{"literal asset RID in dataset field", NominalQueryModel{DatasetRid: asset, Channel: "c"}, "`" + asset + "` is not a dataset RID."},
 		{"literal dataset RID in asset field", NominalQueryModel{AssetRid: dataset, Channel: "c", DataScopeName: "s"}, "`" + dataset + "` is not an asset RID."},
 		{"padded literal dataset RID", NominalQueryModel{DatasetRid: " " + dataset + " ", Channel: "c"}, "is not a dataset RID."},

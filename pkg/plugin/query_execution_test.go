@@ -68,113 +68,6 @@ func TestPartitionPreparedQueriesKeepsQueryModelPairs(t *testing.T) {
 	}
 }
 
-func TestQueryDataRoutesQueriesByType(t *testing.T) {
-	ds := withCatalog(&Datasource{
-		settings: testDatasourceSettings(),
-	})
-
-	timeRange := backend.TimeRange{
-		From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-		To:   time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC),
-	}
-
-	tests := []struct {
-		name           string
-		queries        []backend.DataQuery
-		expectedRefIDs []string
-		checkFrame     func(t *testing.T, refID string, response backend.DataResponse)
-	}{
-		{
-			name: "routes legacy constant query correctly",
-			queries: []backend.DataQuery{
-				{
-					RefID:     "LegacyConstant",
-					JSON:      mustMarshal(NominalQueryModel{Constant: 42.0}),
-					TimeRange: timeRange,
-				},
-			},
-			expectedRefIDs: []string{"LegacyConstant"},
-			checkFrame: func(t *testing.T, refID string, response backend.DataResponse) {
-				if response.Error != nil {
-					t.Errorf("unexpected error for %s: %v", refID, response.Error)
-				}
-				if len(response.Frames) != 1 {
-					t.Fatalf("expected 1 frame for %s, got %d", refID, len(response.Frames))
-				}
-				if response.Frames[0].Name != "response" {
-					t.Errorf("expected frame name 'response' for %s, got %q", refID, response.Frames[0].Name)
-				}
-			},
-		},
-		{
-			name: "routes legacy query text query correctly",
-			queries: []backend.DataQuery{
-				{
-					RefID:     "LegacyQueryText",
-					JSON:      mustMarshal(NominalQueryModel{QueryText: "SELECT * FROM data"}),
-					TimeRange: timeRange,
-				},
-			},
-			expectedRefIDs: []string{"LegacyQueryText"},
-			checkFrame: func(t *testing.T, refID string, response backend.DataResponse) {
-				if response.Error != nil {
-					t.Errorf("unexpected error for %s: %v", refID, response.Error)
-				}
-				if len(response.Frames) != 1 {
-					t.Fatalf("expected 1 frame for %s, got %d", refID, len(response.Frames))
-				}
-			},
-		},
-		{
-			name: "handles multiple legacy queries",
-			queries: []backend.DataQuery{
-				{
-					RefID:     "A",
-					JSON:      mustMarshal(NominalQueryModel{Constant: 10.0}),
-					TimeRange: timeRange,
-				},
-				{
-					RefID:     "B",
-					JSON:      mustMarshal(NominalQueryModel{Constant: 20.0}),
-					TimeRange: timeRange,
-				},
-			},
-			expectedRefIDs: []string{"A", "B"},
-			checkFrame: func(t *testing.T, refID string, response backend.DataResponse) {
-				if response.Error != nil {
-					t.Errorf("unexpected error for %s: %v", refID, response.Error)
-				}
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := newQueryRequest(tt.queries)
-
-			resp, err := ds.QueryData(context.Background(), req)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-
-			if len(resp.Responses) != len(tt.expectedRefIDs) {
-				t.Fatalf("expected %d responses, got %d", len(tt.expectedRefIDs), len(resp.Responses))
-			}
-
-			for _, refID := range tt.expectedRefIDs {
-				response, ok := resp.Responses[refID]
-				if !ok {
-					t.Errorf("expected response for %q", refID)
-					continue
-				}
-				if tt.checkFrame != nil {
-					tt.checkFrame(t, refID, response)
-				}
-			}
-		})
-	}
-}
-
 func makeBatchableQueries(count int, timeRange backend.TimeRange) []backend.DataQuery {
 	queries := make([]backend.DataQuery, count)
 	for i := 0; i < count; i++ {
@@ -742,7 +635,7 @@ func TestBatchQueryChunkTransportErrorOnlyFailsThatChunk(t *testing.T) {
 	}
 }
 
-func TestBatchQueryMixedWithLegacy(t *testing.T) {
+func TestBatchQueryMixedWithInvalidQuery(t *testing.T) {
 	mockService := &mockComputeService{}
 
 	mockService.batchComputeResponse = computeapi.BatchComputeWithUnitsResponse{
@@ -770,7 +663,7 @@ func TestBatchQueryMixedWithLegacy(t *testing.T) {
 		},
 		{
 			RefID:     "B",
-			JSON:      mustMarshal(NominalQueryModel{Constant: 42.0}), // Legacy - not batched
+			JSON:      mustMarshal(NominalQueryModel{Channel: "temp"}), // no source, fails validation
 			TimeRange: timeRange,
 		},
 		{
@@ -799,13 +692,8 @@ func TestBatchQueryMixedWithLegacy(t *testing.T) {
 		t.Fatalf("expected 3 responses, got %d", len(resp.Responses))
 	}
 
-	respB, ok := resp.Responses["B"]
-	if !ok {
-		t.Error("expected response for legacy query B")
-	} else if respB.Error != nil {
-		t.Errorf("unexpected error for B: %v", respB.Error)
-	} else if len(respB.Frames) != 1 || respB.Frames[0].Name != "response" {
-		t.Error("legacy query B should have frame named 'response'")
+	if respB := resp.Responses["B"]; respB.Error == nil || respB.Status != backend.StatusBadRequest {
+		t.Errorf("B = status %d, error %v; want a 400 validation error", respB.Status, respB.Error)
 	}
 }
 
