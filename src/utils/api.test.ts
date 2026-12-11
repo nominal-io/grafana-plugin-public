@@ -9,6 +9,8 @@ import {
   getSupportedScopeNames,
   getSupportedScopes,
   resolveDataSourceRids,
+  searchRuns,
+  markUsesSignIn,
 } from './api';
 
 const DATASOURCE_URL = '/api/datasources/uid/test/resources';
@@ -22,6 +24,20 @@ jest.mock('@grafana/runtime', () => ({
 
 beforeEach(() => {
   post.mockReset();
+});
+
+describe('resource calls', () => {
+  const signInUrl = `${DATASOURCE_URL}-sign-in`;
+  markUsesSignIn(signInUrl);
+
+  it.each([
+    ['Nominal sign-in', signInUrl, { requestId: 'r1', headers: { 'X-Cache-Skip': 'true' } }],
+    ['an API key', DATASOURCE_URL, { requestId: 'r1' }],
+  ])("with %s, pass the request ID and skip Grafana's cache only for sign-in", async (_name, url, options) => {
+    post.mockResolvedValue([]);
+    await searchRuns(url, { searchText: 'a' }, 'r1');
+    expect(post).toHaveBeenCalledWith(`${url}/runs`, { searchText: 'a' }, options);
+  });
 });
 
 const scope = (name: string, dataSource: DataScope['dataSource']): DataScope => ({
@@ -134,10 +150,7 @@ describe('fetchAnyAssetByRid', () => {
   it('calls batch lookup endpoint with correct URL and payload', async () => {
     post.mockResolvedValue({});
     await fetchAnyAssetByRid(DATASOURCE_URL, VALID_RID);
-    expect(post).toHaveBeenCalledWith(
-      `${DATASOURCE_URL}/assets-by-rid`,
-      [VALID_RID]
-    );
+    expect(post).toHaveBeenCalledWith(`${DATASOURCE_URL}/assets-by-rid`, [VALID_RID], expect.anything());
   });
 
   it('returns the asset when found with dataScopes', async () => {

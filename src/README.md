@@ -5,7 +5,7 @@ Bring Nominal time-series data into Grafana dashboards and Explore, with templat
 ## Requirements
 
 - Grafana 12.4 or later.
-- A Nominal API key.
+- A Nominal API key, or an OAuth client for [Nominal sign-in](#nominal-sign-in-oauth).
 - Access to a Nominal API endpoint, such as `https://api.gov.nominal.io/api`.
 
 ## Install and configure
@@ -20,6 +20,18 @@ The Base URL, API key, and Workspace RID can all be copied from **Settings > API
 6. Select **Save & test**.
 
 Grafana stores the API key as an encrypted secret and uses it only from the backend plugin, so it's never exposed to the browser. The health check verifies that Grafana can reach Nominal and authenticate with the configured key. With a Workspace RID set, it also confirms the key can see that workspace and shows its name.
+
+### Nominal sign-in (OAuth)
+
+With **Authentication** set to **Nominal sign-in (OAuth)**, each Grafana user signs in to Nominal from the query editor and queries run as that user, instead of with a shared API key.
+
+1. Ask Nominal to register an OAuth client for your Grafana with the redirect URI `<Grafana root URL>/api/datasources/uid/<data source UID>/resources/oauth/callback`, where the root URL is Grafana's `root_url` setting.
+2. Set **Authentication** to **Nominal sign-in (OAuth)** and enter the **OAuth Client ID**, plus the **OAuth Client Secret** if Nominal issued one. The Base URL must be `https`.
+
+- Users must be signed in to Grafana; anonymous viewers can't sign in to Nominal.
+- Sign-ins are held in the plugin's memory. Restarting Grafana or saving the data source settings signs every user out.
+- Alert rules can't use a data source with Nominal sign-in. Use an API key data source for alerting.
+- Turn off query and resource caching for a data source with Nominal sign-in, and clear its cache before switching an existing data source to sign-in. Grafana Enterprise and Grafana Cloud can cache results and share them between users. The plugin asks Grafana to skip that cache, but panels that use server-side expressions, Logs panels whose first query comes from another plugin, and browser tabs opened before the switch can't send that request.
 
 ## Query basics
 

@@ -366,10 +366,14 @@ func randomURLToken() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
+// The sign-in redirect and callback are browser navigations, which cannot ask Grafana to skip its resource
+// cache, and their responses belong to one user. These responses therefore forbid caching themselves.
+const noStore = "no-store"
+
 func textResponse(sender backend.CallResourceResponseSender, status int, message string) error {
 	return sender.Send(&backend.CallResourceResponse{
 		Status:  status,
-		Headers: map[string][]string{"Content-Type": {"text/plain; charset=utf-8"}},
+		Headers: map[string][]string{"Content-Type": {"text/plain; charset=utf-8"}, "Cache-Control": {noStore}},
 		Body:    []byte(message),
 	})
 }
@@ -417,13 +421,13 @@ func callbackErrorResponse(sender backend.CallResourceResponseSender, status int
 	}
 	return sender.Send(&backend.CallResourceResponse{
 		Status:  status,
-		Headers: map[string][]string{"Content-Type": {"text/html; charset=utf-8"}},
+		Headers: map[string][]string{"Content-Type": {"text/html; charset=utf-8"}, "Cache-Control": {noStore}},
 		Body:    []byte(`<!doctype html><meta charset="utf-8"><p>` + html.EscapeString(message) + `</p><p><a href="` + html.EscapeString(returnTo) + `">Back to where you were</a></p>`),
 	})
 }
 
 func redirectResponse(sender backend.CallResourceResponseSender, location string) error {
-	return sender.Send(&backend.CallResourceResponse{Status: http.StatusFound, Headers: map[string][]string{"Location": {location}}})
+	return sender.Send(&backend.CallResourceResponse{Status: http.StatusFound, Headers: map[string][]string{"Location": {location}, "Cache-Control": {noStore}}})
 }
 
 func (h *NominalResourceHandler) beginOAuthSignIn(ctx context.Context, returnTo string) (string, int, error) {

@@ -165,9 +165,11 @@ describe('NominalVariableSupport.query', () => {
 
     const response = await run(ds, 'datascopes($asset)');
 
-    expect(mockBackendSrv.post).toHaveBeenCalledWith(expect.stringContaining('datascopes'), {
-      assetRid: 'ri.asset.1',
-    });
+    expect(mockBackendSrv.post).toHaveBeenCalledWith(
+      expect.stringContaining('datascopes'),
+      { assetRid: 'ri.asset.1' },
+      expect.anything()
+    );
     expect(response.data).toEqual([{ text: 'default', value: 'default' }]);
   });
 

@@ -137,11 +137,15 @@ func TestOAuthLoginRedirectsBackToTheGrafanaPath(t *testing.T) {
 	alice := oauthTestContext("alice")
 	returnTo := "/d/abc/flight-test?orgId=1&var-asset=a"
 
+	// The frontend adds a nonce, n, to make each link unique.
 	resp := callResourceWithContext(t, alice, ds, &backend.CallResourceRequest{
-		Path: "oauth/login", Method: http.MethodGet, URL: "oauth/login?" + url.Values{"returnTo": {returnTo}}.Encode(),
+		Path: "oauth/login", Method: http.MethodGet, URL: "oauth/login?" + url.Values{"returnTo": {returnTo}, "n": {"x1"}}.Encode(),
 	})
 	if resp.Status != http.StatusFound {
 		t.Fatalf("oauth/login returned %d: %s", resp.Status, resp.Body)
+	}
+	if got := resp.Headers["Cache-Control"]; !slices.Equal(got, []string{"no-store"}) {
+		t.Fatalf("oauth/login Cache-Control = %v, want no-store", got)
 	}
 	authorizeURL, err := url.Parse(resp.Headers["Location"][0])
 	if err != nil || authorizeURL.Scheme+"://"+authorizeURL.Host+authorizeURL.Path != srv.URL+"/oauth/v1/authorize" {
@@ -149,8 +153,8 @@ func TestOAuthLoginRedirectsBackToTheGrafanaPath(t *testing.T) {
 	}
 
 	resp = oauthCallback(t, alice, ds, url.Values{"code": {"code-1"}, "state": {authorizeURL.Query().Get("state")}})
-	if resp.Status != http.StatusFound || resp.Headers["Location"][0] != returnTo {
-		t.Fatalf("callback returned %d %v, want a redirect to %q", resp.Status, resp.Headers["Location"], returnTo)
+	if resp.Status != http.StatusFound || resp.Headers["Location"][0] != returnTo || !slices.Equal(resp.Headers["Cache-Control"], []string{"no-store"}) {
+		t.Fatalf("callback returned %d %v, want an uncacheable redirect to %q", resp.Status, resp.Headers, returnTo)
 	}
 	if ds.oauthSessions.getSession(oauthUser(alice)) == nil {
 		t.Fatal("alice should be signed in")
@@ -179,7 +183,7 @@ func TestOAuthCallbackFailureLinksBackToReturnTo(t *testing.T) {
 			query.Set("state", authorizeURL.Query().Get("state"))
 
 			resp = oauthCallback(t, alice, ds, query)
-			if resp.Status < 400 || resp.Headers["Content-Type"][0] != "text/html; charset=utf-8" {
+			if resp.Status < 400 || resp.Headers["Content-Type"][0] != "text/html; charset=utf-8" || resp.Headers["Cache-Control"][0] != "no-store" {
 				t.Fatalf("callback returned %d %v, want an HTML error", resp.Status, resp.Headers["Content-Type"])
 			}
 			if want := `href="/d/abc/flight-test?orgId=1&amp;var-asset=a"`; !strings.Contains(string(resp.Body), want) {

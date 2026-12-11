@@ -4,6 +4,25 @@ import resourceRoutes from '../resourceRoutes.json';
 import { naturalCompare } from './naturalCompare';
 import { HIDDEN_TAG_KEYS, TagFilter } from '../types';
 
+// Grafana Enterprise and Cloud can cache resource responses per data source, shared by every user. With Nominal
+// sign-in, responses depend on who is signed in, so those data sources skip Grafana's cache on resource calls.
+export const noCacheHeaders = { 'X-Cache-Skip': 'true' };
+
+// Resource URLs of data sources that use Nominal sign-in, added by each DataSource as it is created. A URL is
+// never removed, so an older instance from before a switch to sign-in cannot turn the skip off.
+const signInUrls = new Set<string>();
+
+export const markUsesSignIn = (datasourceUrl: string) => {
+  signInUrls.add(datasourceUrl);
+};
+
+/** Posts to one of the data source's resource routes. */
+export const post = <T = any>(datasourceUrl: string, route: string, body: unknown, requestId?: string) =>
+  getBackendSrv().post<T>(`${datasourceUrl}/${route}`, body, {
+    requestId,
+    ...(signInUrls.has(datasourceUrl) && { headers: noCacheHeaders }),
+  });
+
 /** The plugin backend's own message for a request it rejected, or the fallback. */
 export const badRequestMessage = (error: unknown, fallback: string): string => {
   const { status, data } = (error ?? {}) as { status?: number; data?: { error?: unknown } };
@@ -110,7 +129,7 @@ export const createBasicAsset = (rid: string, title: string): Asset => ({
 
 /** Fetches assets by exact RID, in the order asked. Unknown RIDs are skipped. */
 export const fetchAssetsByRid = async (datasourceUrl: string, rids: string[]): Promise<Asset[]> => {
-  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.assetsByRid}`, rids);
+  const response = await post(datasourceUrl, resourceRoutes.assetsByRid, rids);
   return rids.flatMap((rid) => response?.[rid] ?? []);
 };
 
@@ -125,7 +144,7 @@ export const fetchAnyAssetByRid = async (datasourceUrl: string, rid: string): Pr
 
 /** Searches all assets, including those without supported data scopes. */
 export const searchAllAssets = async (datasourceUrl: string, searchText: string): Promise<Asset[]> => {
-  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.searchAssets}`, {
+  const response = await post(datasourceUrl, resourceRoutes.searchAssets, {
     query: {
       searchText: searchText || '',
       type: 'searchText',
@@ -146,7 +165,7 @@ export const searchAssets = async (datasourceUrl: string, searchText: string): P
 
 /** Returns up to 100 event labels matching the text, most used first. */
 export const searchEventLabels = async (datasourceUrl: string, text: string): Promise<string[]> => {
-  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.eventLabels}`, { q: text });
+  const response = await post(datasourceUrl, resourceRoutes.eventLabels, { q: text });
   return response?.labels ?? [];
 };
 
@@ -166,9 +185,7 @@ export const searchChannels = async (
     searchText,
     ...(options.exactMatch && { exactMatch: true }),
   };
-  const response = options.requestId
-    ? await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.channels}`, requestBody, { requestId: options.requestId })
-    : await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.channels}`, requestBody);
+  const response = await post(datasourceUrl, resourceRoutes.channels, requestBody, options.requestId);
   return response?.channels ?? [];
 };
 
@@ -189,17 +206,18 @@ export const searchDatasets = async (
   maxResults?: number,
   requestId?: string
 ): Promise<{ datasets: Dataset[]; truncated: boolean; partial: boolean }> => {
-  const response = await getBackendSrv().post(
-    `${datasourceUrl}/${resourceRoutes.datasets}`,
+  const response = await post(
+    datasourceUrl,
+    resourceRoutes.datasets,
     { searchText: searchText || '', maxResults },
-    { requestId }
+    requestId
   );
   return response ?? { datasets: [], truncated: false, partial: false };
 };
 
 /** Fetches datasets by exact RID. Unknown RIDs are skipped. */
 export const fetchDatasetsByRid = async (datasourceUrl: string, rids: string[]): Promise<Dataset[]> => {
-  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.datasetsByRid}`, { rids });
+  const response = await post(datasourceUrl, resourceRoutes.datasetsByRid, { rids });
   return response ?? [];
 };
 
@@ -219,13 +237,13 @@ export const searchRuns = async (
   request: { assetRids?: string[]; searchText?: string },
   requestId?: string
 ): Promise<RunItem[]> => {
-  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.runs}`, request, { requestId });
+  const response = await post(datasourceUrl, resourceRoutes.runs, request, requestId);
   return response ?? [];
 };
 
 /** Fetches runs by exact RID. Unknown or hidden runs are skipped. */
 export const fetchRunsByRid = async (datasourceUrl: string, rids: string[]): Promise<RunItem[]> => {
-  const response = await getBackendSrv().post(`${datasourceUrl}/${resourceRoutes.runsByRid}`, { rids });
+  const response = await post(datasourceUrl, resourceRoutes.runsByRid, { rids });
   return response ?? [];
 };
 
@@ -275,7 +293,7 @@ export const tagSearchRange = (range?: TimeRange) => {
 export const fetchTags = async (datasourceUrl: string, search: TagSearch, requestId?: string): Promise<TagList> => {
   const forKeys = search.key === undefined;
   const route = forKeys ? resourceRoutes.tagKeys : resourceRoutes.tagValues;
-  const list = await getBackendSrv().post<TagList>(`${datasourceUrl}/${route}`, search, { requestId });
+  const list = await post<TagList>(datasourceUrl, route, search, requestId);
   const values = forKeys ? list.values.filter((k) => !HIDDEN_TAG_KEYS.includes(k)) : list.values;
   return { ...list, values: values.sort(naturalCompare) };
 };
