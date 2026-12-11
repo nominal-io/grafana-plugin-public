@@ -33,6 +33,7 @@ var (
 	errSignInRequired = errors.New("sign in to Nominal to query this data source")
 	errNoGrafanaUser  = errors.New("a Grafana login is required to query this data source")
 	errRefreshFailed  = errors.New("could not refresh the Nominal sign-in, try again")
+	errOAuthAlerting  = errors.New("Alert rules can't use a data source with Nominal sign-in. Use an API key data source for alerting.")
 )
 
 // credentialErrorStatus is the HTTP status for a failure of applyOAuthCredential. Only 401 tells the panel that
@@ -43,6 +44,8 @@ func credentialErrorStatus(err error) int {
 		return http.StatusUnauthorized
 	case errors.Is(err, errNoGrafanaUser):
 		return http.StatusForbidden
+	case errors.Is(err, errOAuthAlerting):
+		return http.StatusBadRequest
 	}
 	return http.StatusBadGateway
 }
@@ -127,17 +130,22 @@ func (s *sessionStore) popPendingLogin(state string) (oauthPendingLogin, bool) {
 
 type grafanaUserKey struct{}
 
-// withGrafanaUser reads the user from the ID token Grafana forwards with each request. Grafana sets
-// this header itself, replacing any value the browser sends.
-func withGrafanaUser(ctx context.Context, idToken string) context.Context {
+// withGrafanaUser identifies the Grafana user by org and login from the plugin context, which Grafana fills
+// from its own session, and by the identifier claim of the ID token in X-Grafana-Id, the user's UID. The UID
+// keeps a user who later takes over a freed login from inheriting the old session. Requests without a login or
+// an identifier, such as anonymous viewers, get no user.
+//
+// The token's signature is not checked and on resource calls the header can carry the browser's value, so the
+// identifier only narrows the caller's own key: the login always comes from the plugin context.
+func withGrafanaUser(ctx context.Context, pCtx backend.PluginContext, idToken string) context.Context {
 	var claims struct {
-		Aud        string `json:"aud"`
 		Identifier string `json:"identifier"`
 	}
-	if !jwtClaims(idToken, &claims) || claims.Aud == "" || claims.Identifier == "" {
+	if pCtx.User == nil || pCtx.User.Login == "" || !jwtClaims(idToken, &claims) || claims.Identifier == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, grafanaUserKey{}, claims.Aud+"\x00"+claims.Identifier)
+	user := fmt.Sprintf("%d\x00%s\x00%s", pCtx.OrgID, pCtx.User.Login, claims.Identifier)
+	return context.WithValue(ctx, grafanaUserKey{}, user)
 }
 
 // jwtClaims decodes a JWT's payload into claims without verifying its signature.
@@ -150,8 +158,7 @@ func jwtClaims(token string, claims any) bool {
 	return err == nil && json.Unmarshal(payload, claims) == nil
 }
 
-// oauthUser identifies the signed-in Grafana user by org and user UID, which a deleted and recreated
-// user does not inherit.
+// oauthUser is the Grafana user that Nominal sign-ins are keyed on, or "" without a login.
 func oauthUser(ctx context.Context) string {
 	user, _ := ctx.Value(grafanaUserKey{}).(string)
 	return user
@@ -430,7 +437,7 @@ func (h *NominalResourceHandler) beginOAuthSignIn(ctx context.Context, returnTo 
 	}
 	user := oauthUser(ctx)
 	if user == "" {
-		return "", http.StatusUnauthorized, errors.New("No signed-in Grafana user")
+		return "", http.StatusForbidden, errors.New("Sign in to Grafana first: anonymous viewers can't sign in to Nominal")
 	}
 	redirectURI, err := buildRedirectURI(ctx, h.datasource.settings.UID)
 	if err != nil {

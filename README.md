@@ -285,9 +285,10 @@ secureJsonData:
 Signing in:
 
 - Each user signs in with **Sign in to Nominal** in the query editor. Queries that failed while signed out, including the asset, data scope and channel selectors, reload after sign-in.
-- Users must be signed in to Grafana; anonymous viewers can't sign in to Nominal.
+- Users must be signed in to Grafana; anonymous viewers can't sign in to Nominal. A sign-in belongs to the Grafana org, login and user, so changing a login, or deleting a user and creating another with the same login, signs that user out of Nominal.
 - Sign-ins are held in the plugin's memory. Restarting Grafana or saving the data source settings signs every user out.
 - An API key saved before switching to OAuth is never sent.
+- Alert rules can't use a data source with Nominal sign-in. Use an API key data source for alerting.
 
 ## API Testing
 
