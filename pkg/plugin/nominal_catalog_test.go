@@ -688,7 +688,7 @@ func TestGetChannelDataType(t *testing.T) {
 		{ptrSeriesDataType(api.SeriesDataType_LOG), "log", true},
 		{ptrSeriesDataType(api.SeriesDataType_STRING_ARRAY), "string_array", false},
 		{ptrSeriesDataType(api.SeriesDataType_DOUBLE_ARRAY), "double_array", false},
-		{ptrSeriesDataType(api.SeriesDataType_STRUCT), "struct", false},
+		{ptrSeriesDataType(api.SeriesDataType_STRUCT), "struct", true},
 		{ptrSeriesDataType(api.SeriesDataType_VIDEO), "video", false},
 		{ptrSeriesDataType(api.SeriesDataType_SPATIAL), "spatial", false},
 		{ptrSeriesDataType(api.SeriesDataType_UNKNOWN), "unknown", false},

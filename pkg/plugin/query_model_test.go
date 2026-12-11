@@ -159,6 +159,55 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 			wantPreparedQueryKind: preparedQueryBatchable,
 		},
 		{
+			name:    "a struct channel query without a field path is rejected",
+			model:   NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: " "},
+			wantErr: "Channel `pose` is a struct channel. Set a field path to read one of its fields.",
+		},
+		{
+			name:    "a malformed struct field path is rejected",
+			model:   NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: "meta..x"},
+			wantErr: "Field path `meta..x` is not valid. Use keys separated by dots and [n] for array elements, for example items[0].value.",
+		},
+		{
+			name:    "a struct field path with an unknown variable is rejected",
+			model:   NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: "meta.$field"},
+			wantErr: "No variable named `$field`.",
+		},
+		{
+			name:    "a multi-value field path variable is rejected",
+			model:   NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: "{a,b}", StructFieldPathSource: "$field"},
+			wantErr: "Field path is `$field`, currently `{a,b}`. The field path takes a single value.",
+		},
+		{
+			name:    "an empty field path variable is named",
+			model:   NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPathSource: "$field"},
+			wantErr: "Field path is `$field`, currently empty. Check that variable.",
+		},
+		{
+			name:                  "a field path variable that resolved is accepted",
+			model:                 NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: "meta.x", StructFieldPathSource: "meta.$field"},
+			wantAggregations:      []string{AggMean},
+			wantPreparedQueryKind: preparedQueryBatchable,
+		},
+		{
+			name:    "a struct field of another type is rejected",
+			model:   NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: "x", StructFieldType: "log"},
+			wantErr: "Field type `log` is not numeric or string.",
+		},
+		{
+			name:                  "a numeric struct field takes numeric aggregations",
+			model:                 NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: "meta.span.max"},
+			wantAggregations:      []string{AggMean},
+			wantPreparedQueryKind: preparedQueryBatchable,
+		},
+		{
+			name:                  "a string struct field skips numeric aggregation validation",
+			model:                 NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "pose", ChannelDataType: "struct", StructFieldPath: "meta.site", StructFieldType: "string", Aggregations: []string{"BOGUS"}},
+			wantAggregations:      []string{"BOGUS"},
+			wantExplicit:          true,
+			wantPreparedQueryKind: preparedQueryBatchable,
+		},
+		{
 			name:    "query without a source is rejected",
 			model:   NominalQueryModel{},
 			wantErr: "query must have a channel and an asset, run or dataset",
@@ -217,6 +266,44 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 
 // A query whose channel or source a variable picked, or that has no saved type, takes the channel's
 // type from a lookup. Any other query keeps its saved type with no lookup.
+// Field paths follow Compute's grammar: keys and [n] indices with a dot or nothing between them.
+func TestStructFieldPathSyntax(t *testing.T) {
+	for _, tt := range []struct {
+		path  string
+		valid bool
+	}{
+		{"meta.span.max", true},
+		{"items[0].value", true},
+		{"[0]", true},
+		{"[0][1]", true},
+		{"a.[0]", true},
+		{"a[0]b", true},
+		{"0", true},
+		{"key with spaces", true},
+		{"a[2147483647]", true},
+		{".a", false},
+		{"a.", false},
+		{"meta..x", false},
+		{"a[]", false},
+		{"a[x]", false},
+		{"a[-1]", false},
+		{"a]b", false},
+		{"a[0", false},
+		{"a[2147483648]", false},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			qm := NominalQueryModel{Channel: "pose", ChannelDataType: ChannelDataTypeStruct, StructFieldPath: tt.path}
+			err := qm.structFieldError()
+			if tt.valid && err != nil {
+				t.Errorf("error = %v, want none", err)
+			}
+			if !tt.valid && (err == nil || !strings.Contains(err.Error(), "is not valid")) {
+				t.Errorf("error = %v, want a not-valid error", err)
+			}
+		})
+	}
+}
+
 func TestPrepareQueryChannelType(t *testing.T) {
 	regexRow := []TagFilter{{"site", "=~", []string{"a.*"}}}
 	channel := templateSources{Channel: "$channel"}
@@ -240,10 +327,10 @@ func TestPrepareQueryChannelType(t *testing.T) {
 		{"log channel saved as numeric accepts a regex row", "app.logs", "numeric", channel, api.SeriesDataType_LOG, regexRow, "", "log", ""},
 		{"numeric channel saved as log rejects a regex row", "temp", "log", source, api.SeriesDataType_DOUBLE, regexRow, "", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
 		{"numeric channel saved as log rejects a message search", "temp", "log", source, api.SeriesDataType_DOUBLE, nil, "error", "", "Channel `temp` is numeric in this source, but the query's filters were written for a log channel."},
-		{"struct channel saved as numeric is rejected", "pose", "numeric", channel, api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. This data source can query numeric, string and log channels."},
-		{"string array channel saved as string is rejected", "tags", "string", channel, api.SeriesDataType_STRING_ARRAY, nil, "", "", "Channel `tags` is a string array channel. This data source can query numeric, string and log channels."},
-		{"unknown channel type is rejected", "blob", "", templateSources{}, api.SeriesDataType_UNKNOWN, nil, "", "", "Channel `blob` is an unknown channel. This data source can query numeric, string and log channels."},
-		{"saved struct type is rejected", "pose", "struct", templateSources{}, api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. This data source can query numeric, string and log channels."},
+		{"struct channel saved as numeric needs a field path", "pose", "numeric", channel, api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. Set a field path to read one of its fields."},
+		{"string array channel saved as string is rejected", "tags", "string", channel, api.SeriesDataType_STRING_ARRAY, nil, "", "", "Channel `tags` is a string array channel. This data source can query numeric, string, log and struct channels."},
+		{"unknown channel type is rejected", "blob", "", templateSources{}, api.SeriesDataType_UNKNOWN, nil, "", "", "Channel `blob` is an unknown channel. This data source can query numeric, string, log and struct channels."},
+		{"saved struct type needs a field path", "pose", "struct", templateSources{}, api.SeriesDataType_STRUCT, nil, "", "", "Channel `pose` is a struct channel. Set a field path to read one of its fields."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

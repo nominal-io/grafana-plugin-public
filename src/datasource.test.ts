@@ -335,6 +335,23 @@ describe('applyTemplateVariables', () => {
     expect(result.datasetRid).toBe('ri.dataset.1');
   });
 
+  it('replaces a variable in the struct field path', () => {
+    mockVariables({ field: 'span.max' });
+    const result = createDataSource().applyTemplateVariables(
+      {
+        refId: 'A',
+        datasetRid: 'ri.dataset.1',
+        channel: 'pose',
+        channelDataType: 'struct',
+        structFieldPath: 'meta.$field',
+      },
+      {}
+    );
+    expect(result.structFieldPath).toBe('meta.span.max');
+    expect(result.structFieldPathSource).toBe('meta.$field');
+    expect(result.templateSources).toBeUndefined();
+  });
+
   it.each([
     ['replaces the run RID', [], {}, 'ri.scout.main.run.1', 'ri.scout.main.run.1'],
     ['sends no run for a variable set to All with an asset', ['run'], { assetRid: 'ri.a' }, '', undefined],

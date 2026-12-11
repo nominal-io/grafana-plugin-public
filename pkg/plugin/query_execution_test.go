@@ -549,15 +549,18 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 		dataset + "/temp":   api.SeriesDataType_DOUBLE,
 		dataset + "/events": api.SeriesDataType_LOG,
 		dataset + "/pose":   api.SeriesDataType_STRUCT,
+		dataset + "/tags":   api.SeriesDataType_STRING_ARRAY,
 		dataset + "/flaky":  api.SeriesDataType_STRING,
 		dataset + "/odd":    api.SeriesDataType_DOUBLE,
 	}
 	// The series kind compute accepts for each channel. It rejects any other kind, and every kind for
-	// a channel not listed.
-	accepts := map[string]string{"state": "enum", "temp": "numeric", "events": "log"}
+	// a channel not listed. It reads pose only through a field.
+	accepts := map[string]string{"state": "enum", "temp": "numeric", "events": "log", "pose": "numeric"}
 	query := func(channel, saved string) NominalQueryModel {
 		return NominalQueryModel{DatasetRid: dataset, Channel: channel, ChannelDataType: saved}
 	}
+	poseField := query("pose", "numeric")
+	poseField.StructFieldPath = "meta.span.max"
 	templated := query("flaky", "numeric")
 	templated.TemplateSources = templateSources{Channel: "$channel"}
 	fill := make([]NominalQueryModel, maxBatchComputeSubrequests)
@@ -615,8 +618,21 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 		},
 		{
 			name:        "unsupported channel",
+			queries:     []NominalQueryModel{query("tags", "numeric")},
+			wantErrs:    map[string]string{"0": "Channel `tags` is saved as a numeric channel, but it is a string array channel."},
+			wantBatches: []int{1},
+			wantLookups: [][]string{{dataset + "/tags"}},
+		},
+		{
+			name:        "struct channel with a field path",
+			queries:     []NominalQueryModel{poseField},
+			wantBatches: []int{1, 1},
+			wantLookups: [][]string{{dataset + "/pose"}},
+		},
+		{
+			name:        "struct channel without a field path",
 			queries:     []NominalQueryModel{query("pose", "numeric")},
-			wantErrs:    map[string]string{"0": "Channel `pose` is saved as a numeric channel, but it is a struct channel."},
+			wantErrs:    map[string]string{"0": "Channel `pose` is a struct channel. Set a field path to read one of its fields."},
 			wantBatches: []int{1},
 			wantLookups: [][]string{{dataset + "/pose"}},
 		},
@@ -659,7 +675,8 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 					}
 					results[i] = createMockErrorResult(400, "Compute:ChannelHasWrongType")
 					for channel, accepted := range accepts {
-						if kind != accepted || !strings.Contains(node, strconv.Quote(channel)) {
+						if kind != accepted || !strings.Contains(node, strconv.Quote(channel)) ||
+							(channel == "pose") != strings.Contains(node, "extractFromStruct") {
 							continue
 						}
 						switch kind {

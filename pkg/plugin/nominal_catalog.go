@@ -689,8 +689,8 @@ func getChannelMetadataDescription(channel datasourceapi.ChannelMetadata) string
 
 // getChannelDataType normalizes the API's SeriesDataType to "numeric", "string" or "log".
 // Any other type, including one added to the API later, comes back as its lowercased name,
-// which supportedChannelDataType rejects. Returns "" when the channel has no type, and an
-// untyped channel is queried as numeric.
+// such as "struct", and supportedChannelDataType decides whether a query can read it.
+// Returns "" when the channel has no type, and an untyped channel is queried as numeric.
 func getChannelDataType(dataType *api.SeriesDataType) string {
 	if dataType == nil {
 		return ""

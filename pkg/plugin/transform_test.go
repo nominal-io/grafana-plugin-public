@@ -491,6 +491,17 @@ func TestDisplayNameFromDS(t *testing.T) {
 		}
 	})
 
+	t.Run("a struct field's frames are named after the channel and the field", func(t *testing.T) {
+		qm := NominalQueryModel{Channel: "pose", ChannelDataType: ChannelDataTypeStruct, StructFieldPath: "meta.span.max", Aggregations: []string{AggMean}}
+		resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockArrowComputeResult([]float64{1, 2}), qm)
+		if resp.Error != nil || len(resp.Frames) != 1 {
+			t.Fatalf("error = %v, frames = %d; want one frame", resp.Error, len(resp.Frames))
+		}
+		if got := resp.Frames[0].Fields[1].Config.DisplayNameFromDS; got != "pose.meta.span.max" {
+			t.Errorf("DisplayNameFromDS = %q, want %q", got, "pose.meta.span.max")
+		}
+	})
+
 	t.Run("a run query's frames carry the run window, open or closed", func(t *testing.T) {
 		end := int64(2000)
 		for _, run := range []*runItem{{Rid: "r", Title: "T", StartMs: 1000, EndMs: &end}, {Rid: "r", Title: "T", StartMs: 1000}} {
@@ -800,9 +811,9 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 	for _, tc := range []struct {
 		errType, dataType, want string
 	}{
-		{"Compute:ChannelHasWrongType", "string", "Channel `status` is not a string channel. This data source can query numeric, string and log channels. If it is one of those, re-select the channel to update its type. (Compute:ChannelHasWrongType)"},
-		{"Compute:ChannelHasWrongType", "", "Channel `status` is not a numeric channel. This data source can query numeric, string and log channels. If it is one of those, re-select the channel to update its type. (Compute:ChannelHasWrongType)"},
-		{"ChannelHasWrongType", "numeric", "Channel `status` is not a numeric channel. This data source can query numeric, string and log channels. If it is one of those, re-select the channel to update its type. (ChannelHasWrongType)"},
+		{"Compute:ChannelHasWrongType", "string", "Channel `status` is not a string channel. This data source can query numeric, string, log and struct channels. If it is one of those, re-select the channel to update its type. (Compute:ChannelHasWrongType)"},
+		{"Compute:ChannelHasWrongType", "", "Channel `status` is not a numeric channel. This data source can query numeric, string, log and struct channels. If it is one of those, re-select the channel to update its type. (Compute:ChannelHasWrongType)"},
+		{"ChannelHasWrongType", "numeric", "Channel `status` is not a numeric channel. This data source can query numeric, string, log and struct channels. If it is one of those, re-select the channel to update its type. (ChannelHasWrongType)"},
 	} {
 		t.Run("wrong channel type "+tc.errType+" "+tc.dataType, func(t *testing.T) {
 			qm := NominalQueryModel{Channel: "status", AssetRid: "ri.nominal.asset.test", ChannelDataType: tc.dataType}
@@ -989,6 +1000,40 @@ func TestEmptyComputeResultsReturnNoFrames(t *testing.T) {
 			}
 			if len(resp.Frames[0].Meta.Notices) != 1 || resp.Frames[0].Meta.Notices[0] != want {
 				t.Errorf("notices = %+v, want [%+v]", resp.Frames[0].Meta.Notices, want)
+			}
+		})
+	}
+}
+
+// Compute leaves out points where a struct field is missing or of another type, so an empty struct
+// field result carries a warning that points at the path. With tag filters, the filters' warning
+// is shown instead, naming the path too.
+func TestEmptyStructFieldResultWarns(t *testing.T) {
+	filters := []TagFilter{{Key: "vehicle", Operator: "=", Values: []string{"a"}}}
+	tests := []struct {
+		name       string
+		result     computeapi.ComputeWithUnitsResult
+		fieldType  string
+		tagFilters []TagFilter
+		want       string
+	}{
+		{"numeric field", createMockArrowComputeResult([]float64{}), "", nil,
+			"No numeric values at `meta.span.max` in channel `pose` in this time range. If the channel has data here, check the field path and its type."},
+		{"string field", createMockEnumComputeResult(), ChannelDataTypeString, nil,
+			"No string values at `meta.span.max` in channel `pose` in this time range. If the channel has data here, check the field path and its type."},
+		{"field with tag filters", createMockArrowComputeResult([]float64{}), "", filters,
+			"No data for channel \"pose\" at `meta.span.max` with the tag filters vehicle = a. Check the filters, the field path and the time range."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			qm := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.test", Channel: "pose", ChannelDataType: ChannelDataTypeStruct,
+				StructFieldPath: "meta.span.max", StructFieldType: tt.fieldType, Aggregations: []string{AggMean}, TagFilters: tt.tagFilters}
+			resp := newTestQueryExecution(withCatalog(&Datasource{}), nil).transformBatchResult(tt.result, qm)
+			if resp.Error != nil || len(resp.Frames) != 1 || len(resp.Frames[0].Fields) != 0 {
+				t.Fatalf("error = %v, frames = %v; want one fieldless frame", resp.Error, resp.Frames)
+			}
+			if notices := resp.Frames[0].Meta.Notices; len(notices) != 1 || notices[0].Text != tt.want {
+				t.Errorf("notices = %+v, want %q", notices, tt.want)
 			}
 		})
 	}
