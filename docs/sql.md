@@ -10,12 +10,13 @@ between them. New queries default to Compute.
 SQL uses the data source's Base URL, API key and Workspace RID. The Base URL must
 use `https`, because SQL runs over gRPC on the same host. Queries run in the
 configured Workspace RID, or in the API key's default workspace when it is
-empty, and the key needs read access to that workspace's data.
+empty, and the key needs read access to that workspace's data. With Nominal
+sign-in, SQL runs as the signed-in user, with that user's access.
 
 **Save & test** checks the API key, access to the Workspace RID when one is set,
 and that the SQL service accepts the key and has a workspace to query. A SQL
 problem is reported in the result message without failing the check, because
-Compute queries still work.
+asset queries can still work.
 
 ## Writing queries
 
@@ -349,12 +350,5 @@ Nominal API also rate-limits SQL requests.
 
 ## Testing
 
-The development setup in the [README](../README.md#development-and-e2e-testing)
-applies to SQL. The browser test mocks query results, so it needs a local
-Grafana but no Nominal credentials:
-
-```sh
-pnpm exec playwright test tests/sqlQueryEditor.spec.ts
-```
-
-The live SQL test in the README runs real queries against self-provisioned data.
+The SQL tests and their setup are described in
+[CONTRIBUTING.md](../CONTRIBUTING.md#sql).

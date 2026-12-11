@@ -1,364 +1,162 @@
-- [Nominal Datasource Grafana Plugin](#nominal-datasource-grafana-plugin)
-  - [Plugin Architecture](#plugin-architecture)
-  - [Quick Start](#quick-start)
-    - [Development and E2E testing](#development-and-e2e-testing)
-    - [Verify Plugin Installation](#verify-plugin-installation)
-    - [Reviewer bootstrap](#reviewer-bootstrap)
-  - [Installing Plugin on Existing Grafana Instances](#installing-plugin-on-existing-grafana-instances)
-  - [Nominal sign-in (OAuth)](#nominal-sign-in-oauth)
-  - [API Testing](#api-testing)
-- [Docs and other references](#docs-and-other-references)
+# Nominal data source for Grafana
 
-# Nominal Datasource Grafana Plugin
+Query Nominal assets, datasets and runs from Grafana dashboards, Explore and alert rules. The plugin reads numeric, string and log channels through Nominal's compute API, and runs Nominal SQL for anything the query builder does not cover.
 
-This repository contains **Nominal Grafana plugins** for integrating with the Nominal API.
+![A Grafana dashboard showing Nominal channels](src/img/dashboard.png)
 
-## Plugin Architecture
+The full usage guide, covering queries, tag filters, variables and annotations, is in [src/README.md](src/README.md). It is the same page Grafana shows in its plugin catalog. SQL is described in [docs/sql.md](docs/sql.md).
 
-This is a **production-ready Grafana data source plugin** with:
+## Requirements
 
-- **Go backend**: API key or per-user Nominal sign-in, and server-side processing
-- **TypeScript frontend**: Modern React-based query editor and configuration UI
-- **Full-stack integration**: Backend handles API calls, frontend provides intuitive interface
-- **Enterprise features**: Authentication, caching, and optimized performance
+- Grafana 12.4 or later. For Grafana 12.1 to 12.3, use plugin version 0.16.0.
+- A Nominal account with access to the data you want to show.
+- One of:
+  - a Nominal API key, or
+  - an OAuth client that Nominal registers for your Grafana, so that each user queries Nominal as themselves.
 
-> **Note**: Alternative implementations (pure TypeScript, panel plugin) are available in the [`archive/`](./archive/) directory for reference and development purposes.
+## Install
 
-For SQL setup, examples and local testing, see [SQL queries](docs/sql.md).
+### From the Grafana plugin catalog
 
-## Quick Start
+In Grafana, go to **Administration** > **Plugins and data** > **Plugins**, search for **Nominal**, and select **Install**.
 
-### Development and E2E testing
-
-(required for Playwright tests)
+Or install it from the command line and restart Grafana:
 
 ```sh
-pnpm install
-
-# Build and start development environment:
-mage -v                    # Build Go backend
-pnpm run build            # Build TypeScript frontend
-pnpm run server           # Start Docker development environment (with pre-configured datasource)
-
-# Run E2E tests (requires development environment):
-pnpm run e2e              # Run Playwright tests
+grafana cli plugins install nominal-nominalds-datasource
 ```
 
-> **Note**: Use `pnpm run server` (development Docker) for testing - it includes pre-configured datasources that Playwright tests expect. The production build starts with unconfigured datasources and will cause test failures.
+In Docker, set `GF_PLUGINS_PREINSTALL_SYNC=nominal-nominalds-datasource` to install the plugin when the container starts.
 
-### Adding frontend resource routes
+### From a GitHub release
 
-Use `src/resourceRoutes.json` for frontend resource paths and register their POST handlers in `pkg/plugin/resource_handler.go`. The Go tests check every manifest entry against the router without live credentials. Add handler tests for request and response behavior.
-
-### Backend integration tests
-
-The Go backend tests run without live Nominal credentials by default:
+Each [GitHub release](https://github.com/nominal-io/grafana-plugin-public/releases) has a signed plugin ZIP. Release tags have the form `nominal-grafana-plugin@<version>`:
 
 ```sh
-go test ./pkg/...
+VERSION=0.17.1
+curl -fLO "https://github.com/nominal-io/grafana-plugin-public/releases/download/nominal-grafana-plugin@${VERSION}/nominal-nominalds-datasource-${VERSION}.zip"
+unzip "nominal-nominalds-datasource-${VERSION}.zip" -d /var/lib/grafana/plugins/
 ```
 
-Live Nominal API checks are opt-in so normal CI and local unit tests do not
-depend on external data or credentials.
+Then restart Grafana. The ZIP holds backend binaries for Linux (amd64, arm64, arm), macOS (amd64, arm64) and Windows (amd64).
 
-Run the live health-check integration test with:
+To install a release ZIP with the Grafana CLI or Docker instead, pass its URL:
 
 ```sh
-NOMINAL_LIVE_TESTS=1 \
-NOMINAL_API_KEY=... \
-go test -count=1 ./pkg/plugin -run TestLiveNominalCheckHealthIntegration
+grafana cli --pluginUrl "<ZIP URL>" plugins install nominal-nominalds-datasource
+# Docker: GF_PLUGINS_PREINSTALL_SYNC=nominal-nominalds-datasource@<version>@<ZIP URL>
 ```
 
-`NOMINAL_BASE_URL` is optional and defaults to `https://api.gov.nominal.io/api`.
-For the shared local plugin `.env` credentials, use the staging API URL:
+## Configure
 
-```sh
-set -a
-. ./.env
-set +a
+Go to **Connections** > **Data sources** > **Add data source** and choose **Nominal**.
 
-NOMINAL_LIVE_TESTS=1 \
-NOMINAL_BASE_URL=https://api-staging.gov.nominal.io/api \
-go test -count=1 ./pkg/plugin -run TestLiveNominalCheckHealthIntegration -v
-```
+| Setting | Value |
+| --- | --- |
+| Base URL | Your Nominal API endpoint, including the `/api` path, for example `https://api.gov.nominal.io/api`. The URL depends on which Nominal deployment you use. SQL queries, dataset and run queries, and Nominal sign-in need `https`. |
+| Authentication | **API key** or **Nominal sign-in (OAuth)**. See below. |
+| Workspace RID | Recommended. Limits asset and dataset search to one workspace and sets the workspace SQL queries run in. When empty, search covers every workspace you can access, and SQL uses your default workspace. |
 
-To also run the live `QueryData` and SQL integration paths, point the test at staging.
-The test creates a temporary asset, data scope, and dataset, ingests a CSV with numeric
-and string channels, writes a log channel, waits once for the data to become queryable,
-runs every query check against it, and archives the temporary asset and dataset
-during cleanup. Waits stop a minute before the `go test` deadline, which covers
-the whole run, so raise `-timeout` when ingest is slow.
+In Nominal, open **Settings** > **API keys** to create an API key. The Base URL and Workspace RID are shown on the same page.
 
-```sh
-set -a
-. ./.env
-set +a
+Select **Save & test**. The check confirms that Grafana can reach Nominal and authenticate, shows the workspace name when a Workspace RID is set, and reports a SQL problem without failing, because asset queries can still work.
 
-NOMINAL_LIVE_TESTS=1 \
-NOMINAL_BASE_URL=https://api-staging.gov.nominal.io/api \
-go test -count=1 ./pkg/plugin -run TestLiveNominalQueries -v
-```
+### API key
 
-Optional settings:
+Every query runs with one Nominal API key, so every Grafana user who can use the data source sees what that key can see. Grafana stores the key encrypted and only the plugin backend uses it.
 
-- `NOMINAL_WORKSPACE_RID`: workspace for queries and temporary test resources.
-  Required when the key has no default workspace.
+Use an API key for alert rules, recording rules, public dashboards and any other query that runs without a signed-in user.
 
-- `NOMINAL_ALLOW_DEFAULT_LIVE_WRITES=1`: allows the self-provisioning query
-  test to create temporary resources against the default production base URL.
-  Without this, set `NOMINAL_BASE_URL` explicitly for writeful live tests.
+### Nominal sign-in (OAuth)
 
-To check tag filters and the tag key and value routes, run the live test below with
-the same environment. It creates a temporary dataset with two tagged vehicles and
-archives it during cleanup.
+Each Grafana user signs in to Nominal, and their queries run with their own Nominal permissions.
 
-```sh
-NOMINAL_LIVE_TESTS=1 \
-NOMINAL_BASE_URL=https://api-staging.gov.nominal.io/api \
-go test -count=1 ./pkg/plugin -run TestLiveNominalTagFilters -v
-```
-
-### Verify Plugin Installation
-
-After starting the container, verify the plugin is installed:
-
-```sh
-# Check if plugin directory exists
-docker exec <container-name> ls -la /var/lib/grafana/plugins/nominal-nominalds-datasource/
-
-# Should show:
-# - module.js (frontend)
-# - gpx_nominal_ds_linux_amd64 (backend binary)
-# - plugin.json (metadata)
-```
-
-- **Build Output**: The build creates a production-ready Grafana image containing:
-
-  - Built TypeScript frontend
-  - Built Go backend
-  - Nominal datasource plugin
-
-- Access deployed instance at http://localhost:3000 (credentials from your `.env` file):
-
-  1. Login with your configured credentials
-  2. Go to **Configuration > Data sources**
-  3. Click **Add data source**
-  4. Look for **Nominal** in the list
-
-### Reviewer bootstrap
-
-For plugin catalog review setup, see:
-
-- [REVIEW.md](./REVIEW.md)
-
-Provisioned resources included in this repo:
-
-- Datasource provisioning: `provisioning/datasources/datasources.yml`
-- Dashboard provisioning provider: `provisioning/dashboards/dashboards.yml`
-- Reviewer dashboard JSON: `provisioning/dashboards/json/nominal-review-dashboard.json`
-
-> **Note**: Internal deployment tooling (Helm/ECR/production Docker build) is maintained in a private audit repository and intentionally omitted here.
-
-## Installing Plugin on Existing Grafana Instances
-
-If you already have Grafana running (cloud, self-hosted, or on-prem) and just need to install the plugin, download the pre-built plugin ZIP from [GitHub Releases](../../releases).
-Releases are cut automatically via release-please when conventional commits land on `main`.
-
-### Quick Install
-
-```bash
-# Download the latest release (replace VERSION with the GitHub release version)
-VERSION="0.11.0"
-curl -L "https://github.com/nominal-io/grafana-plugin-public/releases/download/${VERSION}/nominal-nominalds-datasource-${VERSION}.zip" \
-  -o plugin.zip
-
-# Extract to Grafana plugins directory
-unzip plugin.zip -d /var/lib/grafana/plugins/
-
-# Restart Grafana to load the plugin
-sudo systemctl restart grafana-server
-# or for Docker: docker restart <grafana-container>
-```
-
-### Configuration
-
-Release artifacts created after Grafana grants public signing include a Grafana plugin signature. Install those ZIP files normally, without configuring Grafana to allow unsigned plugins.
-
-Older unsigned ZIP files still require Grafana to explicitly allow the plugin:
-
-```ini
-# In grafana.ini or via environment variable
-[plugins]
-allow_loading_unsigned_plugins = nominal-nominalds-datasource
-
-# Or as environment variable:
-# GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS=nominal-nominalds-datasource
-```
-
-### Public release signing
-
-Public signing follows Grafana's signing and review flow. Grafana must approve the plugin for public signing before a signed release can be cut successfully.
-
-Configure this GitHub secret before cutting a release tag:
-
-- `GRAFANA_PLUGIN_ACCESS_KEY`: the Grafana access policy token with `plugins:write` scope.
-
-For a local signing check, build the plugin first and then run:
-
-```bash
-GRAFANA_ACCESS_POLICY_TOKEN="$GRAFANA_PLUGIN_ACCESS_KEY" \
-  pnpm run sign
-```
-
-The local command maps `GRAFANA_PLUGIN_ACCESS_KEY` to `GRAFANA_ACCESS_POLICY_TOKEN` because that is the environment variable name Grafana's signing tool reads.
-
-Do not commit tokens or generated signing output from `dist/`.
-
-Signing without `rootUrls` is the public plugin path. Grafana approval is tied to the plugin ID, so if the plugin ID changes, the signing command may fail until the review submission is updated and Grafana approves that ID.
-
-The release workflow also creates a GitHub provenance attestation for the signed plugin ZIP before running Grafana's release validator.
-
-### Grafana review submission
-
-Grafana does not require the first public review submission to be signed. For the initial review, package the plugin ZIP, run the validator, and submit the plugin through Grafana's plugin publishing flow with:
-
-- Plugin ZIP URL
-- ZIP SHA1 hash
-- Source code URL
-- Testing guidance
-- Provisioning details from [REVIEW.md](./REVIEW.md)
-
-After Grafana approves the plugin and grants its public signature level, cut a release tag so the release workflow can sign and publish the catalog-ready ZIP.
-
-### Verify Installation
-
-```bash
-# Check plugin files exist
-ls -la /var/lib/grafana/plugins/nominal-nominalds-datasource/
-
-# Expected files:
-# - module.js (frontend)
-# - gpx_nominal_ds_linux_amd64 (backend binary for Linux)
-# - gpx_nominal_ds_darwin_amd64 (backend binary for macOS Intel)
-# - gpx_nominal_ds_darwin_arm64 (backend binary for macOS Apple Silicon)
-# - plugin.json (metadata)
-```
-
-Then in Grafana UI:
-1. Go to **Configuration > Data sources**
-2. Click **Add data source**
-3. Search for **Nominal**
-4. Configure with your Nominal API key, base URL, and (recommended) workspace RID. To query Nominal as each Grafana user instead of with an API key, see [Nominal sign-in (OAuth)](#nominal-sign-in-oauth).
-
-## How channel data is summarized
-
-Channel queries split the time range into buckets, one per point in the panel's max data points (usually about one per pixel), and return one point per bucket.
-
-- **Numeric channels** return the selected aggregations per bucket (mean by default). Mean, min, max, count and variance are drawn at the bucket's end. First and last point are drawn at their samples' own timestamps. LTTB returns real samples chosen to keep the line's shape.
-- **String channels** return the most frequent value in each bucket, drawn at the bucket's end. A bucket holding a single sample is drawn at that sample's own timestamp, so sparse string channels show their real times.
-
-## Nominal sign-in (OAuth)
-
-With **Authentication** set to **Nominal sign-in (OAuth)**, each Grafana user signs in to Nominal and queries run as that user, instead of with a shared API key.
-
-Setup:
-
-1. Ask Nominal to register an OAuth client for your Grafana with this redirect URI, where the root URL is Grafana's `root_url` setting:
+1. Add the data source with an `https` Base URL, set **Authentication** to **Nominal sign-in (OAuth)**, and select **Save & test** to save it. The check reports "OAuth Client ID is required" until you finish the next steps. To provision the data source instead, give it a fixed `uid`, as shown under Provisioning below.
+2. Ask Nominal (or your Nominal administrator, if you run Nominal yourself) to register an OAuth client for your Grafana with this redirect URI:
 
    ```
    <Grafana root URL>/api/datasources/uid/<data source UID>/resources/oauth/callback
    ```
 
-2. In the data source settings, set **Authentication** to **Nominal sign-in (OAuth)** and enter the **OAuth Client ID**, plus the **OAuth Client Secret** if Nominal issued one. The Base URL must be `https`.
+   The root URL is Grafana's `root_url` setting. The UID is in the data source's settings URL.
+3. In the data source settings, enter the **OAuth Client ID**, and the **OAuth Client Secret** if one was issued.
+4. Select **Save & test**. If you have not signed in to Nominal yet, the check confirms only that Nominal accepts the client.
 
-To provision the data source instead:
+Users sign in with **Sign in to Nominal** in the query editor. A dashboard opened while signed out sends the user to the Nominal sign-in page once per browser tab, and panels that need a sign-in show a warning.
 
-```yaml
-jsonData:
-  baseUrl: 'https://api.gov.nominal.io/api'
-  authMode: 'oauth'
-  oauthClientId: '<client ID>'
-secureJsonData:
-  oauthClientSecret: '<client secret>'
-```
+Limits:
 
-Signing in:
-
-- Each user signs in with **Sign in to Nominal** in the query editor. Queries that failed while signed out, including the asset, data scope and channel selectors, reload after sign-in.
-- Users must be signed in to Grafana; anonymous viewers can't sign in to Nominal.
-- Sign-ins are held in the plugin's memory. Restarting Grafana or saving the data source settings signs every user out.
+- Alert rules and recording rules cannot query an OAuth data source, because they run without a signed-in user. Use a second data source with an API key for alerting.
+- Anonymous viewers and public dashboards cannot sign in, so their queries fail.
+- Sign-ins are held in the memory of the Grafana server. Restarting Grafana or saving the data source settings signs every user out.
+- Each Grafana server keeps its own sign-ins. With several Grafana replicas behind a load balancer, users must sign in on each replica unless the load balancer keeps a user on one replica.
+- Grafana query and resource caching, a Grafana Enterprise and Grafana Cloud feature, stores results per data source and query, not per user. Do not turn it on for a Nominal sign-in data source, or one user can see another user's results.
 - An API key saved before switching to OAuth is never sent.
 
-## API Testing
+### Provisioning
 
-With Backend Plugin (Go + TypeScript): The backend plugin uses `/resources/` endpoints that route through the Go backend.
+API key:
 
-- Health Check
+```yaml
+apiVersion: 1
+datasources:
+  - name: Nominal
+    type: nominal-nominalds-datasource
+    jsonData:
+      baseUrl: https://<your Nominal API host>/api
+      workspaceRid: <workspace RID>
+    secureJsonData:
+      apiKey: ${NOMINAL_API_KEY}
+```
 
-  ```sh
-  curl "http://localhost:3000/api/datasources/uid/{UID}/health"
-  # {"message":"Successfully connected to Nominal API","status":"OK"}
-  ```
+Nominal sign-in. Set a fixed `uid`, because the redirect URI registered with Nominal contains it:
 
-- Asset Search
+```yaml
+apiVersion: 1
+datasources:
+  - name: Nominal
+    uid: nominal
+    type: nominal-nominalds-datasource
+    jsonData:
+      baseUrl: https://<your Nominal API host>/api
+      workspaceRid: <workspace RID>
+      authMode: oauth
+      oauthClientId: <client ID>
+    secureJsonData:
+      oauthClientSecret: ${NOMINAL_OAUTH_CLIENT_SECRET}
+```
 
-  The backend exposes a fixed set of resource endpoints: `channels`, `assets`, `datascopes`, `channelvariables`, `search-assets`, `assets-by-rid`, `datasets` (POST, dataset search), `datasets-by-rid` (POST, exact dataset lookup by RID), `runs` (POST, run search), `runs-by-rid` (POST, exact run lookup by RID), `tag-keys` (POST, tag key search), `tag-values` (POST, tag value search) and `event-labels`, plus `oauth/start`, `oauth/callback`, `oauth/status` and `oauth/logout` for Nominal sign-in. Any other path returns 404. To call other Nominal APIs, use the API key directly against the Nominal base URL.
+## What you can query
 
-  ```sh
-  curl -s -X POST "http://localhost:3000/api/datasources/uid/{UID}/resources/search-assets" \
-    -H 'Content-Type: application/json' \
-    -d '{"query":{"type":"searchText","searchText":""},"sort":{"field":"CREATED_AT","isDescending":true},"pageSize":10}' | jq
-  ```
+- **Compute queries** read one channel of an asset, a run or a dataset.
+  - Numeric channels return mean, min, max, first, last, count or variance per time bucket, or LTTB samples. Each bucket covers about one pixel of the panel, up to 10,000 points.
+  - String channels return the most frequent value per bucket.
+  - Log channels return log lines with arg filters and message search, and load older lines as you scroll.
+  - Tag filters and **Split by** pick and separate tagged series, such as one per vehicle.
+- **SQL queries** run Nominal SQL and return time series, tables or log lines. See [docs/sql.md](docs/sql.md).
+- **Dashboard variables** list assets, datasets, runs, data scopes, channels, tag keys and tag values, or come from a SQL query.
+- **Ad hoc filters** add tag filters to every Compute query on a dashboard.
+- **Annotations** show Nominal events, or the rows of a SQL query, on dashboard panels.
 
-- Find Your Datasource
+[src/README.md](src/README.md) describes each of these in full.
 
-  ```sh
-  # List all datasources
-  curl -s "http://localhost:3000/api/datasources" | jq '.[] | {id, uid, name, type, url}'
+## Troubleshooting
 
-  # Get specific datasource by ID
-  curl -s "http://localhost:3000/api/datasources/{ID}" | jq '{id, uid, name, url, jsonData, secureJsonFields}'
-  ```
+- **Save & test fails with "Failed to connect to Nominal API".** Check that the Base URL ends in `/api` and that Grafana can reach Nominal at that URL.
+- **"Invalid API key - authentication failed".** The key is wrong, revoked or for a different Nominal environment than the Base URL.
+- **"Unable to connect to Nominal API - check base URL".** Grafana cannot resolve or reach the host. Check the URL and any proxy or firewall between Grafana and Nominal.
+- **"SQL queries will fail" after Save & test.** Asset queries can still work. SQL needs an `https` Base URL and a workspace: set a Workspace RID, or give the key a default workspace.
+- **An asset or dataset is missing from search.** Search covers only the Workspace RID. A pasted RID from another workspace you can access still works.
+- **"Sign in to Nominal to see this data" in OAuth mode.** The user has not signed in, or their sign-in was cleared by a Grafana restart, a settings save or a different replica. Sign in from the query editor.
+- **"a Grafana login is required to query this data source".** The query ran without a signed-in Grafana user, such as an alert rule or a public dashboard. Use an API key data source for these.
+- **Nominal rejects the sign-in redirect.** Grafana's `root_url` must match the URL users open Grafana with, and the registered redirect URI must use the same data source UID.
 
-  ```json
-  {
-    "id": 1,
-    "uid": "P1E5984762EB73E39",
-    "name": "nominal",
-    "url": "",
-    "jsonData": {
-      "baseUrl": "https://api.gov.nominal.io/api"
-    },
-    "secureJsonFields": {
-      "apiKey": true
-    }
-  }
-  ```
+Error messages from Nominal often end with an `errorInstanceId` or `sqlQueryId`. Include it when you contact Nominal support.
 
-# Docs and other references
+## Contributing
 
-- **Plugin dev docs**: https://grafana.com/developers/plugin-tools
+Development setup, tests and the release process are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- **Datasource**:
+## License
 
-  - Overview https://grafana.com/developers/plugin-tools/how-to-guides/data-source-plugins/
-  - Basic https://github.com/grafana/grafana-plugin-examples/tree/main/examples/datasource-basic
-  - With backend https://github.com/grafana/grafana-plugin-examples/tree/main/examples/datasource-with-backend
-  - Add auth for ds plugin https://grafana.com/developers/plugin-tools/how-to-guides/data-source-plugins/add-authentication-for-data-source-plugins
-
-- **Panel type plugin**:
-
-  - Panel plugins https://grafana.com/developers/plugin-tools/how-to-guides/panel-plugins/
-
-- **Viz types**:
-
-  - Visualizations https://grafana.com/docs/grafana/latest/panels-visualizations/visualizations/
-  - Geomap https://grafana.com/docs/grafana/latest/panels-visualizations/visualizations/geomap/
-
-- **Package, Sign, Publish**:
-
-  - Package https://grafana.com/developers/plugin-tools/publish-a-plugin/package-a-plugin
-  - Publish a plugin - signing https://grafana.com/developers/plugin-tools/publish-a-plugin/sign-a-plugin
-  - Publish or update a plugin https://grafana.com/developers/plugin-tools/publish-a-plugin/publish-a-plugin
-  - Publish a plugin FAQs https://grafana.com/developers/plugin-tools/publish-a-plugin/publish-faqs
-  - Plugin policies https://grafana.com/legal/plugins/#what-are-the-different-classifications-of-plugins
+[Apache License 2.0](LICENSE)
