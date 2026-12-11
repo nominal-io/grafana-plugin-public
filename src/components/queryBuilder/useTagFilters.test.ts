@@ -139,6 +139,55 @@ describe('useTagFilters', () => {
     expect(result.current.countSplitValues).not.toBe(before);
   });
 
+  it('counts each split key once across refreshes, and again when the picked range, source or key changes', async () => {
+    const { result, rerender } = render();
+    const countAll = (keys: string[]) => Promise.all(keys.map((key) => result.current.countSplitValues(key)));
+    await countAll(['a', 'b']);
+    expect(mockFetchTags).toHaveBeenCalledTimes(2);
+
+    // Each refresh brings a new range and new scoped variables, but the same picked range.
+    for (let i = 1; i <= 5; i++) {
+      const moved = { ...range, from: dateTime(1000 + i * 5000), to: dateTime(2000 + i * 5000) } as TimeRange;
+      rerender({ range: moved, scopedVars: {} });
+      await countAll(['a', 'b']);
+    }
+    expect(mockFetchTags).toHaveBeenCalledTimes(2);
+
+    // A new counter makes the split warning count again.
+    const picked = (from: number, to: number, raw: TimeRange['raw']) =>
+      ({ from: dateTime(from), to: dateTime(to), raw } as TimeRange);
+    const steps: Array<[TimeRange, number]> = [
+      [picked(0, 2000, { from: 'now-6h', to: 'now' }), 4],
+      [picked(0, 1000, { from: dateTime(0), to: dateTime(1000) }), 6],
+      [picked(5000, 6000, { from: dateTime(5000), to: dateTime(6000) }), 8],
+    ];
+    for (const [next, calls] of steps) {
+      const before = result.current.countSplitValues;
+      rerender({ range: next });
+      expect(result.current.countSplitValues).not.toBe(before);
+      await countAll(['a', 'b']);
+      expect(mockFetchTags).toHaveBeenCalledTimes(calls);
+    }
+
+    rerender({ source: { assetRid: 'ri.asset.2', dataScopeName: 'scope' } });
+    await countAll(['a', 'b']);
+    expect(mockFetchTags).toHaveBeenCalledTimes(10);
+
+    await countAll(['c']);
+    expect(mockFetchTags).toHaveBeenCalledTimes(11);
+  });
+
+  it('counts a split key again after it is dropped and added back', async () => {
+    const { result, rerender } = render({ query: { ...query, splitByTags: ['a', 'b'] } });
+    await Promise.all([result.current.countSplitValues('a'), result.current.countSplitValues('b')]);
+    expect(mockFetchTags).toHaveBeenCalledTimes(2);
+
+    rerender({ query: { ...query, splitByTags: ['b'] } });
+    rerender({ query: { ...query, splitByTags: ['a', 'b'] } });
+    await Promise.all([result.current.countSplitValues('a'), result.current.countSplitValues('b')]);
+    expect(mockFetchTags).toHaveBeenCalledTimes(3);
+  });
+
   it('offers a key a filter uses when choosing keys to split by, and sends no filters', async () => {
     const options = await setup().loadSplitKeys('');
     expect(options.map((o) => o.value)).toEqual(['stage', 'unit', 'zone', '$unit']);
