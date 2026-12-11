@@ -22,7 +22,9 @@ import (
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
+	runv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/run/v1"
 	"github.com/palantir/pkg/uuid"
+	"google.golang.org/grpc"
 )
 
 func TestPartitionPreparedQueriesKeepsQueryModelPairs(t *testing.T) {
@@ -584,6 +586,76 @@ func TestQueryDataUsesSavedTypeWhenLookupIsSlow(t *testing.T) {
 		}
 		if got := len(metadata.calls()); got != 1 {
 			t.Errorf("channel metadata calls = %d, want 1", got)
+		}
+	})
+}
+
+// Queries on several runs look them up in one call. A single run keeps its single lookup, and runs
+// whose batch fails are looked up one at a time.
+func TestQueryDataLooksUpRunsTogether(t *testing.T) {
+	const runC = "ri.scout.main.run.c"
+	tests := []struct {
+		name              string
+		runs              []string
+		batchesDown       bool
+		wantGet, wantGets int32
+	}{
+		{"several runs", []string{testRunA, runC, testRunA}, false, 0, 1},
+		{"one run", []string{testRunA, testRunA}, false, 1, 0},
+		{"batch fails", []string{testRunA, runC}, true, 2, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := &fakeRunService{batchesDown: tt.batchesDown, runs: map[string]*runv1.Run{
+				testRunA: {Rid: testRunA, Assets: []string{testAssetA}},
+				runC:     {Rid: runC, Assets: []string{testAssetA}},
+			}}
+			compute := newEnumCompute()
+			ds := withRunService(t, withCatalog(&Datasource{computeService: compute}), service)
+			var models []NominalQueryModel
+			for _, run := range tt.runs {
+				models = append(models, NominalQueryModel{RunRid: run, DataScopeName: "default", Channel: "state", ChannelDataType: "string"})
+			}
+			if got := queryKinds(t, ds, "", compute, models...); len(got) != len(models) {
+				t.Fatalf("compute requests = %d, want %d", len(got), len(models))
+			}
+			if got, gets := service.getCalls.Load(), service.getRunsCalls.Load(); got != tt.wantGet || gets != tt.wantGets {
+				t.Errorf("run lookups = %d single and %d batch, want %d and %d", got, gets, tt.wantGet, tt.wantGets)
+			}
+		})
+	}
+}
+
+// stalledRunBatches answers single run lookups at once and holds every batch lookup until it times out.
+type stalledRunBatches struct {
+	runv1.RunServiceClient
+}
+
+func (stalledRunBatches) GetRuns(ctx context.Context, _ *runv1.GetRunsRequest, _ ...grpc.CallOption) (*runv1.GetRunsResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stalledRunBatches) GetRun(_ context.Context, req *runv1.GetRunRequest, _ ...grpc.CallOption) (*runv1.GetRunResponse, error) {
+	return &runv1.GetRunResponse{Run: &runv1.Run{Rid: req.GetRid(), Assets: []string{testAssetA}}}, nil
+}
+
+// Runs too many for one batch are looked up in concurrent batches, so stalled batches delay the
+// queries by one request timeout, not one per batch.
+func TestQueryDataWaitsForRunBatchesTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		compute := newEnumCompute()
+		ds := withCatalog(&Datasource{computeService: compute, runService: stalledRunBatches{}, runCache: newTTLCache[*runItem](runCacheTTL)})
+		var models []NominalQueryModel
+		for i := range runBatchSize + 1 {
+			models = append(models, NominalQueryModel{RunRid: fmt.Sprintf("ri.scout.main.run.%d", i), DataScopeName: "default", Channel: "state", ChannelDataType: "string"})
+		}
+		start := time.Now()
+		if got := queryKinds(t, ds, "", compute, models...); len(got) != len(models) {
+			t.Fatalf("compute requests = %d, want %d", len(got), len(models))
+		}
+		if elapsed := time.Since(start); elapsed > resourceRequestTimeout {
+			t.Errorf("queries waited %v for run lookups, want at most %v", elapsed, resourceRequestTimeout)
 		}
 	})
 }

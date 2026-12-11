@@ -250,30 +250,41 @@ type preparedQuery struct {
 
 // prepareQueries turns raw Grafana queries into the runtime shape used by query execution, and
 // returns the error response, by RefID, of each query that cannot run. Compute queries share one
-// lookup of their channel types.
+// lookup of their runs and one of their channel types.
 func (e *NominalQueryExecution) prepareQueries(ctx context.Context, queries []backend.DataQuery) ([]preparedQuery, map[string]backend.DataResponse) {
 	failed := make(map[string]backend.DataResponse)
 	var prepared, compute []preparedQuery
 	var channels []channelKey
 	for _, q := range queries {
-		p, response := e.prepareQuery(ctx, q)
+		p, response := e.prepareQuery(q)
 		switch {
 		case response != nil:
 			failed[q.RefID] = *response
 		case p.Kind == preparedQueryBatchable:
 			compute = append(compute, p)
-			if k, ok := p.Model.channelKey(); ok {
-				channels = append(channels, k)
-			}
 		default:
 			prepared = append(prepared, p)
 		}
+	}
+	e.cacheRuns(ctx, compute)
+	var resolved []preparedQuery
+	for _, p := range compute {
+		if p.Model.RunRid != "" {
+			if response := e.resolveRun(ctx, &p.Model); response != nil {
+				failed[p.Query.RefID] = *response
+				continue
+			}
+		}
+		if k, ok := p.Model.channelKey(); ok {
+			channels = append(channels, k)
+		}
+		resolved = append(resolved, p)
 	}
 	var types map[channelKey]string
 	if len(channels) > 0 {
 		types = e.datasource.nominalCatalog.ChannelTypes(ctx, e.config, channels)
 	}
-	for _, p := range compute {
+	for _, p := range resolved {
 		savedType := p.Model.ChannelDataType
 		if k, ok := p.Model.channelKey(); ok && types[k] != "" {
 			p.Model.ChannelDataType = types[k]
@@ -288,9 +299,28 @@ func (e *NominalQueryExecution) prepareQueries(ctx context.Context, queries []ba
 	return prepared, failed
 }
 
-// prepareQuery parses and validates one raw Grafana query. A compute query still needs its channel
-// type, which prepareQueries looks up for all queries at once, and finishComputeQuery.
-func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.DataQuery) (preparedQuery, *backend.DataResponse) {
+// cacheRuns looks up the uncached runs of queries in batches when there are several, so resolveRun
+// finds them cached. A run whose batch fails is left for resolveRun to look up on its own.
+func (e *NominalQueryExecution) cacheRuns(ctx context.Context, queries []preparedQuery) {
+	d := e.datasource
+	if d.runService == nil {
+		return
+	}
+	var uncached []string
+	for _, p := range queries {
+		runRid := p.Model.RunRid
+		if _, hit := d.runCache.lookup(runCacheKey(ctx, e.config, runRid)); runRid != "" && !hit && !slices.Contains(uncached, runRid) {
+			uncached = append(uncached, runRid)
+		}
+	}
+	if len(uncached) > 1 {
+		d.cacheRunBatches(ctx, e.config, uncached)
+	}
+}
+
+// prepareQuery parses and validates one raw Grafana query. A compute query still needs its run and
+// channel type, which prepareQueries looks up for all queries at once, and finishComputeQuery.
+func (e *NominalQueryExecution) prepareQuery(q backend.DataQuery) (preparedQuery, *backend.DataResponse) {
 	var qm NominalQueryModel
 	if err := json.Unmarshal(q.JSON, &qm); err != nil {
 		response := backend.ErrDataResponse(
@@ -346,12 +376,6 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 			fmt.Sprintf("Query validation failed: %v", err),
 		)
 		return preparedQuery{}, &response
-	}
-
-	if qm.RunRid != "" {
-		if response := e.resolveRun(ctx, &qm); response != nil {
-			return preparedQuery{}, response
-		}
 	}
 
 	return preparedQuery{Query: q, Model: qm, Kind: preparedQueryBatchable}, nil

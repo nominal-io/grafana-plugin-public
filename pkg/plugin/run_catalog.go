@@ -107,15 +107,7 @@ func (d *Datasource) runsByRid(ctx context.Context, config *models.PluginSetting
 			uncached = append(uncached, runRid)
 		}
 	}
-	var batches errgroup.Group
-	batches.SetLimit(runLookupConcurrency)
-	for batch := range slices.Chunk(uncached, runBatchSize) {
-		batches.Go(func() error {
-			d.cacheRuns(ctx, config, batch)
-			return nil
-		})
-	}
-	_ = batches.Wait()
+	d.cacheRunBatches(ctx, config, uncached)
 	// The runs of a failed batch are still uncached, so fetchRun looks them up one at a time.
 	runs := make([]*runItem, len(req.Rids))
 	group, groupCtx := errgroup.WithContext(ctx)
@@ -136,6 +128,19 @@ func (d *Datasource) runsByRid(ctx context.Context, config *models.PluginSetting
 		}
 	}
 	return items, nil
+}
+
+// cacheRunBatches looks up runRids in batches of runBatchSize, runLookupConcurrency batches at a time.
+func (d *Datasource) cacheRunBatches(ctx context.Context, config *models.PluginSettings, runRids []string) {
+	var batches errgroup.Group
+	batches.SetLimit(runLookupConcurrency)
+	for batch := range slices.Chunk(runRids, runBatchSize) {
+		batches.Go(func() error {
+			d.cacheRuns(ctx, config, batch)
+			return nil
+		})
+	}
+	_ = batches.Wait()
 }
 
 // cacheRuns looks up a batch of runs in one call and caches each one, nil for a run the response
