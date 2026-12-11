@@ -78,6 +78,10 @@ export function useTagFilters({
 
   const from = range?.from.valueOf();
   const to = range?.to.valueOf();
+  // The range as the time picker holds it. A relative range such as now-1h stays the same on every refresh, and an
+  // absolute one keeps its times.
+  const pickedRange =
+    range && JSON.stringify([range.raw.from, range.raw.to].map((t) => (typeof t === 'string' ? t : t.valueOf())));
   const tagFilters = query.tagFilters;
   // Labels from earlier frames stay suggested, so a value that a row has since filtered out can still be picked.
   const seenLabelsRef = useRef({ scope: '', labels: new Map<string, Set<string>>() });
@@ -144,7 +148,13 @@ export function useTagFilters({
       };
       // Each split key's count is its own picker, so counts run at once do not cancel each other.
       const picker = kind === 'splitValues' ? `${kind}-${splitKey}` : `${kind}-${row}`;
-      const listKey = JSON.stringify([datasourceUrl, search]);
+      // A count is keyed on the picked range rather than its times, so refreshes reuse it and picking another range
+      // counts again. The extra element keeps count keys apart from list keys.
+      const listKey = JSON.stringify(
+        kind === 'splitValues'
+          ? [datasourceUrl, { ...search, from: undefined, to: undefined }, pickedRange]
+          : [datasourceUrl, search]
+      );
       const lists = listsRef.current;
       try {
         // Another picker may already hold the same list.
@@ -165,22 +175,33 @@ export function useTagFilters({
         return variables;
       }
     },
-    [backendRequestId, datasourceUrl, source, channel, scopedVars, from, to, tagFilters, labels]
+    [backendRequestId, datasourceUrl, source, channel, scopedVars, from, to, pickedRange, tagFilters, labels]
   );
 
   const loadKeys = useCallback((searchText: string, row: number) => load(searchText, row, 'keys'), [load]);
   const loadValues = useCallback((searchText: string, row: number) => load(searchText, row, 'values'), [load]);
   const loadSplitKeys = useCallback((searchText: string) => load(searchText, -1, 'splitKeys'), [load]);
-  // A count follows the source, channel and filters, not the range, so a refresh that moves the range
-  // does not look the values up again.
+  // A count follows the source, channel, filters and picked range, not the range's times, so a refresh that moves
+  // the range does not look the values up again.
   const loadRef = useRef(load);
   loadRef.current = load;
   const countSplitValues = useCallback(
     async (key: string) => (await loadRef.current('', -1, 'splitValues', key)).length,
-    // The range is left out on purpose: the lookup reads the latest through the ref.
+    // The range's times are left out on purpose: the lookup reads the latest through the ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [backendRequestId, datasourceUrl, source, channel, scopedVars, tagFilters, labels]
+    [backendRequestId, datasourceUrl, source, channel, scopedVars, pickedRange, tagFilters, labels]
   );
+
+  // A count is kept only while its key stays selected, so a key dropped and added back is counted again.
+  const splitKeys = JSON.stringify(query.splitByTags ?? []);
+  useEffect(() => {
+    const selected = new Set(JSON.parse(splitKeys) as string[]);
+    for (const picker of [...listsRef.current.keys()]) {
+      if (picker.startsWith('splitValues-') && !selected.has(picker.slice('splitValues-'.length))) {
+        listsRef.current.delete(picker);
+      }
+    }
+  }, [splitKeys]);
 
   // A lookup that fails after unmount, or after the source, range or rows changed, is not reported.
   useEffect(
