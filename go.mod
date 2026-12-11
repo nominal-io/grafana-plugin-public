@@ -9,7 +9,8 @@ require (
 	github.com/grafana/grafana-plugin-sdk-go v0.303.3
 	github.com/nominal-io/nominal-api-go v0.0.0-20261114160726-1205fd5fb56f
 	github.com/nominal-io/nominal-api-protos-go v0.2.0
-	github.com/palantir/conjure-go-runtime/v2 v2.99.0
+	github.com/palantir/conjure-go-runtime/v2 v2.97.0
+	github.com/palantir/conjure-go-runtime/v3 v3.40.0
 	github.com/palantir/pkg/bearertoken v1.3.0
 	github.com/palantir/pkg/rid v1.3.0
 	github.com/palantir/pkg/safelong v1.4.0
@@ -65,21 +66,21 @@ require (
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/oklog/run v1.2.0 // indirect
 	github.com/palantir/go-metrics v1.1.1 // indirect
-	github.com/palantir/pkg v1.1.0 // indirect
+	github.com/palantir/pkg v1.5.0 // indirect
 	github.com/palantir/pkg/bytesbuffers v1.3.0 // indirect
-	github.com/palantir/pkg/datetime v1.3.0 // indirect
-	github.com/palantir/pkg/metrics v1.9.0 // indirect
+	github.com/palantir/pkg/datetime v1.5.0 // indirect
+	github.com/palantir/pkg/metrics v1.11.0 // indirect
 	github.com/palantir/pkg/refreshable v1.6.0 // indirect
-	github.com/palantir/pkg/refreshable/v2 v2.2.0 // indirect
+	github.com/palantir/pkg/refreshable/v2 v2.9.0 // indirect
 	github.com/palantir/pkg/retry v1.3.0 // indirect
-	github.com/palantir/pkg/safejson v1.2.0 // indirect
+	github.com/palantir/pkg/safejson v1.3.0 // indirect
 	github.com/palantir/pkg/safeyaml v1.2.0 // indirect
-	github.com/palantir/pkg/tlsconfig v1.4.0 // indirect
+	github.com/palantir/pkg/tlsconfig v1.6.0 // indirect
 	github.com/palantir/pkg/transform v1.2.0 // indirect
-	github.com/palantir/witchcraft-go-error v1.42.0 // indirect
-	github.com/palantir/witchcraft-go-logging v1.63.0 // indirect
-	github.com/palantir/witchcraft-go-params v1.39.0 // indirect
-	github.com/palantir/witchcraft-go-tracing v1.41.0 // indirect
+	github.com/palantir/witchcraft-go-error v1.53.0 // indirect
+	github.com/palantir/witchcraft-go-logging v1.77.0 // indirect
+	github.com/palantir/witchcraft-go-params v1.52.0 // indirect
+	github.com/palantir/witchcraft-go-tracing v1.52.0 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/patrickmn/go-cache v2.1.0+incompatible // indirect
 	github.com/pierrec/lz4/v4 v4.1.33 // indirect
