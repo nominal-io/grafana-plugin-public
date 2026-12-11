@@ -43,6 +43,8 @@ func (h *NominalResourceHandler) Handle(ctx context.Context, req *backend.CallRe
 		return h.handleTagSearch(ctx, req, sender, false)
 	case "tag-values":
 		return h.handleTagSearch(ctx, req, sender, true)
+	case "channel-sample":
+		return h.handleChannelSample(ctx, req, sender)
 	case "datasets":
 		return serveGRPCRoute(ctx, h.datasource, req, sender, "datasets", nil, h.datasource.searchDatasets)
 	case "datasets-by-rid":

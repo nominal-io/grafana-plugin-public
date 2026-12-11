@@ -279,3 +279,32 @@ export const fetchTags = async (datasourceUrl: string, search: TagSearch, reques
   const values = forKeys ? list.values.filter((k) => !HIDDEN_TAG_KEYS.includes(k)) : list.values;
   return { ...list, values: values.sort(naturalCompare) };
 };
+
+/** Asks for the latest value of a struct or array channel, read from the same source and tag filters as the query.
+ *  `from` and `to` are epoch milliseconds. */
+export interface ChannelSampleRequest {
+  source: TagSource;
+  channel: string;
+  channelDataType: string;
+  tagFilters: TagFilter[];
+  from: number;
+  to: number;
+}
+
+/** Empty when the range holds no value. A struct sample has `value`, cut short when `truncated` is set; an array
+ *  sample has only `length`. `time` is epoch milliseconds. */
+export interface ChannelSample {
+  time?: number;
+  value?: unknown;
+  length?: number;
+  truncated?: boolean;
+}
+
+/** Unsubscribing cancels the request. */
+export const fetchChannelSample = (datasourceUrl: string, request: ChannelSampleRequest) =>
+  getBackendSrv().fetch<ChannelSample>({
+    method: 'POST',
+    url: `${datasourceUrl}/${resourceRoutes.channelSample}`,
+    data: request,
+    showErrorAlert: false,
+  });

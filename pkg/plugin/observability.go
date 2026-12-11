@@ -13,6 +13,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
 	conjureerrors "github.com/palantir/conjure-go-runtime/v2/conjure-go-contract/errors"
+	werror "github.com/palantir/witchcraft-go-error"
 )
 
 type userAgentComponents struct {
@@ -149,7 +150,15 @@ func extractErrorDetails(err error) errorDetails {
 	// conjureerrors.Error — so a proxy-served 401 HTML page still classifies as
 	// 401 here without reaching string matching.
 	if status, ok := conjurehttpclient.StatusCodeFromError(err); ok {
-		return errorDetails{Status: status}
+		d := errorDetails{Status: status}
+		// A Conjure error whose parameters do not fit the client's type for its name, such as
+		// Compute:ChannelHasWrongType, is kept only as the response body.
+		body, _ := werror.ParamFromError(err, "responseBody")
+		var e struct{ ErrorCode, ErrorName, ErrorInstanceID string }
+		if s, ok := body.(string); ok && json.Unmarshal([]byte(s), &e) == nil {
+			d.Code, d.Name, d.InstanceID = e.ErrorCode, e.ErrorName, e.ErrorInstanceID
+		}
+		return d
 	}
 	return errorDetails{}
 }
@@ -210,7 +219,8 @@ func appendInstanceID(msg string, err error) string {
 // — never the response body's free-form text or the `parameters` map, both of
 // which can include user-supplied values. This is the structural fix that
 // makes raw-HTTP error logging match the generated-client path without
-// re-leaking body content.
+// re-leaking body content. For a failed gRPC compute call, ErrorCode and
+// ErrorName hold the status code and the status message the server sent.
 type apiError struct {
 	Status     int
 	ErrorCode  string
@@ -288,6 +298,10 @@ func nominalErrorResponse(prefix string, err error, sharedKey bool) backend.Data
 	if errors.Is(err, context.Canceled) {
 		return backend.ErrDataResponse(backend.StatusInternal, formatUserError(prefix, err))
 	}
+	// The query asked for more than the plugin reads, so the user narrows it, as for a 400.
+	if errors.Is(err, errResponseTooLarge) {
+		return backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, errResponseTooLarge.Error())
+	}
 	d := extractErrorDetails(err)
 	status := upstreamStatus(err)
 	if d.Status == 0 && errors.Is(err, context.DeadlineExceeded) {
@@ -330,8 +344,10 @@ func throttleMessage(status int, reason string, sharedKey bool) string {
 func formatUserError(prefix string, err error) string {
 	d := extractErrorDetails(err)
 	switch {
-	case d.Code != "" || d.Name != "" || d.InstanceID != "":
-		return fmt.Sprintf("%s: %s %s (errorInstanceId: %s)", prefix, d.Code, d.Name, d.InstanceID)
+	case d.Code != "" || d.Name != "":
+		return appendInstanceID(fmt.Sprintf("%s: %s", prefix, strings.TrimSpace(d.Code+" "+d.Name)), err)
+	case d.InstanceID != "":
+		return appendInstanceID(prefix, err)
 	case d.Status != 0:
 		return fmt.Sprintf("%s: API returned status %d", prefix, d.Status)
 	default:

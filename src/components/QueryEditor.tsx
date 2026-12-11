@@ -33,6 +33,10 @@ import { TagSection } from './TagFilterRows';
 import { LogSearch } from './LogSearch';
 import { StructField } from './StructField';
 import { ArrayIndex } from './ArrayIndex';
+import { ArrayLength, StructSample } from './ChannelSample';
+import { useChannelSample } from './useChannelSample';
+import { changeStructFieldQuery } from './queryBuilder/queryMutations';
+import { interpolateTagFilters } from '../utils/templateValues';
 import { NominalSignIn } from './NominalSignIn';
 
 type Props = QueryEditorProps<DataSource, NominalQuery, NominalDataSourceOptions>;
@@ -197,17 +201,29 @@ function BuilderQueryEditor({
   );
   const timeRange = range ?? data?.timeRange;
   const timeZone = data?.request?.timezone;
-  const { asset, run, dataset, channel, aggregation, tagFilters, source, configComplete } = useNominalQueryBuilder({
-    query,
-    onChange: onChangeIfChanged,
-    onRunQuery,
+  const { asset, run, dataset, channel, aggregation, tagFilters, source, search, configComplete } =
+    useNominalQueryBuilder({
+      query,
+      onChange: onChangeIfChanged,
+      onRunQuery,
+      datasourceUrl: datasource.url,
+      mode,
+      timeZone,
+      scopedVars: data?.request?.scopedVars,
+      range: timeRange,
+      series: data?.series,
+    });
+
+  const sample = useChannelSample({
     datasourceUrl: datasource.url,
-    mode,
-    timeZone,
-    scopedVars: data?.request?.scopedVars,
+    source: search.source,
+    channel: search.channel,
+    channelDataType: channel.channelDataType,
+    tagFilters: interpolateTagFilters(query.tagFilters ?? [], data?.request?.scopedVars),
     range: timeRange,
-    series: data?.series,
   });
+  const isStruct = Boolean(query?.channel) && channel.channelDataType === 'struct';
+  const isArray = Boolean(query?.channel) && isArrayChannelType(channel.channelDataType);
 
   const aggregationOptions = React.useMemo(
     () => toAggregationComboboxOptions(aggregation.aggregationState.options),
@@ -309,19 +325,23 @@ function BuilderQueryEditor({
                 </InlineField>
               )}
 
-              {query?.channel && channel.channelDataType === 'struct' && (
+              {isStruct && (
                 <div className={styles.ownLine}>
                   <StructField
                     query={query}
                     onChange={onChangeIfChanged}
                     failed={Boolean(data?.errors?.some((error) => error.refId === query.refId))}
+                    sample={sample}
                   />
                 </div>
               )}
 
-              {query?.channel && isArrayChannelType(channel.channelDataType) && (
+              {isArray && (
                 <div className={styles.ownLine}>
-                  <ArrayIndex query={query} onChange={onChangeIfChanged} />
+                  <Stack gap={0.5} direction="column">
+                    <ArrayIndex query={query} onChange={onChangeIfChanged} sample={sample} />
+                    <ArrayLength sample={sample} index={query.arrayIndex} />
+                  </Stack>
                 </div>
               )}
 
@@ -346,6 +366,22 @@ function BuilderQueryEditor({
                 </InlineField>
               )}
             </Stack>
+          )}
+
+          {source.complete && isStruct && sample.state && (
+            <StructSample
+              sample={sample}
+              path={query.structFieldPath}
+              timeZone={timeZone}
+              onPick={(field) =>
+                onChangeIfChanged(
+                  changeStructFieldQuery(query, {
+                    structFieldPath: field.path,
+                    structFieldType: field.type === 'number' ? 'numeric' : 'string',
+                  })
+                )
+              }
+            />
           )}
 
           {source.complete && query?.channel && (
