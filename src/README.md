@@ -31,6 +31,8 @@ Compute queries follow a three-step pattern:
 2. Pick a data scope from the asset.
 3. Pick a channel from the data scope.
 
+The asset, run, dataset and channel pickers search once you stop typing for about 0.3 seconds. The editor reuses the results of each search and lookup for a minute, so an asset, run, dataset or channel created in Nominal during that minute can take up to a minute to appear.
+
 To query a dataset instead, set **Source** to **Dataset**. Search datasets (the list shows each dataset's start time when it has one), paste a dataset RID, or type `$` to use a dashboard variable. Then pick a channel; there is no asset or data scope. Switching **Source** changes nothing in the query until you pick an asset or a dataset, and picking one removes the other's fields. A kept channel is checked against the new source, which can fail if the new source has no channel of that name. Below the fields, the editor shows the dataset's data range and warns when the panel's time range does not overlap it.
 
 A query can also use a run. Pick an asset and then a run of that asset to read only the run's time window. A run on its own uses the run's only asset, and a run with several assets asks you to pick one. With a multi-value asset variable, the query uses the one selected asset that is in the run. A run variable set to All reads the whole asset, so it needs an asset.

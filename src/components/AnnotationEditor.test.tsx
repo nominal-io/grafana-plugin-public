@@ -14,6 +14,11 @@ jest.mock('@grafana/runtime', () => ({
   getTemplateSrv: jest.fn(() => ({ getVariables: () => [{ name: 'asset' }] })),
 }));
 
+jest.mock('./queryBuilder/searchPause', () => ({
+  // These tests call the loaders directly; searchPause.test.tsx covers the pause.
+  useSearchPause: (load: unknown) => ({ options: load }),
+}));
+
 // The real comboboxes virtualize their lists, so tests drive them through their props.
 jest.mock('@grafana/ui', () => {
   const React = jest.requireActual('react');

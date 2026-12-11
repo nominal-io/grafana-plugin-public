@@ -314,6 +314,111 @@ describe("Grafana's query and resource cache", () => {
   });
 });
 
+describe('resource response cache', () => {
+  const posted = () => mockBackendSrv.post.mock.calls.map(([url, body]) => [url.replace('/resources/', ''), body]);
+  let ds: DataSource;
+  beforeEach(() => {
+    ds = new DataSource({ uid: 'cache-uid', jsonData: { authMode: 'oauth' } } as any);
+    mockBackendSrv.post.mockImplementation(async (url: string, body: unknown) =>
+      url.endsWith('/oauth/status') ? { signedIn: true } : { url, body }
+    );
+  });
+
+  it('answers repeated lookups, such as reopening a picker or going from panel A to B and back, once each', async () => {
+    const channels = { dataSourceRids: ['ri.d'], searchText: '' };
+    const first = await ds.resource('channels', channels);
+    await ds.resource('assets-by-rid', ['ri.a']);
+    await ds.resource('assets-by-rid', ['ri.b']);
+    await ds.resource('assets-by-rid', ['ri.a']);
+    expect(await ds.resource('channels', channels)).toBe(first);
+    expect(posted()).toEqual([
+      ['channels', channels],
+      ['assets-by-rid', ['ri.a']],
+      ['assets-by-rid', ['ri.b']],
+    ]);
+  });
+
+  it('shares a lookup that is still in flight', async () => {
+    await Promise.all([ds.resource('runs', { searchText: 'a' }), ds.resource('runs', { searchText: 'a' })]);
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('looks up again after 60 seconds', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(0);
+    await ds.resource('search-assets', { searchText: 'a' });
+    now.mockReturnValue(59_999);
+    await ds.resource('search-assets', { searchText: 'a' });
+    now.mockReturnValue(60_000);
+    await ds.resource('search-assets', { searchText: 'a' });
+    now.mockRestore();
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(2);
+  });
+
+  // Two channel pickers, as in two query rows, each cancel their own superseded requests.
+  it('shares a request in flight only when neither call has a request id, and reuses it once it is done', async () => {
+    const channels = { dataSourceRids: ['ri.d'], searchText: 'sp' };
+    await Promise.all([ds.resource('channels', channels, 'row-A'), ds.resource('channels', channels, 'row-B')]);
+    await Promise.all([ds.resource('runs', { searchText: 'a' }), ds.resource('runs', { searchText: 'a' }, 'row-A')]);
+    await ds.resource('channels', channels, 'row-C');
+    expect(posted().map(([route]) => route)).toEqual(['channels', 'channels', 'runs', 'runs']);
+  });
+
+  it.each<[string, string, unknown, () => Promise<unknown>]>([
+    ['a failure', 'datasets', { searchText: 'a' }, () => Promise.reject({ status: 500 })],
+    [
+      'a dataset search that stopped early',
+      'datasets',
+      { searchText: 'a' },
+      async () => ({ datasets: [], partial: true }),
+    ],
+    ['assets not found by RID', 'assets-by-rid', ['ri.a'], async () => ({})],
+    ['datasets not found by RID', 'datasets-by-rid', { rids: ['ri.d'] }, async () => []],
+    [
+      'a channel not found by exact name',
+      'channels',
+      { dataSourceRids: ['ri.d'], searchText: 'x', exactMatch: true },
+      async () => ({ channels: [] }),
+    ],
+  ])('does not keep %s', async (_name, route, body, response) => {
+    mockBackendSrv.post.mockImplementationOnce(response);
+    await ds.resource(route, body).catch(() => undefined);
+    await ds.resource(route, body);
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['datasets', { datasets: [], truncated: false, partial: false }],
+    ['runs', []],
+  ])('sends every %s variable query', async (query, response) => {
+    mockBackendSrv.post.mockResolvedValue(response);
+    await ds.metricFindQuery(query);
+    await ds.metricFindQuery(query);
+    expect(posted().map(([route]) => route)).toEqual([query, query]);
+  });
+
+  it.each([
+    'oauth/status',
+    'oauth/start',
+    'runs-by-rid',
+    'tag-keys',
+    'tag-values',
+    'assets',
+    'channelvariables',
+    'datascopes',
+  ])('always sends %s', async (route) => {
+    await ds.resource(route, { q: 'a' });
+    await ds.resource(route, { q: 'a' });
+    expect(mockBackendSrv.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('forgets every lookup when the sign-in changes', async () => {
+    await ds.resource('datasets-by-rid', { rids: ['ri.d'] });
+    await ds.refreshOAuthStatus();
+    await ds.resource('datasets-by-rid', { rids: ['ri.d'] });
+    expect(posted().map(([route]) => route)).toEqual(['datasets-by-rid', 'oauth/status', 'datasets-by-rid']);
+  });
+});
+
 describe('backend health check routing', () => {
   it('does not override the backend health check with a frontend testDatasource method', () => {
     const ds = createDataSource();
