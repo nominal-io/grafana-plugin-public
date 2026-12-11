@@ -1,6 +1,6 @@
 module github.com/nominal-io/grafana-plugin-public
 
-go 1.27.4
+go 1.27.5
 
 toolchain go1.27.5
 
