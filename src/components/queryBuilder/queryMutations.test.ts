@@ -8,6 +8,7 @@ import {
   changeSelectedDataScopeQuery,
   changeSplitByQuery,
   changeStructFieldQuery,
+  changeArrayIndexQuery,
   changeTagFilterQuery,
   inferChannelDataTypeQuery,
   removeTagFilterQuery,
@@ -119,6 +120,22 @@ describe('queryMutations', () => {
       );
     });
 
+    const arrayQuery: NominalQuery = { ...baseQuery, channelDataType: 'double_array', arrayIndex: '3' };
+    it.each([
+      { to: 'string_array', kept: true },
+      { to: '', kept: true },
+      { to: 'numeric', kept: false },
+      { to: 'struct', kept: false },
+    ])('array to "$to" keeps the index: $kept', ({ to, kept }) => {
+      const expected = kept ? '3' : undefined;
+      expect(changeSelectedChannelQuery(arrayQuery, { channel: 'x', dataType: to }).arrayIndex).toBe(expected);
+      expect(inferChannelDataTypeQuery(arrayQuery, to).arrayIndex).toBe(expected);
+    });
+
+    it('keeps the index of a templated channel', () => {
+      expect(inferChannelDataTypeQuery({ ...arrayQuery, channel: '$chan' }, 'numeric').arrayIndex).toBe('3');
+    });
+
     it('keeps filters while the old type is unknown', () => {
       expect(pick(inferChannelDataTypeQuery({ ...filtered, channelDataType: undefined }, 'log'))).toEqual(
         pick(filtered)
@@ -137,6 +154,22 @@ describe('queryMutations', () => {
       const set = changeStructFieldQuery(baseQuery, { structFieldPath: 'meta.span.max', structFieldType: 'numeric' });
       expect(set).toEqual(expect.objectContaining({ structFieldPath: 'meta.span.max', structFieldType: 'numeric' }));
       expect(changeStructFieldQuery(set, { structFieldPath: '' })).not.toHaveProperty('structFieldPath');
+    });
+  });
+
+  describe('array index', () => {
+    it('sets a trimmed index, and 0 for a cleared one', () => {
+      const set = changeArrayIndexQuery(baseQuery, ' 2 ');
+      expect(set.arrayIndex).toBe('2');
+      expect(changeArrayIndexQuery(set, ' ').arrayIndex).toBe('0');
+    });
+
+    it.each([
+      { name: 'an array channel starts at index 0', query: baseQuery, dataType: 'double_array', want: '0' },
+      { name: 'a set index is kept', query: { ...baseQuery, arrayIndex: '3' }, dataType: 'string_array', want: '3' },
+      { name: 'other channels get none', query: baseQuery, dataType: 'numeric', want: undefined },
+    ])('$name', ({ query, dataType, want }) => {
+      expect(changeSelectedChannelQuery(query, { channel: 'joints', dataType }).arrayIndex).toBe(want);
     });
   });
 

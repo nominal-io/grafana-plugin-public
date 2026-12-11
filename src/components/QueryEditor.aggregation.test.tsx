@@ -8,6 +8,7 @@ import { DataSource } from '../datasource';
 import { setupComboboxEnv } from '../test/comboboxEnv';
 import { AGGREGATION_RUN_DELAY_MS } from './queryBuilder/useNominalQueryBuilder';
 import { structFieldPathError } from './StructField';
+import { arrayIndexError } from './ArrayIndex';
 import { isRunnable } from './queryBuilder/useAggregationRun';
 
 // Mock Grafana runtime
@@ -454,6 +455,110 @@ describe('Struct field', () => {
       await Promise.resolve();
     });
     expect(onRunQuery).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Array index', () => {
+  beforeAll(setupComboboxEnv);
+
+  beforeEach(() => {
+    post.mockReset();
+    post.mockImplementation(async (url: string) => (url.endsWith('/assets-by-rid') ? { [ASSET_RID]: ASSET } : {}));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const indexInput = () => screen.queryByRole('textbox', { name: 'Array index' });
+
+  it.each([
+    { channelDataType: 'numeric', shown: false, mode: false },
+    { channelDataType: 'struct', shown: false, mode: false },
+    { channelDataType: 'double_array', shown: true, mode: false },
+    { channelDataType: 'string_array', shown: true, mode: true },
+  ])('a $channelDataType channel shows the index: $shown, Mode: $mode', async ({ channelDataType, shown, mode }) => {
+    render(
+      <QueryEditor
+        query={makeQuery({ channel: 'joints', channelDataType })}
+        onChange={jest.fn()}
+        onRunQuery={jest.fn()}
+        datasource={mockDatasource}
+      />
+    );
+    await settleInitialEffects();
+    expect(Boolean(indexInput())).toBe(shown);
+    expect(Boolean(screen.queryByDisplayValue('Mode'))).toBe(mode);
+  });
+
+  it('saves the index and reruns the query', async () => {
+    jest.useFakeTimers();
+    const onChange = jest.fn();
+    const onRunQuery = jest.fn();
+    const query = makeQuery({ channel: 'joints', channelDataType: 'double_array' });
+    const { rerender } = render(
+      <QueryEditor query={query} onChange={onChange} onRunQuery={onRunQuery} datasource={mockDatasource} />
+    );
+    await settleInitialEffects();
+
+    const input = indexInput()!;
+    fireEvent.change(input, { target: { value: '$index' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ arrayIndex: '$index' }));
+
+    rerender(
+      <QueryEditor
+        query={{ ...query, arrayIndex: '$index' }}
+        onChange={onChange}
+        onRunQuery={onRunQuery}
+        datasource={mockDatasource}
+      />
+    );
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      jest.advanceTimersByTime(AGGREGATION_RUN_DELAY_MS);
+      await Promise.resolve();
+    });
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not rerun when an empty index becomes 0, since both read element 0', async () => {
+    jest.useFakeTimers();
+    const onRunQuery = jest.fn();
+    const query = makeQuery({ channel: 'joints', channelDataType: 'double_array' });
+    const { rerender } = render(
+      <QueryEditor query={query} onChange={jest.fn()} onRunQuery={onRunQuery} datasource={mockDatasource} />
+    );
+    await settleInitialEffects();
+
+    rerender(
+      <QueryEditor
+        query={{ ...query, arrayIndex: '0' }}
+        onChange={jest.fn()}
+        onRunQuery={onRunQuery}
+        datasource={mockDatasource}
+      />
+    );
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      jest.advanceTimersByTime(AGGREGATION_RUN_DELAY_MS);
+      await Promise.resolve();
+    });
+    expect(onRunQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe('arrayIndexError', () => {
+  it.each([
+    ['', undefined],
+    ['0', undefined],
+    ['12', undefined],
+    ['$index', undefined],
+    ['-1', 'Use a whole number, 0 or more, or a $variable.'],
+    ['1.5', 'Use a whole number, 0 or more, or a $variable.'],
+    ['a', 'Use a whole number, 0 or more, or a $variable.'],
+  ])('%j gives %j', (index, want) => {
+    expect(arrayIndexError(index)).toBe(want);
   });
 });
 

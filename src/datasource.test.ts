@@ -352,6 +352,23 @@ describe('applyTemplateVariables', () => {
     expect(result.templateSources).toBeUndefined();
   });
 
+  it('replaces a variable in the array index', () => {
+    mockVariables({ index: '4' });
+    const result = createDataSource().applyTemplateVariables(
+      {
+        refId: 'A',
+        datasetRid: 'ri.dataset.1',
+        channel: 'joints',
+        channelDataType: 'double_array',
+        arrayIndex: '$index',
+      },
+      {}
+    );
+    expect(result.arrayIndex).toBe('4');
+    expect(result.arrayIndexSource).toBe('$index');
+    expect(result.templateSources).toBeUndefined();
+  });
+
   it.each([
     ['replaces the run RID', [], {}, 'ri.scout.main.run.1', 'ri.scout.main.run.1'],
     ['sends no run for a variable set to All with an asset', ['run'], { assetRid: 'ri.a' }, '', undefined],

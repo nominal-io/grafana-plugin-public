@@ -97,6 +97,7 @@ func TestHandleChannelsSearch(t *testing.T) {
 			channel("speed", api.SeriesDataType_DOUBLE),
 			channel("pose", api.SeriesDataType_STRUCT),
 			channel("tags", api.SeriesDataType_STRING_ARRAY),
+			channel("clip", api.SeriesDataType_VIDEO),
 			channel("untyped", ""),
 		}}}
 		ds := newTestDatasource("https://api.test.com", &mockAuthService{}, mockDS)
@@ -111,7 +112,7 @@ func TestHandleChannelsSearch(t *testing.T) {
 		for _, ch := range result.Channels {
 			got = append(got, ch.Name+":"+ch.DataType)
 		}
-		if want := []string{"speed:numeric", "pose:struct", "untyped:"}; !slices.Equal(got, want) {
+		if want := []string{"speed:numeric", "pose:struct", "tags:string_array", "untyped:"}; !slices.Equal(got, want) {
 			t.Errorf("channels = %v, want %v", got, want)
 		}
 	})

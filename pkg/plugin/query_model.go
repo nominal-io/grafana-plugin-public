@@ -38,6 +38,10 @@ type NominalQueryModel struct {
 	// variable. It is kept apart from TemplateSources, since a variable in the path does not change
 	// the channel's type.
 	StructFieldPathSource string `json:"structFieldPathSource,omitempty"`
+	// ArrayIndex picks the element an array channel query reads, counted from 0. Empty means 0.
+	// ArrayIndexSource is its text before interpolation, set when it holds a variable.
+	ArrayIndex       string `json:"arrayIndex,omitempty"`
+	ArrayIndexSource string `json:"arrayIndexSource,omitempty"`
 	// TemplateSources holds each templated field's text before interpolation, so errors can name the
 	// variable and a channel whose name or source a variable picked has its type looked up.
 	TemplateSources templateSources `json:"templateSources"`
@@ -104,35 +108,89 @@ const (
 	ChannelDataTypeString  = "string"
 	ChannelDataTypeLog     = "log"
 	ChannelDataTypeStruct  = "struct"
+	// Arrays of numbers and of strings. A query reads one element.
+	ChannelDataTypeDoubleArray = "double_array"
+	ChannelDataTypeStringArray = "string_array"
 )
 
-const supportedChannelTypesText = "This data source can query numeric, string, log and struct channels."
+const supportedChannelTypesText = "This data source can query numeric, string, log, struct and array channels."
 
 // supportedChannelDataType reports whether a query can read a channel of this type. An empty
 // type is an untyped channel, queried as numeric.
 func supportedChannelDataType(t string) bool {
 	switch t {
-	case "", ChannelDataTypeNumeric, ChannelDataTypeString, ChannelDataTypeLog, ChannelDataTypeStruct:
+	case "", ChannelDataTypeNumeric, ChannelDataTypeString, ChannelDataTypeLog, ChannelDataTypeStruct,
+		ChannelDataTypeDoubleArray, ChannelDataTypeStringArray:
 		return true
 	}
 	return false
 }
 
-// valueType is the type of the values a query reads: the channel's type, or for a struct channel
-// the type of the field it reads.
+// valueType is the type of the values a query reads: the channel's type, for a struct channel
+// the type of the field it reads, and for an array channel the type of its elements.
 func (qm NominalQueryModel) valueType() string {
-	if qm.ChannelDataType == ChannelDataTypeStruct {
+	switch qm.ChannelDataType {
+	case ChannelDataTypeStruct:
 		return cmp.Or(qm.StructFieldType, ChannelDataTypeNumeric)
+	case ChannelDataTypeDoubleArray:
+		return ChannelDataTypeNumeric
+	case ChannelDataTypeStringArray:
+		return ChannelDataTypeString
 	}
 	return qm.ChannelDataType
 }
 
-// seriesName names the query's series: the channel, followed by the field of a struct channel.
+func (qm NominalQueryModel) isArray() bool {
+	return qm.ChannelDataType == ChannelDataTypeDoubleArray || qm.ChannelDataType == ChannelDataTypeStringArray
+}
+
+// seriesName names the query's series: the channel, followed by the field of a struct channel or
+// the index of an array channel.
 func (qm NominalQueryModel) seriesName() string {
 	if qm.ChannelDataType == ChannelDataTypeStruct {
 		return qm.Channel + "." + qm.StructFieldPath
 	}
+	if qm.isArray() {
+		index, _ := qm.arrayIndex()
+		return fmt.Sprintf("%s[%d]", qm.Channel, index)
+	}
 	return qm.Channel
+}
+
+// defaultIndexNotice says that an array channel query without an index reads element 0. The editor
+// sets the index, so this is a templated channel, an older saved query or an API caller.
+func (qm NominalQueryModel) defaultIndexNotice() string {
+	if !qm.isArray() || strings.TrimSpace(qm.ArrayIndex) != "" {
+		return ""
+	}
+	return fmt.Sprintf("Channel `%s` is an array channel; reading element 0. Set an index to read another.", qm.Channel)
+}
+
+var wholeNumber = regexp.MustCompile(`^\d+$`)
+
+// arrayIndex parses the element an array channel query reads. An empty index is 0.
+func (qm NominalQueryModel) arrayIndex() (int, error) {
+	index, raw := strings.TrimSpace(qm.ArrayIndex), qm.ArrayIndexSource
+	shown := "`" + index + "`"
+	if raw != "" {
+		if index == "" {
+			return 0, fmt.Errorf("Index is `%s`, currently empty. Check that variable.", raw) //nolint:staticcheck // user-facing message
+		}
+		shown = fmt.Sprintf("`%s`, currently `%s`", raw, index)
+	}
+	if index == "" {
+		return 0, nil
+	}
+	if err := unresolvedVariableError(index); err != nil {
+		return 0, err
+	}
+	// A multi-value variable interpolates to {1,2}, which is not a number either. Compute takes a
+	// 32-bit index.
+	n, err := strconv.ParseInt(index, 10, 32)
+	if err != nil || !wholeNumber.MatchString(index) {
+		return 0, fmt.Errorf("Index is %s. The index takes a single whole number, 0 or more.", shown) //nolint:staticcheck // user-facing message
+	}
+	return int(n), nil
 }
 
 // structFieldError checks the field a struct channel query reads.
@@ -499,6 +557,12 @@ func finishComputeQuery(p preparedQuery, savedType string) (preparedQuery, *back
 			return preparedQuery{}, &response
 		}
 		qm.StructFieldPath = strings.TrimSpace(qm.StructFieldPath)
+	}
+	if qm.isArray() {
+		if _, err := qm.arrayIndex(); err != nil {
+			response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, err.Error())
+			return preparedQuery{}, &response
+		}
 	}
 	// A dataset variable can switch the source to one where the channel is not a log.
 	if savedType == ChannelDataTypeLog && qm.ChannelDataType != ChannelDataTypeLog &&
