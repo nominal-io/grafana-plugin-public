@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -223,20 +224,43 @@ func (d *Datasource) getAccessToken(ctx context.Context, config *models.PluginSe
 	return session.accessToken, nil
 }
 
+// nominalAuthError carries the status and OAuth error code of a failed token request.
+// The response body stays out of it so it cannot reach logs or users.
 type nominalAuthError struct {
 	status int
-	body   []byte
+	code   string
+}
+
+var oauthErrorCodePattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+
+// oauthErrorCode returns value when it looks like an OAuth error code, so that arbitrary text
+// from a response or a callback URL is never logged or shown.
+func oauthErrorCode(value string) string {
+	if oauthErrorCodePattern.MatchString(value) {
+		return value
+	}
+	return ""
+}
+
+func newNominalAuthError(status int, body []byte) *nominalAuthError {
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) != nil {
+		return &nominalAuthError{status: status}
+	}
+	return &nominalAuthError{status: status, code: oauthErrorCode(parsed.Error)}
 }
 
 func (e *nominalAuthError) isInvalidGrant() bool {
-	var body struct {
-		Error string `json:"error"`
-	}
-	return e.status == http.StatusBadRequest && json.Unmarshal(e.body, &body) == nil && body.Error == "invalid_grant"
+	return e.status == http.StatusBadRequest && e.code == "invalid_grant"
 }
 
 func (e *nominalAuthError) Error() string {
-	return fmt.Sprintf("Nominal auth token endpoint returned %d: %s", e.status, e.body)
+	if e.code == "" {
+		return fmt.Sprintf("Nominal auth token endpoint returned %d", e.status)
+	}
+	return fmt.Sprintf("Nominal auth token endpoint returned %d (%s)", e.status, e.code)
 }
 
 type nominalAuthTokenResponse struct {
@@ -282,7 +306,7 @@ func (d *Datasource) nominalAuthToken(ctx context.Context, config *models.Plugin
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &nominalAuthError{status: resp.StatusCode, body: body}
+		return nil, newNominalAuthError(resp.StatusCode, body)
 	}
 	var tokens nominalAuthTokenResponse
 	if err := json.Unmarshal(body, &tokens); err != nil {
@@ -448,7 +472,11 @@ func (h *NominalResourceHandler) handleOAuthCallback(ctx context.Context, req *b
 		return textResponse(sender, http.StatusBadRequest, "This sign-in expired or was started by a different Grafana user. Close this window and try again.")
 	}
 	if oauthErr := params.Get("error"); oauthErr != "" {
-		return callbackErrorResponse(sender, http.StatusBadRequest, "Nominal sign-in failed: "+oauthErr, pending.returnTo)
+		message := "Nominal sign-in failed"
+		if code := oauthErrorCode(oauthErr); code != "" {
+			message += ": " + code
+		}
+		return callbackErrorResponse(sender, http.StatusBadRequest, message, pending.returnTo)
 	}
 	if params.Get("code") == "" {
 		return callbackErrorResponse(sender, http.StatusBadRequest, "Nominal sign-in returned no authorization code", pending.returnTo)

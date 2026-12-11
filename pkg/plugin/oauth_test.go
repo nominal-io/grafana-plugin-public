@@ -192,6 +192,15 @@ func TestOAuthCallbackFailureLinksBackToReturnTo(t *testing.T) {
 	if resp.Status != http.StatusBadRequest || strings.Contains(string(resp.Body), "href") {
 		t.Fatalf("popup callback returned %d %q, want a plain error without a link", resp.Status, resp.Body)
 	}
+	if !strings.Contains(string(resp.Body), "access_denied") {
+		t.Fatalf("popup callback %q does not name the OAuth error code", resp.Body)
+	}
+
+	authorizeURL = startOAuthSignIn(t, alice, ds)
+	resp = oauthCallback(t, alice, ds, url.Values{"error": {"call 555-0100 now"}, "state": {authorizeURL.Query().Get("state")}})
+	if resp.Status != http.StatusBadRequest || strings.Contains(string(resp.Body), "555") {
+		t.Fatalf("popup callback returned %d %q, want an error without the free-text value", resp.Status, resp.Body)
+	}
 }
 
 func TestOAuthLoginRejectsReturnToOutsideGrafana(t *testing.T) {
@@ -587,5 +596,14 @@ func TestOAuthHealthCheckWithoutSignInChecksTheClient(t *testing.T) {
 	ds.settings.DecryptedSecureJSONData = map[string]string{"oauthClientSecret": "wrong"}
 	if result := checkHealth(); result.Status != backend.HealthStatusError || !strings.Contains(result.Message, "Client Secret") {
 		t.Fatalf("a wrong secret should fail the check, got %v: %s", result.Status, result.Message)
+	}
+
+	// Only a response that decodes as an OAuth error passes, and the response text never reaches the message.
+	for _, body := range []string{`{"error":"invalid_grant","error":5}`, `{"error":"server_error","error_description":"upstream detail"}`, `upstream detail`} {
+		auth.respond = func(url.Values) (int, string) { return http.StatusBadRequest, body }
+		result := checkHealth()
+		if result.Status != backend.HealthStatusError || strings.Contains(result.Message, "detail") {
+			t.Fatalf("response %s should fail the check without its text, got %v: %s", body, result.Status, result.Message)
+		}
 	}
 }
