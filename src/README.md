@@ -61,7 +61,7 @@ Filters and a split work together: the filters pick the series and the split sep
 
 ## SQL queries
 
-SQL queries run Nominal SQL in the data source's workspace. They need an `https` Base URL, or an `http` one when Nominal runs on the same machine as Grafana, such as Nominal Desktop. Telemetry tables such as `points_double` must filter on `dataset_rid`:
+SQL queries run Nominal SQL in the data source's workspace. They need an `https` Base URL, or an `http` one on `127.0.0.1` when Nominal runs on the same machine as Grafana, such as Nominal Desktop. Telemetry tables such as `points_double` must filter on `dataset_rid`:
 
 ```sql
 SELECT $__timeGroup(ts) AS "time", channel, AVG(value) AS "value"

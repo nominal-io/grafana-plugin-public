@@ -9,8 +9,8 @@ between them. New queries default to Compute.
 
 SQL uses the data source's Base URL, API key and Workspace RID. SQL runs over
 gRPC on the same host and port, so the Base URL must use `https`. An `http` Base
-URL works only when Nominal runs on the same machine as Grafana, such as Nominal
-Desktop on `localhost` or `127.0.0.1`, and then gRPC uses plaintext HTTP/2.
+URL works only with a `127.0.0.1` address when Nominal runs on the same machine
+as Grafana, and then gRPC uses plaintext HTTP/2.
 Queries run in the configured Workspace RID, or in the API key's default
 workspace when it is empty, and the key needs read access to that workspace's
 data.

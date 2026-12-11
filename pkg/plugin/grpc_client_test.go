@@ -50,7 +50,7 @@ func TestGRPCTarget(t *testing.T) {
 		{"https://nominal.example.com:8443/api/", "nominal.example.com:8443", "tls"},
 		{"http://127.0.0.1:4318/api", "127.0.0.1:4318", "insecure"},
 		{"http://127.1.2.3:4318/api", "127.1.2.3:4318", "insecure"},
-		{"http://LocalHost/api", "LocalHost:80", "insecure"},
+		{"http://127.0.0.1/api", "127.0.0.1:80", "insecure"},
 		{"http://[::1]:4318/api", "[::1]:4318", "insecure"},
 	} {
 		target, creds, err := grpcTarget(tc.baseURL)
@@ -62,7 +62,7 @@ func TestGRPCTarget(t *testing.T) {
 		}
 	}
 	for _, baseURL := range []string{"", "api.gov.nominal.io", "ftp://admin:secret@nominal.internal/api", "https://%zz", "http:///api",
-		"http://admin:secret@nominal.internal/api", "http://10.0.0.5:8080/api", "http://localhost.example.com/api", "http://[::ffff:10.0.0.5]/api"} {
+		"http://admin:secret@nominal.internal/api", "http://10.0.0.5:8080/api", "http://localhost.example.com/api", "http://localhost:4318/api", "http://LocalHost/api", "http://[::ffff:10.0.0.5]/api"} {
 		if _, _, err := grpcTarget(baseURL); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Errorf("grpcTarget(%q) error = %v, want an error that does not repeat the URL", baseURL, err)
 		}
