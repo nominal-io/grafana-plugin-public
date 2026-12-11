@@ -15,6 +15,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
+	unitsapi "github.com/nominal-io/nominal-api-go/scout/units/api"
 )
 
 // transformBatchResult converts a single batch result to a Grafana DataResponse.
@@ -35,6 +36,7 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 		}
 	}()
 
+	qm.ChannelUnit = computedUnit(result.UnitResult)
 	err := result.ComputeResult.AcceptFuncs(
 		func(computeResponse computeapi.ComputeNodeResponse) error {
 			result, transformErr := e.transformNominalResponseFromClient(computeResponse, qm)
@@ -644,6 +646,23 @@ func newEnumDecoder(timeRange backend.TimeRange) batchDecoder {
 		return seriesGroup{TimePoints: times, StringValues: values}
 	}
 	return batchDecoder{open, each, finish}
+}
+
+// computedUnit returns the unit symbol compute reports for a single series, or "" when it has none.
+func computedUnit(result computeapi.ComputeUnitResult) string {
+	var symbol string
+	none := func(string) error { return nil }
+	_ = result.AcceptFuncs(func(single computeapi.UnitResult) error {
+		return single.AcceptFuncs(func(s unitsapi.UnitSymbol) error {
+			symbol = strings.TrimSpace(string(s))
+			return nil
+		}, func([]computeapi.UnitComputationError) error { return nil }, none)
+	},
+		func(computeapi.CartesianUnitResult) error { return nil },
+		func(computeapi.Cartesian3dUnitResult) error { return nil },
+		func(computeapi.MultivariateUnitResult) error { return nil },
+		none)
+	return symbol
 }
 
 // carriesChannelUnit is false for COUNT (dimensionless) and VARIANCE (unit²).

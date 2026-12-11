@@ -8,22 +8,20 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/useragent"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
-	"github.com/nominal-io/nominal-api-go/api/rids"
-	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
-	"github.com/palantir/pkg/bearertoken"
-	"github.com/palantir/pkg/rid"
 	"github.com/palantir/pkg/uuid"
 )
 
@@ -475,226 +473,119 @@ func TestBatchQueryChunksAtSubrequestLimit(t *testing.T) {
 	}
 }
 
-func TestQueryDataInfersMissingStringChannelType(t *testing.T) {
-	assetRid := "ri.scout.main.asset.abc123"
-	dataSourceRid := "ri.scout.main.data-source.ds1"
-	server := newTestAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid:   assetRid,
-			Title: "Test Asset",
-			DataScopes: []AssetDataScope{
-				{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
-			},
-		},
+// newEnumCompute answers every compute request with a string series.
+func newEnumCompute() *mockComputeService {
+	return &mockComputeService{batchComputeFunc: func(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
+		results := make([]computeapi.ComputeWithUnitsResult, len(req.Requests))
+		for i := range results {
+			results[i] = createMockEnumComputeResult("idle")
+		}
+		return computeapi.BatchComputeWithUnitsResponse{Results: results}, nil
+	}}
+}
+
+// queryKinds runs the queries in one QueryData and returns the series kind compute received for each.
+func queryKinds(t *testing.T, ds *Datasource, url string, compute *mockComputeService, models ...NominalQueryModel) []string {
+	t.Helper()
+	queries := make([]backend.DataQuery, len(models))
+	for i, model := range models {
+		queries[i] = backend.DataQuery{RefID: strconv.Itoa(i), JSON: mustMarshal(model), TimeRange: backend.TimeRange{
+			From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), To: time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC),
+		}}
+	}
+	if _, err := ds.QueryData(context.Background(), newQueryRequestForURL(url, queries)); err != nil {
+		t.Fatalf("QueryData: %v", err)
+	}
+	compute.mu.Lock()
+	defer compute.mu.Unlock()
+	var kinds []string
+	for _, r := range compute.lastBatchRequest.Requests {
+		kinds = append(kinds, seriesKind(t, summarizeSeriesFromNode(t, r.Node).Input))
+	}
+	return kinds
+}
+
+// Every query's channel type is looked up before it runs, for all queries in one asset lookup and
+// one channel metadata call, and the next refresh reads the types from the cache. Each asset has a
+// string channel "state" and a numeric channel "temp".
+func TestQueryDataLooksUpChannelTypesTogether(t *testing.T) {
+	const (
+		typeTestAsset1   = "ri.scout.main.asset.types1"
+		typeTestAsset2   = "ri.scout.main.asset.types2"
+		typeTestDataset1 = "ri.catalog.main.dataset.types1"
+		typeTestDataset2 = "ri.catalog.main.dataset.types2"
+	)
+	scope := func(dataset string) []AssetDataScope {
+		return []AssetDataScope{{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: new(dataset)}}}
+	}
+	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
+		typeTestAsset1: {Rid: typeTestAsset1, DataScopes: scope(typeTestDataset1)},
+		typeTestAsset2: {Rid: typeTestAsset2, DataScopes: scope(typeTestDataset2)},
 	}, nil)
 	defer server.Close()
-
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	mockDS := &mockDatasourceService{
-		searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-			Results: []datasourceapi.ChannelMetadata{
-				{
-					Name:       api.Channel("state"),
-					DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds1")),
-					DataType:   &stringType,
-				},
-			},
-		},
+	metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{
+		typeTestDataset1 + "/state": api.SeriesDataType_STRING,
+		typeTestDataset1 + "/temp":  api.SeriesDataType_DOUBLE,
+		typeTestDataset2 + "/state": api.SeriesDataType_STRING,
+		typeTestDataset2 + "/temp":  api.SeriesDataType_DOUBLE,
+	}}
+	compute := newEnumCompute()
+	ds := withCatalog(&Datasource{computeService: compute, channelMetadata: metadata, resourceHTTPClient: server.Client()})
+	queries := []NominalQueryModel{
+		{AssetRid: typeTestAsset1, DataScopeName: "default", Channel: "state", ChannelDataType: "numeric", Aggregations: []string{AggMean, AggMin}},
+		{AssetRid: typeTestAsset1, DataScopeName: "default", Channel: "temp", ChannelDataType: "string"},
+		{AssetRid: typeTestAsset2, DataScopeName: "default", Channel: "state"},
+		{DatasetRid: typeTestDataset2, Channel: "temp", ChannelDataType: "string"},
+		{AssetRid: typeTestAsset1, DataScopeName: "default", Channel: "missing", ChannelDataType: "string"},
 	}
-	mockCompute := &mockComputeService{
-		batchComputeResponse: computeapi.BatchComputeWithUnitsResponse{
-			Results: []computeapi.ComputeWithUnitsResult{
-				createMockEnumComputeResult("idle", "active"),
-			},
-		},
+	wantKinds := []string{"enum", "numeric", "enum", "numeric", "enum"}
+	for refresh := range 2 {
+		if got := queryKinds(t, ds, server.URL, compute, queries...); !slices.Equal(got, wantKinds) {
+			t.Fatalf("refresh %d: compute series kinds = %v, want %v", refresh, got, wantKinds)
+		}
 	}
-
-	ds := withCatalog(&Datasource{
-		computeService:     mockCompute,
-		datasourceService:  mockDS,
-		resourceHTTPClient: server.Client(),
-	})
-
-	timeRange := backend.TimeRange{
-		From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-		To:   time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC),
+	if got := assetFetches.Load(); got != 1 {
+		t.Errorf("asset lookups = %d, want 1", got)
 	}
-	req := newQueryRequestForURL(server.URL, []backend.DataQuery{
-		{
-			RefID: "A",
-			JSON: mustMarshal(NominalQueryModel{
-				AssetRid:      assetRid,
-				Channel:       "state",
-				DataScopeName: "default",
-			}),
-			TimeRange: timeRange,
-		},
-	})
-
-	resp, err := ds.QueryData(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if mockCompute.batchComputeCalls != 1 {
-		t.Fatalf("expected 1 batch compute call, got %d", mockCompute.batchComputeCalls)
-	}
-	if len(mockCompute.lastBatchRequest.Requests) != 1 {
-		t.Fatalf("expected 1 compute request, got %d", len(mockCompute.lastBatchRequest.Requests))
-	}
-	searchRequest := mockDS.searchChannelsRequestSnapshot()
-	if len(searchRequest.ExactMatch) != 1 || searchRequest.ExactMatch[0] != "state" {
-		t.Fatalf("expected exact-match channel lookup for state, got %v", searchRequest.ExactMatch)
-	}
-
-	response := resp.Responses["A"]
-	if response.Error != nil {
-		t.Fatalf("unexpected response error: %v", response.Error)
-	}
-
-	series := summarizeSeriesFromNode(t, mockCompute.lastBatchRequest.Requests[0].Node)
-	if kind := seriesKind(t, series.Input); kind != "enum" {
-		t.Fatalf("expected enum compute request after inferring string type, got series kind %q", kind)
+	wantLookups := [][]string{{
+		typeTestDataset1 + "/state", typeTestDataset1 + "/temp", typeTestDataset2 + "/state",
+		typeTestDataset2 + "/temp", typeTestDataset1 + "/missing",
+	}}
+	if got := metadata.calls(); !reflect.DeepEqual(got, wantLookups) {
+		t.Errorf("channel metadata calls = %v, want %v", got, wantLookups)
 	}
 }
 
-// A saved numeric query with explicit aggregations expands into a string and a
-// numeric channel. inferChannelMetadata must override the saved type per query
-// so the string channel gets an enum request, not Arrow numeric.
-func TestMixedTypeTemplateVariableWithExplicitAggregations(t *testing.T) {
-	assetRid := "ri.scout.main.asset.abc123"
-	dataSourceRid := "ri.scout.main.data-source.ds1"
-	server := newTestAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid:   assetRid,
-			Title: "Test Asset",
-			DataScopes: []AssetDataScope{
-				{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
-			},
-		},
-	}, nil)
-	defer server.Close()
+// A slow lookup holds the query for channelTypeWait at most. It then runs with its saved type, and
+// the lookup still fills the cache for the next refresh.
+func TestQueryDataUsesSavedTypeWhenLookupIsSlow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const datasetRid = "ri.catalog.main.dataset.slow"
+		metadata := &mockChannelMetadata{
+			types: map[string]api.SeriesDataType_Value{datasetRid + "/state": api.SeriesDataType_STRING},
+			wait:  func(context.Context) { time.Sleep(10 * time.Second) },
+		}
+		// No results, so nothing is decoded here: the Arrow decoder's shared pools must not start
+		// inside the bubble.
+		compute := &mockComputeService{}
+		ds := withCatalog(&Datasource{computeService: compute, channelMetadata: metadata})
+		model := NominalQueryModel{DatasetRid: datasetRid, Channel: "state", ChannelDataType: "numeric"}
 
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	numericType := api.New_SeriesDataType(api.SeriesDataType_DOUBLE)
-	mockDS := &mockDatasourceService{
-		searchChannelsFunc: func(_ context.Context, _ bearertoken.Token, req datasourceapi.SearchChannelsRequest) (datasourceapi.SearchChannelsResponse, error) {
-			if len(req.ExactMatch) == 0 {
-				return datasourceapi.SearchChannelsResponse{}, nil
-			}
-			chName := req.ExactMatch[0]
-			dsRid := rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds1"))
-			switch chName {
-			case "state":
-				return datasourceapi.SearchChannelsResponse{
-					Results: []datasourceapi.ChannelMetadata{
-						{Name: api.Channel("state"), DataSource: dsRid, DataType: &stringType},
-					},
-				}, nil
-			case "temperature":
-				return datasourceapi.SearchChannelsResponse{
-					Results: []datasourceapi.ChannelMetadata{
-						{Name: api.Channel("temperature"), DataSource: dsRid, DataType: &numericType},
-					},
-				}, nil
-			default:
-				return datasourceapi.SearchChannelsResponse{}, nil
-			}
-		},
-	}
-
-	// Both queries are batched into a single API call. First result is Arrow
-	// bucketed numeric (with mean+min columns), second is enum for the string channel.
-	arrowBytes := createTestArrowMultiAgg(
-		[]int64{1000000000000, 2000000000000},
-		map[string][]float64{"mean": {10.0, 20.0}, "min": {5.0, 15.0}},
-	)
-	arrowPlot := computeapi.ArrowPlot{ArrowBinary: arrowBytes}
-	mockCompute := &mockComputeService{
-		batchComputeResponse: computeapi.BatchComputeWithUnitsResponse{
-			Results: []computeapi.ComputeWithUnitsResult{
-				{ComputeResult: computeapi.NewComputeNodeResultFromSuccess(
-					computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(arrowPlot),
-				)},
-				createMockEnumComputeResult("idle", "active"),
-			},
-		},
-	}
-
-	ds := withCatalog(&Datasource{
-		computeService:     mockCompute,
-		datasourceService:  mockDS,
-		resourceHTTPClient: server.Client(),
+		start := time.Now()
+		if got := queryKinds(t, ds, "", compute, model); !slices.Equal(got, []string{"numeric"}) {
+			t.Fatalf("kinds during a slow lookup = %v, want the saved numeric", got)
+		}
+		if waited := time.Since(start); waited != channelTypeWait {
+			t.Errorf("waited %v for the lookup, want %v", waited, channelTypeWait)
+		}
+		time.Sleep(10 * time.Second)
+		if got := queryKinds(t, ds, "", compute, model); !slices.Equal(got, []string{"enum"}) {
+			t.Fatalf("kinds after the lookup finished = %v, want enum", got)
+		}
+		if got := len(metadata.calls()); got != 1 {
+			t.Errorf("channel metadata calls = %d, want 1", got)
+		}
 	})
-
-	timeRange := backend.TimeRange{
-		From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-		To:   time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC),
-	}
-
-	// Template variable expansion: same asset, explicit aggregations, one numeric
-	// and one string channel. Both inherit channelDataType "numeric" from the saved query.
-	req := newQueryRequestForURL(server.URL, []backend.DataQuery{
-		{
-			RefID: "A",
-			JSON: mustMarshal(NominalQueryModel{
-				AssetRid:        assetRid,
-				Channel:         "temperature",
-				DataScopeName:   "default",
-				ChannelDataType: "numeric",
-				Aggregations:    []string{"MEAN", "MIN"},
-			}),
-			TimeRange: timeRange,
-		},
-		{
-			RefID: "B",
-			JSON: mustMarshal(NominalQueryModel{
-				AssetRid:        assetRid,
-				Channel:         "state",
-				DataScopeName:   "default",
-				ChannelDataType: "numeric", // saved as numeric, but actually string
-				Aggregations:    []string{"MEAN", "MIN"},
-			}),
-			TimeRange: timeRange,
-		},
-	})
-
-	resp, err := ds.QueryData(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if resp.Responses["A"].Error != nil {
-		t.Fatalf("query A error: %v", resp.Responses["A"].Error)
-	}
-	if resp.Responses["B"].Error != nil {
-		t.Fatalf("query B error: %v", resp.Responses["B"].Error)
-	}
-
-	if mockCompute.batchComputeCalls != 1 {
-		t.Fatalf("expected 1 batch compute call, got %d", mockCompute.batchComputeCalls)
-	}
-	if len(mockCompute.lastBatchRequest.Requests) != 2 {
-		t.Fatalf("expected 2 requests in batch, got %d", len(mockCompute.lastBatchRequest.Requests))
-	}
-
-	// The numeric query (temperature) gets an Arrow request with output fields.
-	numericSeries := summarizeSeriesFromNode(t, mockCompute.lastBatchRequest.Requests[0].Node)
-	if kind := seriesKind(t, numericSeries.Input); kind != "numeric" {
-		t.Errorf("expected numeric series, got kind %q", kind)
-	}
-	if !isArrowFormat(numericSeries.OutputFormat, computeapi.OutputFormat_ARROW_V4) {
-		t.Errorf("expected numeric request with ARROW_V4 output format, got %v", numericSeries.OutputFormat)
-	}
-
-	// The string query (state) gets an enum request in Arrow format.
-	enumSeries := summarizeSeriesFromNode(t, mockCompute.lastBatchRequest.Requests[1].Node)
-	if kind := seriesKind(t, enumSeries.Input); kind != "enum" {
-		t.Errorf("expected enum series, got kind %q", kind)
-	}
-	if !isArrowFormat(enumSeries.OutputFormat, computeapi.OutputFormat_ARROW_V4) {
-		t.Errorf("expected enum request with ARROW_V4 output format, got %v", enumSeries.OutputFormat)
-	}
 }
 
 func TestBatchQueryChunkTransportErrorOnlyFailsThatChunk(t *testing.T) {

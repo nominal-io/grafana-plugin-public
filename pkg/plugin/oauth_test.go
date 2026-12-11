@@ -17,12 +17,9 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	sdkconfig "github.com/grafana/grafana-plugin-sdk-go/config"
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
-	"github.com/nominal-io/nominal-api-go/api/rids"
-	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	workspaceapi "github.com/nominal-io/nominal-api-go/security/api/workspace"
 	"github.com/palantir/pkg/bearertoken"
-	"github.com/palantir/pkg/rid"
 )
 
 // grafanaIDToken builds the unsigned part of the ID token Grafana forwards as X-Grafana-Id.
@@ -446,29 +443,21 @@ func TestOAuthCatalogCachesArePerGrafanaAndNominalUser(t *testing.T) {
 		}},
 	}, nil)
 	defer server.Close()
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	mockDS := &mockDatasourceService{searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-		Results: []datasourceapi.ChannelMetadata{{
-			Name:       api.Channel("state"),
-			DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "dataset1")),
-			DataType:   &stringType,
-		}},
-	}}
-	catalog := newNominalCatalog(server.Client(), mockDS)
+	metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{dataSourceRid + "/state": api.SeriesDataType_STRING}}
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, metadata)
+	key := channelKey{source: assetRid, scope: "scope-a", channel: "state"}
 
 	for _, r := range oauthCacheRequests {
 		config := &models.PluginSettings{BaseUrl: server.URL, AuthMode: "oauth", Secrets: &models.SecretPluginSettings{AuthToken: r.token}}
-		qm := NominalQueryModel{AssetRid: assetRid, DataScopeName: "scope-a", Channel: "state"}
-		catalog.InferChannelMetadata(oauthTestContext(r.grafanaUser), config, &qm)
-		if qm.ChannelDataType != ChannelDataTypeString {
-			t.Fatalf("ChannelDataType = %q, want %q", qm.ChannelDataType, ChannelDataTypeString)
+		if got := catalog.ChannelTypes(oauthTestContext(r.grafanaUser), config, []channelKey{key})[key]; got != ChannelDataTypeString {
+			t.Fatalf("ChannelTypes = %q, want %q", got, ChannelDataTypeString)
 		}
 	}
 	if got := assetFetches.Load(); got != 3 {
 		t.Errorf("asset fetches = %d, want one per Grafana and Nominal user pair", got)
 	}
-	if got := mockDS.searchChannelsCallCount(); got != 3 {
-		t.Errorf("SearchChannels calls = %d, want one per Grafana and Nominal user pair", got)
+	if got := len(metadata.calls()); got != 3 {
+		t.Errorf("metadata calls = %d, want one per Grafana and Nominal user pair", got)
 	}
 }
 
