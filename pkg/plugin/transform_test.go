@@ -16,6 +16,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
+	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 )
@@ -762,44 +763,21 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 		}
 	})
 
-	t.Run("ChannelHasWrongType always includes hint regardless of ChannelDataType", func(t *testing.T) {
-		// The hint fires for any ChannelHasWrongType error. The stored type and the
-		// API's actual type disagree regardless of whether ChannelDataType is set.
-		result := createMockErrorResult(400, "Compute:ChannelHasWrongType")
-		qm := NominalQueryModel{
-			Channel:         "status",
-			AssetRid:        "ri.nominal.asset.test",
-			ChannelDataType: "string",
-		}
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if resp.Error == nil {
-			t.Fatal("expected error response")
-		}
-		errMsg := resp.Error.Error()
-		if !strings.Contains(errMsg, "Compute error: Compute:ChannelHasWrongType (code: 400)") {
-			t.Errorf("expected raw error in message, got: %s", errMsg)
-		}
-		if !strings.Contains(errMsg, "Hint:") {
-			t.Errorf("expected hint for ChannelHasWrongType even when ChannelDataType is populated, got: %s", errMsg)
-		}
-	})
-
-	t.Run("ChannelHasWrongType with empty metadata includes hint", func(t *testing.T) {
-		result := createMockErrorResult(400, "Compute:ChannelHasWrongType")
-		qm := NominalQueryModel{
-			Channel:         "status",
-			AssetRid:        "ri.nominal.asset.test",
-			ChannelDataType: "",
-		}
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if resp.Error == nil {
-			t.Fatal("expected error response")
-		}
-		errMsg := resp.Error.Error()
-		if !strings.Contains(errMsg, "Hint:") {
-			t.Errorf("expected hint when ChannelDataType is empty, got: %s", errMsg)
-		}
-	})
+	for _, tc := range []struct {
+		errType, dataType, want string
+	}{
+		{"Compute:ChannelHasWrongType", "string", "Channel `status` is not a string channel. This data source can query numeric, string and log channels. If it is one of those, re-select the channel to update its type. (Compute:ChannelHasWrongType)"},
+		{"Compute:ChannelHasWrongType", "", "Channel `status` is not a numeric channel. This data source can query numeric, string and log channels. If it is one of those, re-select the channel to update its type. (Compute:ChannelHasWrongType)"},
+		{"ChannelHasWrongType", "numeric", "Channel `status` is not a numeric channel. This data source can query numeric, string and log channels. If it is one of those, re-select the channel to update its type. (ChannelHasWrongType)"},
+	} {
+		t.Run("wrong channel type "+tc.errType+" "+tc.dataType, func(t *testing.T) {
+			qm := NominalQueryModel{Channel: "status", AssetRid: "ri.nominal.asset.test", ChannelDataType: tc.dataType}
+			resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockErrorResult(400, tc.errType), qm)
+			if resp.Error == nil || resp.Error.Error() != tc.want {
+				t.Errorf("error = %v, want %q", resp.Error, tc.want)
+			}
+		})
+	}
 
 	const missingRid = "ri.scout.gov-staging.asset.00000000-0000-0000-0000-000000000000"
 	for _, tc := range []struct {
@@ -814,9 +792,6 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 			resp := newTestQueryExecution(ds, nil).transformBatchResult(createMockErrorResult(404, "Assets:AssetNotFound"), qm)
 			if resp.Error == nil || resp.Error.Error() != tc.want {
 				t.Fatalf("error = %v, want %q", resp.Error, tc.want)
-			}
-			if resp.Status != backend.StatusNotFound || resp.ErrorSource != backend.ErrorSourceDownstream {
-				t.Errorf("status = %v, source = %v, want 404 downstream", resp.Status, resp.ErrorSource)
 			}
 		})
 	}
@@ -881,23 +856,53 @@ func TestErrorMessageFormatPreservation(t *testing.T) {
 			t.Error("want the run window")
 		}
 	})
+}
 
-	t.Run("bare ChannelHasWrongType also gets hint", func(t *testing.T) {
-		result := createMockErrorResult(400, "ChannelHasWrongType")
-		qm := NominalQueryModel{
-			Channel:         "mode",
-			AssetRid:        "ri.nominal.asset.test",
-			ChannelDataType: "",
-		}
-		resp := newTestQueryExecution(ds, nil).transformBatchResult(result, qm)
-		if resp.Error == nil {
-			t.Fatal("expected error response")
-		}
-		errMsg := resp.Error.Error()
-		if !strings.Contains(errMsg, "Hint:") {
-			t.Errorf("expected hint for bare ChannelHasWrongType, got: %s", errMsg)
-		}
-	})
+// A per-query compute error keeps the status Nominal gave it and is reported as a downstream
+// error, so Grafana does not count it against the plugin.
+func TestComputeErrorResultStatus(t *testing.T) {
+	const (
+		rateLimit = "Nominal's request limit for this account was reached. Narrow the time range or retry shortly."
+		quota     = "Nominal's read quota for this account was used up. Narrow the time range or retry in a few minutes."
+		busy      = "Too many Nominal queries are running at once for this account. Retry shortly or load fewer panels at once."
+		shared    = " All dashboards using this data source share one Nominal account's limits."
+	)
+	ds := withCatalog(&Datasource{})
+	for _, tc := range []struct {
+		code     int
+		errType  string
+		authMode string
+		want     string // the whole message, or "" to check only the status
+	}{
+		{400, "Compute:ChannelHasWrongType", "", ""},
+		{400, "LogicalSeries:UnableToResolve", "", ""},
+		{403, "Compute:NotAuthorized", "", ""},
+		{404, "Assets:AssetNotFound", "", ""},
+		{500, "INTERNAL", "", ""},
+		{429, "user-quota-exceeded", "", quota + shared + " [channel=temp, reason=user-quota-exceeded]"},
+		{429, "user-quota-exceeded", "oauth", quota + " [channel=temp, reason=user-quota-exceeded]"},
+		{429, "Example:ReadQuotaExceeded", "oauth", quota + " [channel=temp, reason=Example:ReadQuotaExceeded]"},
+		{429, "too-many-concurrent-queries", "", busy + shared + " [channel=temp, reason=too-many-concurrent-queries]"},
+		{429, "application-concurrent-query-limit-exceeded", "oauth", busy + " [channel=temp, reason=application-concurrent-query-limit-exceeded]"},
+		{429, "Default:TooManyRequests", "oauth", rateLimit + " [channel=temp, reason=Default:TooManyRequests]"},
+		{503, "qos-unavailable", "", "Nominal is busy. Retry shortly. [channel=temp, reason=qos-unavailable]"},
+		{503, "qos-unavailable", "oauth", "Nominal is busy. Retry shortly. [channel=temp, reason=qos-unavailable]"},
+	} {
+		t.Run(fmt.Sprintf("%d %s %s", tc.code, tc.errType, tc.authMode), func(t *testing.T) {
+			config := &models.PluginSettings{AuthMode: tc.authMode, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+			qm := NominalQueryModel{Channel: "temp", AssetRid: "ri.nominal.asset.test", DataScopeName: "ds"}
+			resp := newTestQueryExecution(ds, config).transformBatchResult(createMockErrorResult(tc.code, tc.errType), qm)
+			if resp.Error == nil {
+				t.Fatal("expected an error")
+			}
+			if int(resp.Status) != tc.code || resp.ErrorSource != backend.ErrorSourceDownstream {
+				t.Errorf("status = %v, source = %v; want %d downstream", resp.Status, resp.ErrorSource, tc.code)
+			}
+			if tc.want != "" && resp.Error.Error() != tc.want {
+				t.Errorf("error = %q, want %q", resp.Error, tc.want)
+			}
+		})
+	}
 }
 
 // Grafana's state timeline shows "No data" only for a response with no frames. Tag filters or split

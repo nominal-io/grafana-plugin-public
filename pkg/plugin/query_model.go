@@ -96,6 +96,18 @@ const (
 	ChannelDataTypeLog     = "log"
 )
 
+const supportedChannelTypesText = "This data source can query numeric, string and log channels."
+
+// supportedChannelDataType reports whether a query can read a channel of this type. An empty
+// type is an untyped channel, queried as numeric.
+func supportedChannelDataType(t string) bool {
+	switch t {
+	case "", ChannelDataTypeNumeric, ChannelDataTypeString, ChannelDataTypeLog:
+		return true
+	}
+	return false
+}
+
 // queryTypeSQL marks a query that runs SQL instead of a Compute request.
 const queryTypeSQL = "sql"
 
@@ -273,10 +285,7 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 
 	if err := e.validateQuery(qm); err != nil {
 		log.DefaultLogger.Error("Query validation failed", "error", err)
-		response := backend.ErrDataResponse(
-			backend.StatusBadRequest,
-			fmt.Sprintf("Query validation failed: %v", err),
-		)
+		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, fmt.Sprintf("Query validation failed: %v", err))
 		return preparedQuery{}, &response
 	}
 
@@ -288,17 +297,26 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 
 	savedType := qm.ChannelDataType
 	e.inferChannelMetadata(ctx, &qm)
+	if !supportedChannelDataType(qm.ChannelDataType) {
+		typeName, article := strings.ReplaceAll(qm.ChannelDataType, "_", " "), "a"
+		if strings.ContainsAny(typeName[:1], "aeiou") {
+			article = "an"
+		}
+		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
+			fmt.Sprintf("Channel `%s` is %s %s channel. %s", qm.Channel, article, typeName, supportedChannelTypesText))
+		return preparedQuery{}, &response
+	}
 	// A dataset variable can switch the source to one where the channel is not a log.
 	if savedType == ChannelDataTypeLog && qm.ChannelDataType != ChannelDataTypeLog &&
 		(qm.LogSearch != "" || slices.ContainsFunc(qm.TagFilters, TagFilter.isRegex)) {
-		response := backend.ErrDataResponse(backend.StatusBadRequest, fmt.Sprintf("Channel `%s` is %s in this source, but the query's filters were written for a log channel.", qm.Channel, qm.ChannelDataType))
+		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, fmt.Sprintf("Channel `%s` is %s in this source, but the query's filters were written for a log channel.", qm.Channel, qm.ChannelDataType))
 		return preparedQuery{}, &response
 	}
 	if prepErr := normalizeAggregations(&qm); prepErr != nil {
 		return preparedQuery{}, prepErr
 	}
 	if err := normalizeTagFilters(&qm); err != nil {
-		response := backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
+		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, err.Error())
 		return preparedQuery{}, &response
 	}
 
@@ -338,7 +356,7 @@ func (e *NominalQueryExecution) prepareQuery(ctx context.Context, q backend.Data
 // of a single-asset run, in memory only.
 func (e *NominalQueryExecution) resolveRun(ctx context.Context, qm *NominalQueryModel) *backend.DataResponse {
 	fail := func(status backend.Status, msg string) *backend.DataResponse {
-		response := backend.ErrDataResponse(status, msg)
+		response := backend.ErrDataResponseWithSource(status, backend.ErrorSourceDownstream, msg)
 		return &response
 	}
 	run, err := e.datasource.fetchRun(ctx, e.config, qm.RunRid)
@@ -392,17 +410,15 @@ func normalizeAggregations(qm *NominalQueryModel) *backend.DataResponse {
 	}
 	if slices.Contains(qm.Aggregations, AggLTTB) {
 		if slices.ContainsFunc(qm.Aggregations, func(agg string) bool { return agg != AggLTTB }) {
-			response := backend.ErrDataResponse(backend.StatusBadRequest, "LTTB cannot be combined with bucket aggregations")
+			response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, "LTTB cannot be combined with bucket aggregations")
 			return &response
 		}
 	}
 
 	deduped, badAgg := validateAndDedup(qm.Aggregations)
 	if badAgg != "" {
-		response := backend.ErrDataResponse(
-			backend.StatusBadRequest,
-			fmt.Sprintf("unsupported aggregation %q; valid options are %s", badAgg, validAggregationNames()),
-		)
+		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
+			fmt.Sprintf("unsupported aggregation %q; valid options are %s", badAgg, validAggregationNames()))
 		return &response
 	}
 	qm.Aggregations = deduped

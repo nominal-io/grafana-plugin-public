@@ -319,9 +319,9 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 		if ctx.Err() != nil {
 			// The caller is gone; stop minting requestIDs for work that would
 			// only fail client-side and enqueue kills the server never saw.
-			errMsg := fmt.Sprintf("Batch compute cancelled: %v", ctx.Err())
+			errResp := nominalErrorResponse("Batch compute cancelled", ctx.Err(), false)
 			for i := chunkStart; i < len(batch.queries); i++ {
-				put(i, backend.ErrDataResponse(backend.StatusInternal, errMsg))
+				put(i, errResp)
 			}
 			break
 		}
@@ -367,7 +367,7 @@ func (e *NominalQueryExecution) executeBatchQuery(ctx context.Context, batch que
 		if err != nil {
 			logErrorWithConjureFields("Batch compute API call failed", err,
 				"chunkStart", chunkStart, "chunkEnd", chunkEnd)
-			errResp := backend.ErrDataResponse(backend.StatusInternal, formatUserError("Batch compute failed", err))
+			errResp := nominalErrorResponse("Batch compute failed", err, !e.config.UsesOAuth())
 			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 				errResp = backend.ErrDataResponseWithSource(backend.StatusTimeout, backend.ErrorSourceDownstream,
 					fmt.Sprintf("Compute query timed out after %gs. Narrow the time range.", timeout.Seconds()))
