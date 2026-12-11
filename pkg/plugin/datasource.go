@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
@@ -32,6 +33,8 @@ import (
 	"github.com/palantir/pkg/rid"
 	"github.com/palantir/pkg/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	grpcmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -53,8 +56,7 @@ const maxBatchComputeSubrequests = 50
 
 // maxComputeCallsInFlight is how many compute calls of one request run at once. Measured on a
 // 200-query panel, four calls of 50 at once took about as long, and as much plugin memory, as one
-// call of 200, so large panels keep the latency and memory they had with 300-query calls. Revisit
-// once compute moves to gRPC.
+// call of 200, so large panels keep the latency and memory they had with 300-query calls.
 const maxComputeCallsInFlight = 4
 
 // defaultAPIBaseURL is the fallback Nominal API base URL when none is configured.
@@ -101,6 +103,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 	if err != nil {
 		return nil, fmt.Errorf("failed to create conjure HTTP client: %v", err)
 	}
+	// Log queries, and compute on a local server without gRPC compute, still use this client.
 	// Compute enforces its own deadline through the request context, which the retrier
 	// does not retry past. The client timeout stays above it so it never fires first.
 	computeClient, err := newConjureClient(baseURL, conjurehttpclient.WithHTTPTimeout(2*computeQueryTimeout))
@@ -113,7 +116,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 	userAgent := formatUserAgent(userAgentComponentsFromPluginContext(backend.PluginConfigFromContext(ctx)))
 	grpcConn, err := dialNominalGRPC(baseURL, userAgent)
 	if err != nil {
-		log.DefaultLogger.FromContext(ctx).Warn("SQL queries, datasets, runs, whole-array queries and samples are unavailable for this data source", "error", err)
+		log.DefaultLogger.FromContext(ctx).Warn("Compute and SQL queries, datasets, runs and samples are unavailable for this data source", "error", err)
 	}
 
 	ds := &Datasource{
@@ -136,6 +139,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		splitGroupCounts:    newTTLCache[int](catalogCacheTTL),
 		grpcConn:            grpcConn,
 		grpcErr:             err,
+		loopbackHTTP:        isLoopbackHTTP(baseURL),
 	}
 	if grpcConn != nil {
 		ds.sqlService = sqlv1.NewSqlServiceClient(grpcConn)
@@ -176,8 +180,13 @@ type Datasource struct {
 	sqlService     sqlv1.SqlServiceClient
 	datasetService datasetsv1.DatasetServiceClient
 	runService     runv1.RunServiceClient
-	// computeGRPC serves whole-array queries and samples.
+	// computeGRPC serves every compute query but log queries, and samples.
 	computeGRPC computev1.ComputeServiceClient
+	// loopbackHTTP is set for an http base URL on a loopback IP address, such as Nominal Desktop.
+	loopbackHTTP bool
+	// conjureComputeUntil is when, in Unix nanoseconds, compute calls go back to gRPC after a local
+	// server answered gRPC compute as Unimplemented.
+	conjureComputeUntil atomic.Int64
 	// runCache holds runs by RID, or by user and RID in OAuth mode. A run that does not exist is cached as nil.
 	runCache *ttlCache[*runItem]
 	// arrayLengths holds the latest length of array channels that whole-array queries read.
@@ -375,9 +384,17 @@ func (d *Datasource) CheckHealth(ctx context.Context, req *backend.CheckHealthRe
 		}
 		message += ". Workspace: " + name
 	}
+	if d.computeGRPC == nil {
+		return &backend.CheckHealthResult{Status: backend.HealthStatusError, Message: message + ". Compute queries are unavailable: " + d.grpcErr.Error()}, nil
+	}
 	if err := d.checkSQL(ctxWithTimeout, bearerToken); err != nil {
-		// Compute queries still work, so a SQL problem is reported without failing the check.
-		return &backend.CheckHealthResult{Status: backend.HealthStatusOk, Message: message + ". SQL queries will fail: " + err.Error()}, nil
+		// A SQL problem is reported without failing the check. Compute queries share the connection,
+		// so they are named too when it failed.
+		affected := "SQL queries"
+		if errors.Is(err, errNoAnswer) {
+			affected = "SQL and compute queries"
+		}
+		return &backend.CheckHealthResult{Status: backend.HealthStatusOk, Message: message + ". " + affected + " will fail: " + err.Error()}, nil
 	}
 	if d.workspaceRid == nil {
 		message += ". SQL queries use the API key's default workspace"
@@ -390,12 +407,24 @@ func (d *Datasource) checkSQL(ctx context.Context, token bearertoken.Token) erro
 	if d.sqlService == nil {
 		return errNoSQLService
 	}
-	if _, err := d.sqlService.GetSqlCatalog(withBearerToken(ctx, token), &sqlv1.GetSqlCatalogRequest{}); err != nil {
-		return errors.New(sqlErrorMessage(status.Convert(err)))
+	var trailer grpcmetadata.MD
+	if _, err := d.sqlService.GetSqlCatalog(withBearerToken(ctx, token), &sqlv1.GetSqlCatalogRequest{}, grpc.Trailer(&trailer)); err != nil {
+		st := status.Convert(err)
+		if st.Code() == codes.Unavailable && len(trailer) == 0 {
+			return &noAnswerError{sqlErrorMessage(st)}
+		}
+		return errors.New(sqlErrorMessage(st))
 	}
 	_, err := d.resolveSQLWorkspace(ctx, token)
 	return err
 }
+
+// noAnswerError is a failed call that got no answer: the gRPC connection failed.
+type noAnswerError struct{ message string }
+
+func (e *noAnswerError) Error() string { return e.message }
+
+func (e *noAnswerError) Is(target error) bool { return target == errNoAnswer }
 
 // workspaceName resolves a workspace RID to its display name, or the RID when unnamed.
 func (d *Datasource) workspaceName(ctx context.Context, token bearertoken.Token, workspaceRid rids.WorkspaceRid) (string, error) {

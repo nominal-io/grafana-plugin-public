@@ -339,6 +339,9 @@ func withCatalog(ds *Datasource) *Datasource {
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
 	ds.arrayLengths = newTTLCache[*int](arrayLengthTTL)
 	ds.splitGroupCounts = newTTLCache[int](catalogCacheTTL)
+	if ds.computeGRPC == nil && ds.grpcErr == nil {
+		ds.computeGRPC = conjureComputeBridge{ds: ds}
+	}
 	return ds
 }
 
@@ -1031,13 +1034,15 @@ func createMockLogPointResult(message string, args map[string]string) computeapi
 	}
 }
 
-// errorCountingLogger counts Error calls and discards everything else.
+// errorCountingLogger counts Error and Warn calls and discards everything else.
 type errorCountingLogger struct {
 	sdklog.Logger
-	errors atomic.Int32
+	errors, warnings atomic.Int32
 }
 
 func (l *errorCountingLogger) Error(string, ...any) { l.errors.Add(1) }
+
+func (l *errorCountingLogger) Warn(string, ...any) { l.warnings.Add(1) }
 
 // FromContext keeps counting: the SDK request logger logs through the context logger.
 func (l *errorCountingLogger) FromContext(context.Context) sdklog.Logger { return l }

@@ -168,8 +168,6 @@ func isWrongChannelType(response backend.DataResponse) bool {
 type queryBatch struct {
 	queries []backend.DataQuery
 	models  []NominalQueryModel
-	// wholeArrays sends the batch to the gRPC compute service, which fails very large responses.
-	wholeArrays bool
 }
 
 func (b *queryBatch) add(prepared preparedQuery) {
@@ -192,6 +190,12 @@ func (e *NominalQueryExecution) executePreparedBatches(ctx context.Context, prep
 	}
 
 	logBatch, isolated, otherBatch := partitionPreparedQueries(prepared)
+	// Every compute query but a log query needs the gRPC compute service.
+	var unavailable []backend.DataQuery
+	if e.datasource.computeGRPC == nil {
+		unavailable = append(otherBatch.queries, queriesOf(isolated)...)
+		isolated, otherBatch = nil, queryBatch{}
+	}
 	var logResults, isolatedResults map[string]backend.DataResponse
 	var wg sync.WaitGroup
 	wg.Go(func() { logResults = e.fetchLogPages(ctx, logBatch) })
@@ -200,6 +204,10 @@ func (e *NominalQueryExecution) executePreparedBatches(ctx context.Context, prep
 	wg.Wait()
 	maps.Copy(results, logResults)
 	maps.Copy(results, isolatedResults)
+	for _, q := range unavailable {
+		results[q.RefID] = backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
+			"Compute queries are unavailable: "+e.datasource.grpcErr.Error())
+	}
 	for _, p := range prepared {
 		noteSkippedAdHoc(results[p.Query.RefID], p.Model)
 	}
@@ -209,20 +217,24 @@ func (e *NominalQueryExecution) executePreparedBatches(ctx context.Context, prep
 // executeIsolated runs a whole array or split query, whose response can be very large, in its own
 // compute call after checking its size, so it fails alone.
 func (e *NominalQueryExecution) executeIsolated(ctx context.Context, p preparedQuery) backend.DataResponse {
-	batch := queryBatch{wholeArrays: p.Model.wholeArray()}
 	check := e.checkSplitSize
-	if batch.wholeArrays {
-		if e.datasource.computeGRPC == nil {
-			return backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
-				"Reading every element of an array channel is unavailable: "+e.datasource.grpcErr.Error())
-		}
+	if p.Model.wholeArray() {
 		check = e.checkArrayLength
 	}
 	if response := check(ctx, p); response != nil {
 		return *response
 	}
+	var batch queryBatch
 	batch.add(p)
 	return e.executeBatchQuery(ctx, batch)[0]
+}
+
+func queriesOf(prepared []preparedQuery) []backend.DataQuery {
+	queries := make([]backend.DataQuery, len(prepared))
+	for i, p := range prepared {
+		queries[i] = p.Query
+	}
+	return queries
 }
 
 // fetchLogPages fetches log pages. Ad hoc filters reach every panel, so a key from another panel's series
@@ -457,7 +469,7 @@ func (e *NominalQueryExecution) executeChunk(ctx context.Context, batch queryBat
 
 	timeout := e.datasource.computeDeadline()
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
-	batchResults, err := e.computeChunk(callCtx, bearerToken, batch.wholeArrays, chunkQueries, chunkModels, requestID)
+	batchResults, err := e.computeChunk(callCtx, bearerToken, chunkQueries, chunkModels, requestID)
 	cancel()
 	// Kill only when nothing answered: Grafana cancelled the query or the connection dropped.
 	if needsKill(ctx, err) {
@@ -511,22 +523,32 @@ type chunkResult struct {
 	err error
 }
 
-// computeChunk runs one chunk of queries under requestID, whole arrays on the gRPC compute service and
-// the rest on the Conjure one.
-func (e *NominalQueryExecution) computeChunk(ctx context.Context, token bearertoken.Token, wholeArrays bool,
+// computeChunk runs one chunk of queries under requestID: log queries on the Conjure compute service
+// and the rest on the gRPC one.
+func (e *NominalQueryExecution) computeChunk(ctx context.Context, token bearertoken.Token,
 	queries []backend.DataQuery, models []NominalQueryModel, requestID uuid.UUID) ([]chunkResult, error) {
-	if wholeArrays {
-		inputs := make([]*computev1.ExecutionInput, len(models))
-		for i, qm := range models {
-			inputs[i] = executionInput(wholeArraySpec(qm), queries[i].TimeRange, requestID)
-		}
-		outcomes, err := e.datasource.batchComputeGRPC(ctx, token, inputs)
-		results := make([]chunkResult, len(outcomes))
-		for i, o := range outcomes {
-			results[i].ComputeWithUnitsResult, results[i].err = outcomeToConjure(o)
-		}
-		return results, err
+	// Log queries and whole arrays each run in batches of their own.
+	if models[0].ChannelDataType == ChannelDataTypeLog || (!models[0].wholeArray() && e.datasource.computeOnConjure()) {
+		return e.computeConjureChunk(ctx, token, queries, models, requestID)
 	}
+	inputs := make([]*computev1.ExecutionInput, len(models))
+	for i, qm := range models {
+		spec, timeRange := e.computeSpec(qm, queries[i].TimeRange)
+		inputs[i] = executionInput(spec, timeRange, requestID)
+	}
+	outcomes, err := e.datasource.batchComputeGRPC(ctx, token, inputs)
+	if !models[0].wholeArray() && e.datasource.fallBackToConjure(ctx, err) {
+		return e.computeConjureChunk(ctx, token, queries, models, requestID)
+	}
+	results := make([]chunkResult, len(outcomes))
+	for i, o := range outcomes {
+		results[i].ComputeWithUnitsResult, results[i].err = outcomeToConjure(o)
+	}
+	return results, err
+}
+
+func (e *NominalQueryExecution) computeConjureChunk(ctx context.Context, token bearertoken.Token,
+	queries []backend.DataQuery, models []NominalQueryModel, requestID uuid.UUID) ([]chunkResult, error) {
 	requests := make([]computeapi1.ComputeNodeRequest, len(models))
 	for i, qm := range models {
 		requests[i] = e.buildComputeRequest(qm, queries[i].TimeRange)

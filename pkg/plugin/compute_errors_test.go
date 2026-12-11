@@ -16,7 +16,8 @@ import (
 	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
 )
 
-// queryComputeServer runs one compute query through a real Conjure client against serverURL.
+// queryComputeServer runs one log query, which the Conjure compute service serves, through a real
+// Conjure client against serverURL.
 func queryComputeServer(t *testing.T, serverURL string, timeout time.Duration) backend.DataResponse {
 	t.Helper()
 	client, err := newConjureClient(serverURL, conjurehttpclient.WithHTTPTimeout(2*timeout))
@@ -30,7 +31,7 @@ func queryComputeServer(t *testing.T, serverURL string, timeout time.Duration) b
 	})
 	queries := []backend.DataQuery{{
 		RefID: "A",
-		JSON:  mustMarshal(NominalQueryModel{AssetRid: "ri.scout.main.asset.1", Channel: "temp1", DataScopeName: "ds1"}),
+		JSON:  mustMarshal(NominalQueryModel{AssetRid: "ri.scout.main.asset.1", Channel: "temp1", DataScopeName: "ds1", ChannelDataType: ChannelDataTypeLog}),
 		TimeRange: backend.TimeRange{
 			From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
 			To:   time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC),

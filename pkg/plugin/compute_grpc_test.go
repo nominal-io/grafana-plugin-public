@@ -85,11 +85,31 @@ func (f *fakeComputeService) inputs() (samples, others []*computev1.ExecutionInp
 	return samples, others
 }
 
+// withComputeService serves ds's gRPC compute calls from service. When ds has a mockComputeService
+// bridge, service answers only whole-array queries and samples, and the mock the rest.
 func withComputeService(t *testing.T, ds *Datasource, service *fakeComputeService) *Datasource {
 	t.Helper()
 	conn := newInMemoryConn(t, func(s *grpc.Server) { computev1.RegisterComputeServiceServer(s, service) })
-	ds.computeGRPC = computev1.NewComputeServiceClient(conn)
+	client := computev1.NewComputeServiceClient(conn)
+	if bridge, ok := ds.computeGRPC.(conjureComputeBridge); ok {
+		client = arraysApart{ComputeServiceClient: bridge, arrays: client}
+	}
+	ds.computeGRPC = client
 	return ds
+}
+
+// arraysApart sends calls for whole arrays and samples to arrays.
+type arraysApart struct {
+	computev1.ComputeServiceClient
+	arrays computev1.ComputeServiceClient
+}
+
+func (a arraysApart) BatchComputeWithUnits(ctx context.Context, req *computev1.BatchComputeWithUnitsRequest, opts ...grpc.CallOption) (*computev1.BatchComputeWithUnitsResponse, error) {
+	c := req.GetInputs()[0].GetComputation()
+	if c.GetSelection() != nil || c.GetSeriesSummary().GetInput().GetArray() != nil {
+		return a.arrays.BatchComputeWithUnits(ctx, req, opts...)
+	}
+	return a.ComputeServiceClient.BatchComputeWithUnits(ctx, req, opts...)
 }
 
 // answerArrays answers samples with an array of length elements, or with no value for a negative
@@ -299,7 +319,9 @@ func failArrays(n int, err error) func(*computev1.ExecutionInput) error {
 
 // Per-query failures map as Conjure ones do. Failed calls map through the gRPC status, and only a
 // call that got no answer is killed, since cancelling the call does not stop the query.
-func TestWholeArrayQueryErrors(t *testing.T) {
+func TestComputeQueryErrors(t *testing.T) {
+	numeric := backend.DataQuery{RefID: "A", TimeRange: wholeArrayQuery("A", "").TimeRange,
+		JSON: mustMarshal(NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.1", Channel: "temp", ChannelDataType: ChannelDataTypeNumeric})}
 	for _, tt := range []struct {
 		name       string
 		result     *computev1.ComputationOutcomeWithUnits
@@ -318,26 +340,28 @@ func TestWholeArrayQueryErrors(t *testing.T) {
 		{"forbidden", nil, status.Error(codes.PermissionDenied, "no access"), backend.StatusForbidden, "Batch compute failed: PermissionDenied no access", 1, false},
 		{"server timeout", nil, status.Error(codes.DeadlineExceeded, "too slow"), backend.StatusTimeout, "Compute query timed out after 60s. Narrow the time range.", 1, true},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			service := &fakeComputeService{answer: answerArrays(2, tt.result)}
-			if tt.err != nil {
-				service.fail = failArrays(0, tt.err)
-			}
-			conjure := &mockComputeService{}
-			ds := withComputeService(t, withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: conjure, kill: killCoalescer{interval: time.Millisecond}}), service)
-			resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{wholeArrayQuery("A", ChannelDataTypeDoubleArray)}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			a := resp.Responses["A"]
-			if a.Error == nil || a.Status != tt.wantStatus || !strings.Contains(a.Error.Error(), tt.wantError) {
-				t.Errorf("response = %d %v, want %d containing %q", a.Status, a.Error, tt.wantStatus, tt.wantError)
-			}
-			if _, arrays := service.inputs(); len(arrays) != tt.wantCalls {
-				t.Errorf("whole-array calls = %d, want %d", len(arrays), tt.wantCalls)
-			}
-			assertKill(t, conjure, tt.wantKill, service.lastArrayRequestID)
-		})
+		for kind, query := range map[string]backend.DataQuery{"whole array": wholeArrayQuery("A", ChannelDataTypeDoubleArray), "numeric": numeric} {
+			t.Run(tt.name+" "+kind, func(t *testing.T) {
+				service := &fakeComputeService{answer: answerArrays(2, tt.result)}
+				if tt.err != nil {
+					service.fail = failArrays(0, tt.err)
+				}
+				conjure := &mockComputeService{}
+				ds := onlyComputeService(t, withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: conjure, kill: killCoalescer{interval: time.Millisecond}}), service)
+				resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{query}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := resp.Responses["A"]
+				if a.Error == nil || a.Status != tt.wantStatus || !strings.Contains(a.Error.Error(), tt.wantError) {
+					t.Errorf("response = %d %v, want %d containing %q", a.Status, a.Error, tt.wantStatus, tt.wantError)
+				}
+				if _, calls := service.inputs(); len(calls) != tt.wantCalls {
+					t.Errorf("compute calls = %d, want %d", len(calls), tt.wantCalls)
+				}
+				assertKill(t, conjure, tt.wantKill, service.lastArrayRequestID)
+			})
+		}
 	}
 }
 
@@ -551,27 +575,6 @@ func TestWholeArrayCancelKills(t *testing.T) {
 		t.Errorf("response = %+v, want an error", a)
 	}
 	assertKill(t, conjure, true, service.lastArrayRequestID)
-}
-
-// With a base URL the gRPC client cannot use, an All query fails with the client's reason
-// before its length check, and nothing is sent.
-func TestWholeArraysUnusableBaseURL(t *testing.T) {
-	_, dialErr := dialNominalGRPC("http://nominal.internal/api", "")
-	if dialErr == nil {
-		t.Fatal("an http base URL off this machine must be unusable for gRPC")
-	}
-	conjure := &mockComputeService{}
-	ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: conjure, grpcErr: dialErr})
-	resp, err := ds.QueryData(context.Background(), newQueryRequest([]backend.DataQuery{wholeArrayQuery("A", ChannelDataTypeDoubleArray)}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a := resp.Responses["A"]; a.Status != backend.StatusBadRequest || a.Error == nil || !strings.Contains(a.Error.Error(), dialErr.Error()) {
-		t.Errorf("query = %d %v, want 400 containing %q", a.Status, a.Error, dialErr)
-	}
-	if conjure.batchComputeCalls != 0 || conjure.singleComputeCalls != 0 {
-		t.Errorf("Conjure calls = %d, want none", conjure.batchComputeCalls+conjure.singleComputeCalls)
-	}
 }
 
 // In sign-in mode an All query and its length check carry the signed-in user's token.
