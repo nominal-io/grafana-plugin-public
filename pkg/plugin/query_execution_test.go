@@ -332,47 +332,65 @@ func TestContradictoryTagFiltersAreNoDataWithoutARequest(t *testing.T) {
 	}
 }
 
+// answerBySize answers every batch call with one result per request, which suits calls made in any order.
+func answerBySize(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
+	return makeBatchComputeWithUnitsResponse(len(req.Requests)), nil
+}
+
 func TestBatchQueryChunksAtSubrequestLimit(t *testing.T) {
-	mockService := &mockComputeService{
-		batchComputeResponses: []computeapi.BatchComputeWithUnitsResponse{
-			makeBatchComputeWithUnitsResponse(maxBatchComputeSubrequests),
-			makeBatchComputeWithUnitsResponse(1),
-		},
-	}
+	mockService := &mockComputeService{batchComputeFunc: answerBySize}
+	ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mockService})
 
-	ds := withCatalog(&Datasource{
-		settings:       testDatasourceSettings(),
-		computeService: mockService,
-	})
-
-	req := newBatchQueryRequest(maxBatchComputeSubrequests + 1)
-
+	req := newBatchQueryRequest(2*maxBatchComputeSubrequests + 1)
 	resp, err := ds.QueryData(context.Background(), req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-
-	if mockService.batchComputeCalls != 2 {
-		t.Fatalf("expected 2 batch compute calls, got %d", mockService.batchComputeCalls)
+	if got, want := slices.Sorted(slices.Values(batchSizes(mockService))), []int{1, maxBatchComputeSubrequests, maxBatchComputeSubrequests}; !slices.Equal(got, want) {
+		t.Fatalf("compute calls carried %v queries, want %v", got, want)
 	}
-	if len(mockService.batchRequests) != 2 {
-		t.Fatalf("expected 2 recorded batch requests, got %d", len(mockService.batchRequests))
-	}
-	if len(mockService.batchRequests[0].Requests) != maxBatchComputeSubrequests {
-		t.Fatalf("expected first chunk size %d, got %d", maxBatchComputeSubrequests, len(mockService.batchRequests[0].Requests))
-	}
-	if len(mockService.batchRequests[1].Requests) != 1 {
-		t.Fatalf("expected second chunk size 1, got %d", len(mockService.batchRequests[1].Requests))
-	}
-	if len(resp.Responses) != len(req.Queries) {
-		t.Fatalf("expected %d responses, got %d", len(req.Queries), len(resp.Responses))
-	}
-
 	for _, q := range req.Queries {
-		response := resp.Responses[q.RefID]
-		if response.Error != nil {
-			t.Fatalf("expected no error for %s, got %v", q.RefID, response.Error)
+		if response := resp.Responses[q.RefID]; response.Error != nil || len(response.Frames) == 0 {
+			t.Fatalf("%s: error %v, %d frames; want its result", q.RefID, response.Error, len(response.Frames))
 		}
+	}
+}
+
+// One request makes at most maxComputeCallsInFlight compute calls at once, across chunks, log pages
+// and split queries.
+func TestComputeCallsInFlight(t *testing.T) {
+	logQuery := backend.DataQuery{RefID: "L", TimeRange: splitTestRange,
+		JSON: mustMarshal(NominalQueryModel{DatasetRid: splitTestDataset, Channel: "events", ChannelDataType: ChannelDataTypeLog})}
+	panel := []backend.DataQuery{splitQuery("S1", []string{AggMean}, 1000, "unit"), splitQuery("S2", []string{AggMean}, 1000, "unit"),
+		splitQuery("S3", []string{AggMean}, 1000, "site"), logQuery}
+	panel = append(panel, makeBatchableQueries(maxBatchComputeSubrequests+1, splitTestRange)...)
+	tests := []struct {
+		name    string
+		queries []backend.DataQuery
+	}{
+		{"chunks", makeBatchableQueries(5*maxBatchComputeSubrequests, splitTestRange)},
+		{"split, log and other queries", panel},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var inFlight, most atomic.Int32
+			compute := &mockComputeService{batchComputeFunc: func(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
+				n := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+				}
+				// Long enough for calls that may overlap to do so.
+				time.Sleep(30 * time.Millisecond)
+				return answerBySize(req)
+			}}
+			ds := splitTestDatasource(splitTags(map[string]int{"unit": 2, "site": 2}, nil, nil), compute)
+			if _, err := ds.QueryData(context.Background(), newQueryRequest(tt.queries)); err != nil {
+				t.Fatal(err)
+			}
+			if got := most.Load(); got != maxComputeCallsInFlight {
+				t.Fatalf("at most %d compute calls ran at once, want %d", got, maxComputeCallsInFlight)
+			}
+		})
 	}
 }
 
@@ -758,11 +776,9 @@ func TestQueryDataRetriesQueriesWithAWrongSavedType(t *testing.T) {
 					t.Errorf("%s: info notices %q, want %q", q.RefID, notices, want)
 				}
 			}
-			var batches []int
-			for _, r := range compute.batchRequests {
-				batches = append(batches, len(r.Requests))
-			}
-			if !slices.Equal(batches, tt.wantBatches) {
+			// Chunks run concurrently, so the calls can come in any order.
+			batches := slices.Sorted(slices.Values(batchSizes(compute)))
+			if !slices.Equal(batches, slices.Sorted(slices.Values(tt.wantBatches))) {
 				t.Errorf("compute batches = %v, want %v", batches, tt.wantBatches)
 			}
 			if got := metadata.calls(); !reflect.DeepEqual(got, tt.wantLookups) {
@@ -806,15 +822,12 @@ func TestQueryDataLooksUpRunsTogether(t *testing.T) {
 }
 
 func TestBatchQueryChunkTransportErrorOnlyFailsThatChunk(t *testing.T) {
-	mockService := &mockComputeService{
-		batchComputeResponses: []computeapi.BatchComputeWithUnitsResponse{
-			makeBatchComputeWithUnitsResponse(maxBatchComputeSubrequests),
-		},
-		batchComputeErrors: []error{
-			nil,
-			fmt.Errorf("API error: service unavailable"),
-		},
-	}
+	mockService := &mockComputeService{batchComputeFunc: func(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
+		if len(req.Requests) == 1 {
+			return computeapi.BatchComputeWithUnitsResponse{}, fmt.Errorf("API error: service unavailable")
+		}
+		return answerBySize(req)
+	}}
 
 	ds := withCatalog(&Datasource{
 		settings:       testDatasourceSettings(),
@@ -1287,14 +1300,12 @@ func newBatchQueryRequest(queryCount int) *backend.QueryDataRequest {
 }
 
 func TestBatchQueryPanicKeepsFinishedChunks(t *testing.T) {
-	calls := 0
 	mockService := &mockComputeService{
 		batchComputeFunc: func(req computeapi1.BatchComputeWithUnitsRequest) (computeapi.BatchComputeWithUnitsResponse, error) {
-			calls++
-			if calls == 2 {
+			if len(req.Requests) == 1 {
 				panic("batch exploded")
 			}
-			return makeBatchComputeWithUnitsResponse(len(req.Requests)), nil
+			return answerBySize(req)
 		},
 	}
 	ds := withCatalog(&Datasource{settings: testDatasourceSettings(), computeService: mockService})
@@ -1435,23 +1446,31 @@ func TestBatchQueryStopsChunkingAfterCancel(t *testing.T) {
 	}
 	ds := withCatalog(&Datasource{computeService: mockService})
 
-	if _, err := ds.QueryData(ctx, newBatchQueryRequest(maxBatchComputeSubrequests+1)); !errors.Is(err, context.Canceled) {
+	if _, err := ds.QueryData(ctx, newBatchQueryRequest(4*maxBatchComputeSubrequests)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("QueryData error = %v, want context.Canceled", err)
 	}
 
-	if got := mockService.batchComputeCalls; got != 1 {
-		t.Fatalf("expected chunking to stop after cancellation, got %d batch calls", got)
+	// The chunk running next to the first may have started before the cancel; no later chunk runs.
+	mockService.mu.Lock()
+	calls := mockService.batchComputeCalls
+	mockService.mu.Unlock()
+	if calls < 1 || calls > maxComputeCallsInFlight {
+		t.Fatalf("expected chunking to stop after cancellation, got %d batch calls", calls)
 	}
 
-	// Only the in-flight chunk's requestID gets a kill; the never-sent chunk
-	// must not enqueue phantom ids.
-	waitForCondition(t, 2*time.Second, func() bool { return len(mockService.killCallsSnapshot()) >= 1 })
-	total := 0
-	for _, kc := range mockService.killCallsSnapshot() {
-		total += len(kc.ids)
+	// Only the requestIDs of chunks that were sent get a kill; the never-sent
+	// chunks must not enqueue phantom ids.
+	killed := func() int {
+		total := 0
+		for _, kc := range mockService.killCallsSnapshot() {
+			total += len(kc.ids)
+		}
+		return total
 	}
-	if total != 1 {
-		t.Fatalf("expected exactly 1 killed requestID, got %d", total)
+	waitForCondition(t, 2*time.Second, func() bool { return killed() >= calls })
+	time.Sleep(3 * killFlushInterval)
+	if total := killed(); total != calls {
+		t.Fatalf("expected %d killed requestIDs, got %d", calls, total)
 	}
 }
 
