@@ -17,7 +17,6 @@ jest.mock('@grafana/runtime', () => ({
         name in VARIABLES ? (format ? format(VARIABLES[name]) : [VARIABLES[name]].flat().join(',')) : match
       ),
   })),
-  getBackendSrv: jest.fn(() => ({ post: jest.fn().mockResolvedValue({}) })),
   getAppEvents: jest.fn(() => ({ publish })),
 }));
 
@@ -27,6 +26,7 @@ jest.mock('../../utils/api', () => ({
 }));
 
 const mockFetchTags = fetchTags as jest.MockedFunction<typeof fetchTags>;
+const DS = { uid: 'x', resource: jest.fn().mockResolvedValue({}) };
 
 const range = { from: dateTime(1000), to: dateTime(2000), raw: { from: 'now-1h', to: 'now' } } as TimeRange;
 const assetSource = { assetRid: 'ri.asset.1', dataScopeName: 'scope' };
@@ -45,7 +45,7 @@ const render = (initialProps: Props = {}) =>
       useTagFilters({
         query: { ...query, tagFilters: rows },
         onChange: jest.fn(),
-        datasourceUrl: '/api/x',
+        datasource: DS,
         source: assetSource,
         channel: 'temp',
         range,
@@ -67,7 +67,7 @@ describe('useTagFilters', () => {
   it('asks for keys with the asset source, the other rows and the range', async () => {
     await setup().loadKeys('', 1);
     expect(mockFetchTags).toHaveBeenCalledWith(
-      '/api/x',
+      DS,
       {
         sources: [{ assetRid: 'ri.asset.1', dataScopeName: 'scope' }],
         channel: 'temp',
@@ -98,7 +98,7 @@ describe('useTagFilters', () => {
     const model = setup();
     expect(await model.countSplitValues('serial')).toBe(501);
     expect(mockFetchTags).toHaveBeenCalledWith(
-      '/api/x',
+      DS,
       expect.objectContaining({ key: 'serial', tagFilters: [query.tagFilters![0]] }),
       expect.any(String)
     );
@@ -111,7 +111,7 @@ describe('useTagFilters', () => {
   it('counts several split keys at once without one lookup cancelling another', async () => {
     // Like Grafana, a request cancels the one in flight with the same request ID.
     const inFlight = new Map<string, () => void>();
-    mockFetchTags.mockImplementation((_url, search, requestId = '') => {
+    mockFetchTags.mockImplementation((_ds, search, requestId = '') => {
       inFlight.get(requestId)?.();
       return new Promise((resolve, reject) => {
         inFlight.set(requestId, () => reject(new Error('cancelled')));
@@ -130,7 +130,7 @@ describe('useTagFilters', () => {
     expect(result.current.countSplitValues).toBe(before);
     await result.current.countSplitValues('serial');
     expect(mockFetchTags).toHaveBeenCalledWith(
-      '/api/x',
+      DS,
       expect.objectContaining({ from: 3000, to: 4000 }),
       expect.any(String)
     );
@@ -148,7 +148,7 @@ describe('useTagFilters', () => {
   it('asks for the values of the row key', async () => {
     const options = await setup().loadValues('tw', 0);
     expect(mockFetchTags).toHaveBeenCalledWith(
-      '/api/x',
+      DS,
       expect.objectContaining({ channel: 'temp', key: 'stage' }),
       expect.any(String)
     );
@@ -287,7 +287,7 @@ describe('useTagFilters', () => {
           query: { refId: 'A', assetRid: '$asset', dataScopeName: 'scope', ...saved, ...edits } as NominalQuery,
           onChange: jest.fn(),
           onRunQuery: jest.fn(),
-          datasourceUrl: '/api/x',
+          datasource: DS,
           mode,
           range,
         }),

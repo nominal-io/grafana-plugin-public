@@ -279,6 +279,9 @@ func (d *Datasource) QueryData(ctx context.Context, req *backend.QueryDataReques
 	}
 	execution.nulls = nullabilityFor(version, execution.fromAlert || req.GetHTTPHeader(fromExpressionHeader) == "true")
 	response = execution.Execute(ctx, req.Queries)
+	for _, r := range response.Responses {
+		d.dropRejectedSession(ctx, int(r.Status))
+	}
 	// Grafana discards the reply to a query it cancelled, such as one a dashboard refresh
 	// replaced. Returning the cancellation lets the SDK log the request as cancelled
 	// instead of logging each query's error response as a failure.
@@ -419,5 +422,9 @@ func (d *Datasource) CallResource(ctx context.Context, req *backend.CallResource
 	ctx = withGrafanaUser(ctx, req.PluginContext, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
 	log.DefaultLogger.Debug("=== CallResource called ===")
 	log.DefaultLogger.Debug("CallResource called", "path", req.Path, "method", req.Method, "url", req.URL)
-	return newNominalResourceHandler(d).Handle(ctx, req, sender)
+	signOutOn401 := backend.CallResourceResponseSenderFunc(func(resp *backend.CallResourceResponse) error {
+		d.dropRejectedSession(ctx, resp.Status)
+		return sender.Send(resp)
+	})
+	return newNominalResourceHandler(d).Handle(ctx, req, signOutOn401)
 }

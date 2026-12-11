@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
-import { Alert, Button, Stack } from '@grafana/ui';
+import { Alert, Button, Stack, Text } from '@grafana/ui';
 import type { DataSource } from '../datasource';
 
 interface Props {
@@ -55,7 +55,15 @@ export function NominalSignIn({ datasource, onSignedIn }: Props) {
   }, [datasource, onSignedIn]);
 
   const signOut = useCallback(async () => {
-    await datasource.signOutOAuth();
+    setError(undefined);
+    try {
+      await datasource.signOutOAuth();
+    } catch (e) {
+      // After a 401 the data source rechecks the sign-in, which brings up the sign-in prompt instead.
+      if ((e as { status?: number })?.status !== 401) {
+        setError('Could not sign out of Nominal. Try again.');
+      }
+    }
   }, [datasource]);
 
   if (!datasource.usesOAuth || signedIn === undefined) {
@@ -63,7 +71,12 @@ export function NominalSignIn({ datasource, onSignedIn }: Props) {
   }
   if (signedIn) {
     return (
-      <Stack direction="row" justifyContent="flex-end">
+      <Stack direction="row" justifyContent="flex-end" alignItems="center">
+        {error && (
+          <Text color="error" variant="bodySmall">
+            {error}
+          </Text>
+        )}
         <Button size="sm" variant="secondary" fill="text" onClick={signOut}>
           Sign out of Nominal
         </Button>

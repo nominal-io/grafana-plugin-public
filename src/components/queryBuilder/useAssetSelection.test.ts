@@ -20,6 +20,7 @@ jest.mock('../../utils/api', () => ({
 
 const mockSearchAssets = searchAssets as jest.MockedFunction<typeof searchAssets>;
 const mockFetchAnyAssetByRid = fetchAnyAssetByRid as jest.MockedFunction<typeof fetchAnyAssetByRid>;
+const DS = { uid: 'x', resource: jest.fn() };
 
 const ASSET: Asset = {
   rid: 'ri.scout.main.asset.a',
@@ -48,7 +49,7 @@ function args(overrides: Record<string, unknown> = {}) {
   return {
     query,
     onChange: jest.fn(),
-    datasourceUrl: '/api/x',
+    datasource: DS,
     assetRidResolution: resolveTemplateValue(query.assetRid, replace),
     dataScopeResolution: resolveTemplateValue(query.dataScopeName, replace),
     resolveTemplateText: (value: string) => resolveTemplateValue(value, replace),
@@ -76,7 +77,7 @@ function deferred<T>() {
 // resolve them out of order (newer first, stale last) to exercise the abort guards.
 function deferByRidFetches() {
   const pending = new Map<string, ReturnType<typeof deferred<Asset | null>>>();
-  mockFetchAnyAssetByRid.mockImplementation((_url: string, rid: string) => {
+  mockFetchAnyAssetByRid.mockImplementation((_ds: unknown, rid: string) => {
     const entry = deferred<Asset | null>();
     pending.set(rid, entry);
     return entry.promise;
@@ -193,7 +194,7 @@ describe('useAssetSelection', () => {
 
     const options = await result.current.assetOptions('asset a');
 
-    expect(mockSearchAssets).toHaveBeenCalledWith('/api/x', 'asset a');
+    expect(mockSearchAssets).toHaveBeenCalledWith(DS, 'asset a');
     expect(options).toEqual([
       {
         label: 'Asset A',
@@ -453,7 +454,7 @@ describe('useAssetSelection', () => {
     await waitFor(() => {
       expect(result.current.selectedAsset?.rid).toBe(ASSET.rid);
     });
-    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalledWith('/api/x', '');
+    expect(mockFetchAnyAssetByRid).not.toHaveBeenCalledWith(DS, '');
     expect(resolveTemplateValue('$asset', replaceEmpty).resolved).toBe('');
   });
 
@@ -471,7 +472,7 @@ describe('useAssetSelection', () => {
       dataScopes: [{ ...ASSET.dataScopes[0], dataScopeName: 'b-scope' }],
     };
     const pendingB = deferred<Asset | null>();
-    mockFetchAnyAssetByRid.mockImplementation((_url: string, rid: string) =>
+    mockFetchAnyAssetByRid.mockImplementation((_ds: unknown, rid: string) =>
       rid === ASSET_B.rid ? pendingB.promise : Promise.resolve(ASSET_A_SINGLE_SCOPE)
     );
 
@@ -494,7 +495,7 @@ describe('useAssetSelection', () => {
 
     // Controls hide as soon as the different RID starts resolving (shape asserted
     // in the reducer unit tests), and the stale asset A must not drive a scope write.
-    expect(mockFetchAnyAssetByRid).toHaveBeenCalledWith('/api/x', ASSET_B.rid);
+    expect(mockFetchAnyAssetByRid).toHaveBeenCalledWith(DS, ASSET_B.rid);
     expect(result.current.selectedAsset).toBeNull();
     expect(onChange).not.toHaveBeenCalled();
 
@@ -651,7 +652,7 @@ describe('useAssetSelection', () => {
       dataScopes: ['scope-1', 'scope-2'].map((name) => ({ ...ASSET.dataScopes[0], dataScopeName: name })),
     };
     const pendingB = deferred<Asset | null>();
-    mockFetchAnyAssetByRid.mockImplementation((_url: string, rid: string) =>
+    mockFetchAnyAssetByRid.mockImplementation((_ds: unknown, rid: string) =>
       rid === ASSET_B.rid ? pendingB.promise : Promise.resolve(ASSET_A)
     );
 
@@ -751,7 +752,7 @@ describe('useAssetSelection', () => {
   });
 
   it('reports a missing asset as not found until a different RID resolves', async () => {
-    mockFetchAnyAssetByRid.mockImplementation(async (_url: string, rid: string) =>
+    mockFetchAnyAssetByRid.mockImplementation(async (_ds: unknown, rid: string) =>
       rid === ASSET_B.rid ? ASSET_B : null
     );
     const harness = renderAssetSelectionHarness({ initialQuery: makeQuery({ assetRid: ASSET.rid }) });

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NominalQuery } from '../../types';
-import { searchChannels } from '../../utils/api';
+import { searchChannels, type ResourceClient } from '../../utils/api';
 import { buildChannelOptions, channelsToOptions, getChannelSelectValue } from './queryBuilderOptions';
 import { changeSelectedChannelQuery, inferChannelDataTypeQuery } from './queryMutations';
 import { useResolutionSnapshot, type TemplateValueResolution } from './templateResolution';
@@ -13,7 +13,7 @@ interface UseChannelOptionsArgs {
   onChange: (query: NominalQuery) => void;
   dataSourceRids: string[];
   channelResolution: TemplateValueResolution;
-  datasourceUrl: string;
+  datasource: ResourceClient;
   hasUserInteracted: boolean;
   markInteracted: () => void;
 }
@@ -38,7 +38,7 @@ export function useChannelOptions({
   onChange,
   dataSourceRids,
   channelResolution,
-  datasourceUrl,
+  datasource,
   hasUserInteracted,
   markInteracted,
 }: UseChannelOptionsArgs): ChannelOptionsModel {
@@ -51,7 +51,7 @@ export function useChannelOptions({
   const channelOptionsBackendRequestId = useMemo(createChannelOptionsBackendRequestId, []);
 
   const ridsKey = JSON.stringify(dataSourceRids);
-  const channelOptionsContextKey = JSON.stringify([datasourceUrl, dataSourceRids]);
+  const channelOptionsContextKey = JSON.stringify([datasource.uid, dataSourceRids]);
   const channelOptionsContextKeyRef = useRef(channelOptionsContextKey);
   channelOptionsContextKeyRef.current = channelOptionsContextKey;
   // The RID list the current channel's data type was set or inferred under.
@@ -73,7 +73,7 @@ export function useChannelOptions({
         return dashboardVariableOptions(trimmed);
       }
       try {
-        const channels = await searchChannels(datasourceUrl, dataSourceRids, searchText, {
+        const channels = await searchChannels(datasource, dataSourceRids, searchText, {
           requestId: channelOptionsBackendRequestId,
         });
         // Combobox discards superseded resolved async options before they reach the menu.
@@ -95,7 +95,7 @@ export function useChannelOptions({
         return [];
       }
     },
-    [channelOptionsBackendRequestId, channelOptionsContextKey, dataSourceRids, channelResolutionSnapshot, datasourceUrl]
+    [channelOptionsBackendRequestId, channelOptionsContextKey, dataSourceRids, channelResolutionSnapshot, datasource]
   );
 
   // Infer channelDataType when the resolved channel changes (e.g. template variable).
@@ -121,7 +121,7 @@ export function useChannelOptions({
 
     let cancelled = false;
     const persist = hasUserInteracted || (channelResolution.hasTemplate && !queryRef.current?.channelDataType);
-    searchChannels(datasourceUrl, dataSourceRids, channelResolution.resolved, { exactMatch: true })
+    searchChannels(datasource, dataSourceRids, channelResolution.resolved, { exactMatch: true })
       .then((channels) => {
         if (cancelled) {
           return;
@@ -144,7 +144,7 @@ export function useChannelOptions({
     // the RIDs change, so it is read here but not tracked. typeKey follows ridsKey and the
     // resolved channel.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [channelResolution.resolved, channelResolution.isResolved, channelResolution.hasTemplate, ridsKey, datasourceUrl]);
+  }, [channelResolution.resolved, channelResolution.isResolved, channelResolution.hasTemplate, ridsKey, datasource]);
 
   const channelDataType = inferredType?.key === typeKey ? inferredType.dataType : query.channelDataType;
 

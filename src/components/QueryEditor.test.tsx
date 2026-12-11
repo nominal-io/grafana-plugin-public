@@ -103,13 +103,19 @@ jest.mock('./NominalSignIn', () => ({
 
 const signedOutState = { signedIn: undefined, signIns: 0 };
 const oauthStub = { subscribeOAuthState: () => () => {}, getOAuthState: () => signedOutState };
+// Resource calls land on `post` under their URL, so tests can match on the route.
+const resourceStub = {
+  uid: 'test',
+  resource: (route: string, body: unknown, requestId?: string) =>
+    post(`${DATASOURCE_URL}/${route}`, body, { requestId }),
+};
 
 // A data source whose sign-in state is shared by every editor rendered with it.
 function makeOAuthDatasource() {
   let state = { signedIn: false as boolean | undefined, signIns: 0 };
   const listeners = new Set<() => void>();
   return {
-    url: DATASOURCE_URL,
+    ...resourceStub,
     usesOAuth: true,
     subscribeOAuthState: (listener: () => void) => {
       listeners.add(listener);
@@ -125,7 +131,6 @@ function makeOAuthDatasource() {
 
 jest.mock('@grafana/runtime', () => ({
   DataSourceWithBackend: class {},
-  getBackendSrv: jest.fn(() => ({ post })),
   getAppEvents: jest.fn(() => ({ publish })),
   locationService: { partial: (...args: unknown[]) => partial(...args) },
   getTemplateSrv: jest.fn(() => ({
@@ -187,7 +192,7 @@ async function settleEffects(): Promise<void> {
   });
 }
 
-const mockDatasource = { url: DATASOURCE_URL, ...oauthStub } as unknown as DataSource;
+const mockDatasource = { ...resourceStub, ...oauthStub } as unknown as DataSource;
 
 let current: NominalQuery;
 let replaceQuery: (query: NominalQuery) => void;
@@ -825,7 +830,7 @@ describe('channel data type inference effect', () => {
           dataSourceRids: [LOG_DS_RID],
           searchText: 'long.temperature.channel',
         }),
-        expect.objectContaining({ requestId: expect.stringMatching(/^nominal-channel-options-\d+$/) })
+        { requestId: expect.stringMatching(/^nominal-channel-options-\d+$/) }
       );
     });
   });

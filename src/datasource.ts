@@ -51,8 +51,6 @@ import {
   fetchRunsByRid,
   fetchTags,
   formatRunLabel,
-  noCacheHeaders,
-  post,
   searchDatasets,
   searchRuns,
   tagSearchRange,
@@ -431,7 +429,6 @@ export class DataSource
   extends DataSourceWithBackend<NominalQuery, NominalDataSourceOptions>
   implements DataSourceWithToggleableQueryFiltersSupport<NominalQuery>
 {
-  url: string;
   usesOAuth: boolean;
 
   // Filtering for a row that is already there removes it, so a second click undoes the first, and filtering for a
@@ -456,8 +453,6 @@ export class DataSource
   constructor(instanceSettings: DataSourceInstanceSettings<NominalDataSourceOptions>) {
     super(instanceSettings);
 
-    // For backend datasources using CallResource, we use the resource endpoint
-    this.url = `/api/datasources/uid/${instanceSettings.uid}/resources`;
     this.variables = new NominalVariableSupport(this);
     this.annotations = {
       QueryEditor: AnnotationEditor,
@@ -496,11 +491,27 @@ export class DataSource
     this.oauthListeners.forEach((listener) => listener());
   }
 
+  /**
+   * Posts to one of the backend's resource routes. Grafana's own error toast is off, so each caller decides what a
+   * failure shows. With Nominal sign-in, a 401 rechecks the sign-in, which brings up the sign-in prompt when the
+   * backend no longer holds one.
+   */
+  resource<T = any>(route: string, body?: unknown, requestId?: string): Promise<T> {
+    // Grafana Enterprise and Cloud can cache resource responses per data source, shared by every user. With Nominal
+    // sign-in, responses depend on who is signed in, so those calls skip Grafana's cache.
+    const headers = this.usesOAuth ? { 'X-Cache-Skip': 'true' } : undefined;
+    const options = { requestId, showErrorAlert: false, headers };
+    return this.postResource<T>(route, body, options).catch((error) => {
+      if (this.usesOAuth && error?.status === 401 && route !== resourceRoutes.oauthStatus) {
+        this.refreshOAuthStatus();
+      }
+      throw error;
+    });
+  }
+
   // Concurrent callers (one per query in a panel) share one request.
   refreshOAuthStatus(): Promise<boolean> {
-    this.oauthStatusRequest ??= this.postResource<{ signedIn: boolean }>(resourceRoutes.oauthStatus, undefined, {
-      headers: noCacheHeaders,
-    })
+    this.oauthStatusRequest ??= this.resource<{ signedIn: boolean }>(resourceRoutes.oauthStatus)
       .then(
         (response) => response.signedIn,
         () => false
@@ -516,14 +527,12 @@ export class DataSource
   }
 
   async startOAuthSignIn(): Promise<string> {
-    const response = await this.postResource<{ authorizeUrl: string }>(resourceRoutes.oauthStart, undefined, {
-      headers: noCacheHeaders,
-    });
+    const response = await this.resource<{ authorizeUrl: string }>(resourceRoutes.oauthStart);
     return response.authorizeUrl;
   }
 
   async signOutOAuth(): Promise<void> {
-    await this.postResource(resourceRoutes.oauthLogout, undefined, { headers: noCacheHeaders });
+    await this.resource(resourceRoutes.oauthLogout);
     this.setOAuthSignedIn(false);
   }
 
@@ -551,7 +560,8 @@ export class DataSource
     // The nonce makes each link unique, so no cache keyed on the URL can serve one user's redirect to another.
     // The backend ignores it.
     const params = new URLSearchParams({ returnTo, n: Math.random().toString(36).slice(2) });
-    const link = `${config.appSubUrl}${this.url}/${resourceRoutes.oauthLogin}?${params}`;
+    // A browser navigation, not a fetch, so it names the resource URL itself.
+    const link = `${config.appSubUrl}/api/datasources/uid/${this.uid}/resources/${resourceRoutes.oauthLogin}?${params}`;
     if (shouldRedirectToLogin(request)) {
       this.navigate(link);
     }
@@ -735,7 +745,7 @@ export class DataSource
     if (!sources.size) {
       return { data: [] };
     }
-    const { values, totalSources, failedSources, error } = await fetchTags(this.url, {
+    const { values, totalSources, failedSources, error } = await fetchTags(this, {
       sources: [...sources.values()],
       tagFilters: adhocRows(options?.filters),
       ...tagSearchRange(options?.timeRange),
@@ -955,7 +965,7 @@ export class DataSource
     const route = entity === 'asset' ? resourceRoutes.assets : resourceRoutes.channelVariables;
     let response: unknown;
     try {
-      response = await post(this.url, route, body, requestId);
+      response = await this.resource(route, body, requestId);
     } catch (error) {
       throw variableQueryError(error, `${entity}s`);
     }
@@ -963,7 +973,7 @@ export class DataSource
   }
 
   private async fetchDatasetVariables(searchText: string, requestId?: string): Promise<MetricFindValue[]> {
-    const result = await searchDatasets(this.url, searchText, 500, requestId).catch((error) => {
+    const result = await searchDatasets(this, searchText, 500, requestId).catch((error) => {
       throw variableQueryError(error, 'datasets');
     });
     // A list cut short by a failed page can drop the saved value, so fail and let Grafana keep it.
@@ -985,7 +995,7 @@ export class DataSource
     scopedVars: ScopedVars,
     requestId?: string
   ): Promise<MetricFindValue[]> {
-    const runs = await searchRuns(this.url, { assetRids, searchText }, requestId).catch((error) => {
+    const runs = await searchRuns(this, { assetRids, searchText }, requestId).catch((error) => {
       throw variableQueryError(error, 'runs');
     });
     // Variable requests carry no time zone, but on a Scenes dashboard the __timezone macro resolves to it.
@@ -1002,7 +1012,7 @@ export class DataSource
   }
 
   private async fetchRunBoundVariable(runRids: string[], bound: 'start' | 'end'): Promise<MetricFindValue[]> {
-    const runs = await fetchRunsByRid(this.url, runRids).catch((error) => {
+    const runs = await fetchRunsByRid(this, runRids).catch((error) => {
       throw variableQueryError(error, 'runs');
     });
     if (runs.length === 0) {
@@ -1023,7 +1033,7 @@ export class DataSource
 
     let response: unknown;
     try {
-      response = await post(this.url, resourceRoutes.datascopes, { assetRid: assetRid });
+      response = await this.resource(resourceRoutes.datascopes, { assetRid: assetRid });
     } catch (error) {
       throw variableQueryError(error, 'data scopes');
     }
@@ -1083,7 +1093,7 @@ export class DataSource
       return [];
     }
     const search = { sources: [ids], tagFilters: [], ...tagSearchRange(range), key };
-    const { values } = await fetchTags(this.url, search, requestId).catch((error) => {
+    const { values } = await fetchTags(this, search, requestId).catch((error) => {
       throw variableQueryError(error, `tag ${wantValues ? 'values' : 'keys'}`);
     });
     return values.map((value) => ({ text: value, value }));

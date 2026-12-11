@@ -286,7 +286,7 @@ Signing in:
 
 - Each user signs in with **Sign in to Nominal** in the query editor. Queries that failed while signed out, including the asset, data scope and channel selectors, reload after sign-in.
 - Users must be signed in to Grafana; anonymous viewers can't sign in to Nominal. A sign-in belongs to the Grafana org, login and user, so changing a login, or deleting a user and creating another with the same login, signs that user out of Nominal.
-- Sign-ins are held in the plugin's memory. Restarting Grafana or saving the data source settings signs every user out.
+- Sign-ins are held in the plugin's memory. Restarting Grafana or saving the data source settings signs every user out, and a user is signed out when Nominal stops accepting their sign-in. An open query editor shows **Sign in to Nominal** again on its next lookup.
 - An API key saved before switching to OAuth is never sent.
 - Alert rules can't use a data source with Nominal sign-in. Use an API key data source for alerting.
 - Grafana Enterprise and Grafana Cloud can cache query results, shared between users. Queries on a data source with Nominal sign-in, and every lookup the query editor and variables make through the plugin, ask Grafana to skip that cache. Panels that use server-side expressions can't send that request, so keep query caching off for data sources with Nominal sign-in.

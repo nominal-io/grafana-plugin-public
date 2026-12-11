@@ -10,7 +10,7 @@ Bring Nominal time-series data into Grafana dashboards and Explore, with templat
 
 ## Install and configure
 
-The Base URL, API key, and Workspace RID can all be copied from **Settings > API keys** in the Nominal app (e.g. https://app.gov.nominal.io/settings/org/api-keys).
+In Nominal, open **Settings > API keys** to copy the Base URL, API key, and Workspace RID.
 
 1. In Grafana, go to **Connections** > **Data sources**.
 2. Add the **Nominal** data source.

@@ -11,6 +11,7 @@ import { useChannelOptions } from './useChannelOptions';
 import { useAggregationRun } from './useAggregationRun';
 import { useTagFilters } from './useTagFilters';
 import { resolveQueryTemplateValues, resolveTemplateValue } from './templateResolution';
+import type { ResourceClient } from '../../utils/api';
 
 export { AGGREGATION_RUN_DELAY_MS } from './useAggregationRun';
 
@@ -18,7 +19,7 @@ interface UseNominalQueryBuilderArgs {
   query: NominalQuery;
   onChange: (query: NominalQuery) => void;
   onRunQuery: () => void;
-  datasourceUrl: string;
+  datasource: ResourceClient;
   mode: SourceMode;
   timeZone?: string;
   scopedVars?: ScopedVars;
@@ -30,7 +31,7 @@ export function useNominalQueryBuilder({
   query,
   onChange,
   onRunQuery,
-  datasourceUrl,
+  datasource,
   mode,
   timeZone,
   scopedVars,
@@ -58,7 +59,7 @@ export function useNominalQueryBuilder({
   const run = useRunSelection({
     query,
     onChange,
-    datasourceUrl,
+    datasource,
     runRidResolution: queryResolution.runRid,
     runOnAll: isAllSelected(query.runRid ?? '', scopedVars),
     assetRidResolution: queryResolution.assetRid,
@@ -70,7 +71,7 @@ export function useNominalQueryBuilder({
   const asset = useAssetSelection({
     query,
     onChange,
-    datasourceUrl,
+    datasource,
     assetRidResolution: queryResolution.assetRid,
     dataScopeResolution: queryResolution.dataScopeName,
     resolveTemplateText,
@@ -86,7 +87,7 @@ export function useNominalQueryBuilder({
   const dataset = useDatasetSelection({
     query,
     onChange,
-    datasourceUrl,
+    datasource,
     datasetRidResolution: queryResolution.datasetRid,
     markInteracted,
     active: mode === 'dataset',
@@ -106,7 +107,7 @@ export function useNominalQueryBuilder({
     onChange,
     dataSourceRids: source.dataSourceRids,
     channelResolution: queryResolution.channel,
-    datasourceUrl,
+    datasource,
     hasUserInteracted,
     markInteracted,
   });
@@ -121,7 +122,7 @@ export function useNominalQueryBuilder({
   const tagFilters = useTagFilters({
     query,
     onChange,
-    datasourceUrl,
+    datasource,
     range,
     scopedVars,
     series,

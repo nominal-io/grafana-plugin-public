@@ -6,10 +6,11 @@ import { NominalQuery } from '../types';
 import { AnnotationEditor } from './AnnotationEditor';
 
 const post = jest.fn();
+const publish = jest.fn();
 const comboboxProps: Record<string, any> = {};
 
 jest.mock('@grafana/runtime', () => ({
-  getBackendSrv: jest.fn(() => ({ post })),
+  getAppEvents: jest.fn(() => ({ publish })),
   getTemplateSrv: jest.fn(() => ({ getVariables: () => [{ name: 'asset' }] })),
 }));
 
@@ -31,7 +32,7 @@ jest.mock('@grafana/ui', () => {
   };
 });
 
-const datasource = { url: '/ds' } as DataSource;
+const datasource = { uid: 'ds', resource: post } as unknown as DataSource;
 const asset = () => comboboxProps['Search assets or choose a variable'];
 const types = () => comboboxProps['All types'];
 const labels = () => comboboxProps['All labels'];
@@ -51,7 +52,10 @@ function renderEditor(query: NominalQuery) {
   return { onChange, onRunQuery };
 }
 
-beforeEach(() => post.mockReset());
+beforeEach(() => {
+  post.mockReset();
+  publish.mockReset();
+});
 
 describe('AnnotationEditor', () => {
   it('lists Events first and selects it for an empty query', () => {
@@ -94,11 +98,31 @@ describe('AnnotationEditor', () => {
     expect((await asset().options('zzz')).map((o: { value: string }) => o.value)).toEqual(['ri.a.1', 'ri.a.2']);
   });
 
-  it('still offers dashboard variables when the asset search fails', async () => {
+  it('still offers dashboard variables when the asset search fails, and says it failed', async () => {
     renderEditor({ refId: 'Anno' });
     post.mockRejectedValue(new Error('boom'));
 
     expect(await asset().options('')).toEqual([{ value: '$asset', description: 'Dashboard variable' }]);
+    expect(publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: ['Unable to load Nominal assets', 'Check the data source configuration and try again.'],
+      })
+    );
+  });
+
+  it('reports only the latest failed asset search', async () => {
+    renderEditor({ refId: 'Anno' });
+    let rejectFirst!: (reason: unknown) => void;
+    post
+      .mockReturnValueOnce(new Promise((_, reject) => (rejectFirst = reject)))
+      .mockRejectedValueOnce(new Error('boom'));
+
+    const first = asset().options('pu');
+    await asset().options('pum');
+    rejectFirst(new Error('boom'));
+    await first;
+
+    expect(publish).toHaveBeenCalledTimes(1);
   });
 
   it('shows the looked-up title for a saved RID', async () => {
@@ -107,7 +131,7 @@ describe('AnnotationEditor', () => {
     renderEditor({ refId: 'Anno', queryType: 'events', assetRid: rid });
 
     await waitFor(() => expect(asset().value).toEqual({ value: rid, label: 'Pump' }));
-    expect(post).toHaveBeenCalledWith('/ds/assets-by-rid', [rid], { headers: { 'X-Cache-Skip': 'true' } });
+    expect(post).toHaveBeenCalledWith('assets-by-rid', [rid]);
   });
 
   it('does not look up a variable value', () => {
@@ -131,7 +155,7 @@ describe('AnnotationEditor', () => {
 
     const options = await labels().options('va');
 
-    expect(post).toHaveBeenCalledWith('/ds/event-labels', { q: 'va' }, { headers: { 'X-Cache-Skip': 'true' } });
+    expect(post).toHaveBeenCalledWith('event-labels', { q: 'va' });
     expect(options).toEqual([{ value: 'valve' }, { value: 'pump' }]);
   });
 

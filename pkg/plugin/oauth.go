@@ -202,6 +202,14 @@ func (d *Datasource) applyOAuthCredential(ctx context.Context, config *models.Pl
 	return nil
 }
 
+// dropRejectedSession ends the user's Nominal sign-in after a 401, which means Nominal no longer accepts their
+// access token. oauth/status then reports them signed out, and the query editor offers sign-in again.
+func (d *Datasource) dropRejectedSession(ctx context.Context, status int) {
+	if user := oauthUser(ctx); status == http.StatusUnauthorized && user != "" {
+		d.oauthSessions.deleteSession(user)
+	}
+}
+
 func (d *Datasource) getAccessToken(ctx context.Context, config *models.PluginSettings) (string, error) {
 	user := oauthUser(ctx)
 	if user == "" {
@@ -492,7 +500,7 @@ func (h *NominalResourceHandler) handleOAuthCallback(ctx context.Context, req *b
 		if pending.returnTo == "" {
 			message += " Close this window and try again."
 		}
-		return callbackErrorResponse(sender, http.StatusBadGateway, message, pending.returnTo)
+		return callbackErrorResponse(withErrorSource(sender, backend.ErrorSourceDownstream), http.StatusBadGateway, message, pending.returnTo)
 	}
 	session := &oauthSession{}
 	session.updateAccessToken(tokens)
