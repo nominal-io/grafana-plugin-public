@@ -340,17 +340,20 @@ function BuilderQueryEditor({
                 <div className={styles.ownLine}>
                   <Stack gap={0.5} direction="column">
                     <ArrayIndex query={query} onChange={onChangeIfChanged} sample={sample} />
-                    <ArrayLength sample={sample} index={query.arrayIndex} />
+                    <ArrayLength sample={sample} index={query.arrayIndex} all={query.arrayAllElements} />
                   </Stack>
                 </div>
               )}
 
               {query?.channel && (
                 <InlineField label="Aggregation(s)" tooltip={aggregation.aggregationState.tooltip}>
-                  {aggregation.aggregationState.kind === 'string' ? (
-                    <Input value={aggregation.aggregationState.value[0]} disabled readOnly width={10} />
-                  ) : aggregation.aggregationState.kind === 'log' ? (
-                    <Input value={aggregation.aggregationState.value[0]} disabled readOnly width={12} />
+                  {aggregation.aggregationState.kind !== 'numeric' ? (
+                    <Input
+                      value={aggregation.aggregationState.value[0]}
+                      disabled
+                      readOnly
+                      width={aggregation.aggregationState.kind === 'log' ? 12 : 10}
+                    />
                   ) : (
                     <MultiCombobox
                       options={aggregationOptions}
@@ -385,7 +388,12 @@ function BuilderQueryEditor({
           )}
 
           {source.complete && query?.channel && (
-            <TagSection filters={query.tagFilters ?? []} splitKeys={query.splitByTags ?? []} model={tagFilters} />
+            <TagSection
+              filters={query.tagFilters ?? []}
+              splitKeys={query.splitByTags ?? []}
+              model={tagFilters}
+              canSplit={!(isArray && query.arrayAllElements)}
+            />
           )}
           {source.complete && query?.channel && tagFilters.isLog && (
             <LogSearch query={query} onChange={onChangeIfChanged} />
@@ -440,6 +448,7 @@ const FIELD_API = {
   structFieldPath: QUERY_TYPE_COMPUTE,
   structFieldType: QUERY_TYPE_COMPUTE,
   arrayIndex: QUERY_TYPE_COMPUTE,
+  arrayAllElements: QUERY_TYPE_COMPUTE,
   aggregations: QUERY_TYPE_COMPUTE,
   tagFilters: QUERY_TYPE_COMPUTE,
   splitByTags: QUERY_TYPE_COMPUTE,

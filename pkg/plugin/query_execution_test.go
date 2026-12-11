@@ -44,9 +44,17 @@ func TestPartitionPreparedQueriesKeepsQueryModelPairs(t *testing.T) {
 			Model: NominalQueryModel{Channel: "state", ChannelDataType: "string"},
 			Kind:  preparedQueryBatchable,
 		},
+		{
+			Query: backend.DataQuery{RefID: "joints"},
+			Model: NominalQueryModel{Channel: "joints", ChannelDataType: ChannelDataTypeDoubleArray, ArrayAllElements: true},
+			Kind:  preparedQueryBatchable,
+		},
 	}
 
-	logBatch, otherBatch := partitionPreparedQueries(prepared)
+	logBatch, wholeArrays, otherBatch := partitionPreparedQueries(prepared)
+	if len(wholeArrays) != 1 || wholeArrays[0].Query.RefID != "joints" {
+		t.Fatalf("whole arrays = %+v, want the joints query alone", wholeArrays)
+	}
 
 	if len(logBatch.queries) != 1 || len(logBatch.models) != 1 {
 		t.Fatalf("expected one log query/model pair, got %d queries and %d models", len(logBatch.queries), len(logBatch.models))
