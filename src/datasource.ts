@@ -54,6 +54,7 @@ import {
   searchDatasets,
   searchRuns,
   tagSearchRange,
+  type ResourceClient,
   type TagSource,
 } from './utils/api';
 import { ridType, ridValueCount } from './utils/rid';
@@ -309,6 +310,31 @@ interface OAuthState {
   signIns: number;
 }
 
+// Read-only lookups the editors repeat as pickers open and panels change. Other routes, including the tag lists the
+// tag pickers already hold, always reach the backend.
+const cachedRoutes = new Set([
+  resourceRoutes.searchAssets,
+  resourceRoutes.assetsByRid,
+  resourceRoutes.channels,
+  resourceRoutes.datasets,
+  resourceRoutes.datasetsByRid,
+  resourceRoutes.runs,
+  resourceRoutes.eventLabels,
+]);
+const resourceCacheMs = 60_000;
+
+// A dataset search that stopped early asks the user to try again, and a lookup by RID or exact name that found
+// nothing may be for something just created, so neither is kept.
+function keepsResponse(route: string, body: any, response: any): boolean {
+  if (response?.partial) {
+    return false;
+  }
+  if (route === resourceRoutes.assetsByRid || route === resourceRoutes.datasetsByRid) {
+    return Object.keys(response ?? {}).length > 0;
+  }
+  return !(route === resourceRoutes.channels && body?.exactMatch && !response?.channels?.length);
+}
+
 // Grafana marks a request it cancelled for a newer one; Scenes drops those quietly but reports other errors.
 const isCancelled = (error: unknown) => (error as { cancelled?: boolean } | undefined)?.cancelled === true;
 
@@ -488,15 +514,55 @@ export class DataSource
     }
     const signIns = this.oauthState.signedIn === false && signedIn ? this.oauthState.signIns + 1 : this.oauthState.signIns;
     this.oauthState = { signedIn, signIns };
+    this.resourceCache.clear();
     this.oauthListeners.forEach((listener) => listener());
   }
+
+  // Responses of cached routes by route and body. One instance serves one browser, so with Nominal sign-in it holds
+  // one user's lookups, and a sign-in change clears it.
+  private resourceCache = new Map<
+    string,
+    { at: number; requestId?: string; settled: boolean; response: Promise<any> }
+  >();
 
   /**
    * Posts to one of the backend's resource routes. Grafana's own error toast is off, so each caller decides what a
    * failure shows. With Nominal sign-in, a 401 rechecks the sign-in, which brings up the sign-in prompt when the
-   * backend no longer holds one.
+   * backend no longer holds one. A lookup the editors repeat is answered from the last 60 seconds of responses, and
+   * identical lookups in flight share one request.
    */
   resource<T = any>(route: string, body?: unknown, requestId?: string): Promise<T> {
+    if (!cachedRoutes.has(route)) {
+      return this.sendResource<T>(route, body, requestId);
+    }
+    const now = Date.now();
+    this.resourceCache.forEach((entry, key) => now - entry.at >= resourceCacheMs && this.resourceCache.delete(key));
+    const key = JSON.stringify([route, body]);
+    const cached = this.resourceCache.get(key);
+    // Grafana cancels a request when the next one with its request id starts, so a request in flight is shared only
+    // when neither side has one.
+    if (cached && (cached.settled || (!requestId && !cached.requestId))) {
+      return cached.response;
+    }
+    const entry = { at: now, requestId, settled: false, response: this.sendResource<T>(route, body, requestId) };
+    this.resourceCache.set(key, entry);
+    const forget = () => this.resourceCache.get(key) === entry && this.resourceCache.delete(key);
+    entry.response.then((response) => {
+      entry.settled = true;
+      if (!keepsResponse(route, body, response)) {
+        forget();
+      }
+    }, forget);
+    return entry.response;
+  }
+
+  // Variable queries always reach the backend, so refreshing a variable lists what Nominal holds now.
+  private uncached: ResourceClient = {
+    uid: this.uid,
+    resource: (route, body, requestId) => this.sendResource(route, body, requestId),
+  };
+
+  private sendResource<T>(route: string, body: unknown, requestId?: string): Promise<T> {
     // Grafana Enterprise and Cloud can cache resource responses per data source, shared by every user. With Nominal
     // sign-in, responses depend on who is signed in, so those calls skip Grafana's cache.
     const headers = this.usesOAuth ? { 'X-Cache-Skip': 'true' } : undefined;
@@ -973,7 +1039,7 @@ export class DataSource
   }
 
   private async fetchDatasetVariables(searchText: string, requestId?: string): Promise<MetricFindValue[]> {
-    const result = await searchDatasets(this, searchText, 500, requestId).catch((error) => {
+    const result = await searchDatasets(this.uncached, searchText, 500, requestId).catch((error) => {
       throw variableQueryError(error, 'datasets');
     });
     // A list cut short by a failed page can drop the saved value, so fail and let Grafana keep it.
@@ -995,7 +1061,7 @@ export class DataSource
     scopedVars: ScopedVars,
     requestId?: string
   ): Promise<MetricFindValue[]> {
-    const runs = await searchRuns(this, { assetRids, searchText }, requestId).catch((error) => {
+    const runs = await searchRuns(this.uncached, { assetRids, searchText }, requestId).catch((error) => {
       throw variableQueryError(error, 'runs');
     });
     // Variable requests carry no time zone, but on a Scenes dashboard the __timezone macro resolves to it.
