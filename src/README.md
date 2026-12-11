@@ -61,7 +61,7 @@ Filters and a split work together: the filters pick the series and the split sep
 
 ## SQL queries
 
-SQL queries run Nominal SQL in the data source's workspace. They need an `https` Base URL, and telemetry tables such as `points_double` must filter on `dataset_rid`:
+SQL queries run Nominal SQL in the data source's workspace. They need an `https` Base URL, or an `http` one when Nominal runs on the same machine as Grafana, such as Nominal Desktop. Telemetry tables such as `points_double` must filter on `dataset_rid`:
 
 ```sql
 SELECT $__timeGroup(ts) AS "time", channel, AVG(value) AS "value"
@@ -235,6 +235,7 @@ Clicking a `vehicle` cell then offers "filter for value" and "filter out value",
 ## Troubleshooting
 
 - If **Save & test** fails, confirm that the Base URL includes the `/api` path and that the API key is valid.
+- If **Save & test** or a SQL query reports a connection error that mentions an HTTP/1.1 header, the local `http` Base URL goes through a proxy that only speaks HTTP/1.1. SQL, datasets and runs use gRPC, which needs HTTP/2 all the way from Grafana to Nominal. Point the Base URL straight at Nominal, or use a proxy that forwards HTTP/2.
 - If asset, dataset, or channel search fails, confirm that the data source can reach Nominal and that the API key has access to the requested data.
 - If an expected asset or dataset is missing from search, check the **Workspace RID**: only assets and datasets in that workspace are listed, in the query editor and in `datasets` variables. Ones from other workspaces that the API key (or the signed-in Nominal user) can access still resolve when you paste their RID.
 
