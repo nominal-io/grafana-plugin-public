@@ -26,6 +26,10 @@ func dialNominalGRPC(baseURL, userAgent string) (*grpc.ClientConn, error) {
 		return nil, err
 	}
 	return grpc.NewClient(target,
+		// creds is plaintext only for an http base URL on a loopback host (see grpcTarget), so the
+		// traffic stays on this machine. The HTTP client already sends the same API key to that URL
+		// over plain http, and every other http base URL is refused.
+		// nosemgrep: go.grpc.tls.grpc-client-new-insecure-connection.grpc-client-new-insecure-connection
 		grpc.WithTransportCredentials(creds),
 		grpc.WithUserAgent(userAgent),
 		grpc.WithInitialWindowSize(grpcWindowSize),
