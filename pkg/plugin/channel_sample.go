@@ -130,6 +130,22 @@ func (d *Datasource) computeLatestValue(ctx context.Context, config *models.Plug
 	return readChannelSample(outcomes[0].GetOutcome().GetSuccess())
 }
 
+// arrayLengthTTL is how long the latest length of an array channel is kept for whole-array queries.
+const arrayLengthTTL = 5 * time.Minute
+
+// latestArrayLength returns the length of the latest value of qm's array channel in timeRange, or
+// nil when the range holds none. It is cached per channel, source and filters, and per user in
+// sign-in mode, without regard to the range.
+func (d *Datasource) latestArrayLength(ctx context.Context, config *models.PluginSettings, qm NominalQueryModel, timeRange backend.TimeRange) (*int, error) {
+	// The fields are strings and filter rows, which always marshal.
+	scope, _ := json.Marshal([]any{qm.ChannelDataType, qm.Channel, qm.DatasetRid, qm.AssetRid, qm.RunRid, qm.DataScopeName, qm.computeTagFilters()})
+	key := oauthCacheKey(ctx, config.UsesOAuth(), config.Secrets.AuthToken, string(scope))
+	return d.arrayLengths.get(ctx, key, func(loadCtx context.Context) (*int, error) {
+		sample, err := d.computeLatestValue(loadCtx, config, qm, qm.ChannelDataType, timeRange)
+		return sample.Length, err
+	})
+}
+
 // sampleSpec selects the latest value of the channel across every series the source and filters keep.
 // Without the tag selection the value comes from one group's series, which need not hold the latest point.
 func sampleSpec(qm NominalQueryModel, dataType string) *computev1.ComputationSpec {

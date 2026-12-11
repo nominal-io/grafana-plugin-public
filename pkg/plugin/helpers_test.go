@@ -328,6 +328,7 @@ func newTestDatasource(baseURL string, authSvc authapi.AuthenticationServiceV2Cl
 func withCatalog(ds *Datasource) *Datasource {
 	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService, ds.channelMetadata)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
+	ds.arrayLengths = newTTLCache[*int](arrayLengthTTL)
 	return ds
 }
 

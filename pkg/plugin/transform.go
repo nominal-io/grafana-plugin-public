@@ -57,7 +57,11 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 					"entries", result.LogLines.Len())
 				response.Frames = append(response.Frames, frame)
 			} else {
-				response.Frames = framesFor(result, qm, e.splitGroupLimit(qm), e.nulls)
+				if result.Array != nil {
+					response.Frames = arrayFrames(*result.Array, result.IsEnum, qm, e.nulls)
+				} else {
+					response.Frames = framesFor(result, qm, e.splitGroupLimit(qm), e.nulls)
+				}
 				log.DefaultLogger.Debug("Successfully processed query", "frames", len(response.Frames))
 				// The fieldless frame carries the warning, since Grafana shows notices only from frames.
 				if _, ok := noMatchNotice(qm); ok && len(response.Frames) == 0 {
@@ -68,7 +72,7 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 					response = warningResponse(qm, fmt.Sprintf(
 						"No %s values at `%s` in channel `%s` in this time range. If the channel has data here, check the field path and its type.",
 						qm.valueType(), qm.StructFieldPath, qm.Channel))
-				} else if qm.isArray() && len(response.Frames) == 0 {
+				} else if qm.isArray() && !qm.wholeArray() && len(response.Frames) == 0 {
 					// Points whose array has no element at the index are left out.
 					index, _ := qm.arrayIndex()
 					response = warningResponse(qm, fmt.Sprintf(
@@ -338,7 +342,7 @@ func noMatchNotice(qm NominalQueryModel) (data.Notice, bool) {
 		text += fmt.Sprintf(" at `%s`", qm.StructFieldPath)
 		check = append(check, "the field path")
 	}
-	if qm.isArray() {
+	if qm.isArray() && !qm.wholeArray() {
 		index, _ := qm.arrayIndex()
 		text += fmt.Sprintf(" at index %d", index)
 		check = append(check, "the index")
@@ -410,6 +414,9 @@ type TransformResult struct {
 	// GroupCount is the number of groups in the response. It exceeds len(Groups) when the groups
 	// past the split limit were left out.
 	GroupCount int
+
+	// Array is set for a whole-array query, which reads every element. IsEnum says whether they are strings.
+	Array *arrayColumns
 
 	// Log path
 	IsLog    bool
@@ -584,7 +591,18 @@ func (e *NominalQueryExecution) transformNominalResponseFromClient(response comp
 		unsupportedComputeResponse[computeapi.CurveFitResult]("curveFit"),
 		unsupportedComputeResponse[computeapi.CurveFitResultV2]("curveFitV2"),
 		grouped,
-		unsupportedComputeResponse[computeapi.ArrowArrayPlot]("array"),
+		func(plot computeapi.ArrowArrayPlot) error {
+			decode := func(binary []byte, isEnum bool) error {
+				columns, err := decodeArrayColumns(binary, isEnum)
+				result.Array, result.IsEnum = &columns, isEnum
+				return err
+			}
+			return plot.AcceptFuncs(
+				func(p computeapi.BucketedNumericArrayPlot) error { return decode(p.ArrowBinary, false) },
+				func(p computeapi.BucketedEnumArrayPlot) error { return decode(p.ArrowBinary, true) },
+				unsupportedComputeResponseError,
+			)
+		},
 		unsupportedComputeResponse[computeapi.ArrowPlot]("bucketedStruct"),
 		unsupportedComputeResponse[computeapi.ArrowPlot]("arrowStruct"),
 		unsupportedComputeResponse[computeapi.ArrowPlot]("fullResolution"),
