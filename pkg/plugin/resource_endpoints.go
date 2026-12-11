@@ -107,7 +107,7 @@ func (h *NominalResourceHandler) handleChannelsSearch(ctx context.Context, req *
 			Name:        string(channel.Name),
 			DataSource:  channel.DataSource.String(),
 			Description: getChannelMetadataDescription(channel),
-			DataType:    getChannelDataType(channel),
+			DataType:    getChannelDataType(channel.DataType),
 		})
 	}
 

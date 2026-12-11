@@ -3,7 +3,6 @@ package plugin
 import (
 	"context"
 	"fmt"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,13 +12,9 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
-	"github.com/nominal-io/nominal-api-go/api/rids"
-	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
-	runapi "github.com/nominal-io/nominal-api-go/scout/run/api"
 	runv1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/run/v1"
-	"github.com/palantir/pkg/rid"
 )
 
 func TestPrepareQueryAppliesTemplateVariablesAndDefaultsAggregations(t *testing.T) {
@@ -39,7 +34,7 @@ func TestPrepareQueryAppliesTemplateVariablesAndDefaultsAggregations(t *testing.
 		}),
 	}
 
-	prepared, prepErr := newTestQueryExecution(ds, config).prepareQuery(context.Background(), query)
+	prepared, prepErr := prepareOne(newTestQueryExecution(ds, config), query)
 	if prepErr != nil {
 		t.Fatalf("unexpected preparation error: %v", prepErr.Error)
 	}
@@ -72,7 +67,7 @@ func TestPrepareQueryIgnoresSavedBuckets(t *testing.T) {
 		JSON:          []byte(`{"assetRid":"ri.scout.main.asset.1","channel":"temperature","dataScopeName":"default","channelDataType":"numeric","buckets":1000}`),
 		MaxDataPoints: 2500,
 	}
-	prepared, prepErr := newTestQueryExecution(withCatalog(&Datasource{}), config).prepareQuery(context.Background(), query)
+	prepared, prepErr := prepareOne(newTestQueryExecution(withCatalog(&Datasource{}), config), query)
 	if prepErr != nil {
 		t.Fatalf("unexpected preparation error: %v", prepErr.Error)
 	}
@@ -196,7 +191,7 @@ func TestPrepareQueryAggregationRules(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			query := backend.DataQuery{RefID: "A", JSON: mustMarshal(tt.model)}
-			prepared, prepErr := newTestQueryExecution(ds, config).prepareQuery(context.Background(), query)
+			prepared, prepErr := prepareOne(newTestQueryExecution(ds, config), query)
 
 			if tt.wantErr != "" {
 				if prepErr == nil {
@@ -259,20 +254,9 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 			}, nil)
 			defer server.Close()
 
-			seriesType := api.New_SeriesDataType(tt.seriesType)
-			mockDS := &mockDatasourceService{
-				searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-					Results: []datasourceapi.ChannelMetadata{
-						{
-							Name:       api.Channel(tt.channel),
-							DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds1")),
-							DataType:   &seriesType,
-						},
-					},
-				},
-			}
+			metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{dataSourceRid + "/" + tt.channel: tt.seriesType}}
 			ds := withCatalog(&Datasource{
-				datasourceService:  mockDS,
+				channelMetadata:    metadata,
 				resourceHTTPClient: server.Client(),
 			})
 			config := &models.PluginSettings{
@@ -294,7 +278,7 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 				}),
 			}
 
-			prepared, prepErr := newTestQueryExecution(ds, config).prepareQuery(context.Background(), query)
+			prepared, prepErr := prepareOne(newTestQueryExecution(ds, config), query)
 			if tt.wantErr != "" {
 				if prepErr == nil || !strings.Contains(prepErr.Error.Error(), tt.wantErr) {
 					t.Fatalf("response = %v, want error containing %q", prepErr, tt.wantErr)
@@ -307,157 +291,8 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 			if prepared.Model.ChannelDataType != tt.want {
 				t.Fatalf("ChannelDataType = %q, want %s", prepared.Model.ChannelDataType, tt.want)
 			}
-			if got := mockDS.searchChannelsCallCount(); got != 1 {
+			if got := len(metadata.calls()); got != 1 {
 				t.Fatalf("expected one channel lookup, got %d", got)
-			}
-		})
-	}
-}
-
-func TestApplyChannelMetadataPreservesOmittedFields(t *testing.T) {
-	qm := NominalQueryModel{
-		ChannelDataType: "numeric",
-		ChannelUnit:     "Cel",
-	}
-
-	applyChannelMetadata(&qm, channelMetadataCacheEntry{unit: "psia"})
-	if qm.ChannelDataType != "numeric" {
-		t.Errorf("ChannelDataType = %q, want existing numeric type preserved", qm.ChannelDataType)
-	}
-	if qm.ChannelUnit != "psia" {
-		t.Errorf("ChannelUnit = %q, want psia", qm.ChannelUnit)
-	}
-
-	applyChannelMetadata(&qm, channelMetadataCacheEntry{channelDataType: "string"})
-	if qm.ChannelDataType != "string" {
-		t.Errorf("ChannelDataType = %q, want string", qm.ChannelDataType)
-	}
-	if qm.ChannelUnit != "psia" {
-		t.Errorf("ChannelUnit = %q, want existing psia unit preserved", qm.ChannelUnit)
-	}
-}
-
-// Covers the SearchChannels result shapes inferChannelMetadata must handle:
-// type + unit, nil unit, nil DataType + unit, and no name match.
-func TestPrepareQueryInfersChannelUnit(t *testing.T) {
-	const (
-		assetRid      = "ri.scout.main.asset.unitprobe"
-		dataSourceRid = "ri.scout.main.data-source.ds1"
-	)
-	setupServer := func(t *testing.T) *httptest.Server {
-		dsRidRef := dataSourceRid
-		return newTestAssetServer(t, map[string]SingleAssetResponse{
-			assetRid: {
-				Rid:   assetRid,
-				Title: "Test Asset",
-				DataScopes: []AssetDataScope{
-					{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: &dsRidRef}},
-				},
-			},
-		}, nil)
-	}
-
-	dsRid := rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds1"))
-	numericType := api.New_SeriesDataType(api.SeriesDataType_DOUBLE)
-
-	// Every case calls prepareQuery twice: the first call sets the model shape,
-	// the second must hit the cache and make no SearchChannels call.
-	tests := []struct {
-		name           string
-		queryChannel   string
-		searchChannels []datasourceapi.ChannelMetadata
-		wantUnit       string
-		wantDataType   string // expected ChannelDataType on the prepared model
-	}{
-		{
-			name:         "non-nil DataType + non-nil Unit: both populated, cache hit restores both",
-			queryChannel: "engine_temp",
-			searchChannels: []datasourceapi.ChannelMetadata{{
-				Name:       api.Channel("engine_temp"),
-				DataSource: dsRid,
-				DataType:   &numericType,
-				Unit:       &runapi.Unit{Symbol: "Cel"},
-			}},
-			wantUnit:     "Cel",
-			wantDataType: "numeric",
-		},
-		{
-			name:         "non-nil DataType + nil Unit: ChannelUnit stays empty",
-			queryChannel: "engine_temp",
-			searchChannels: []datasourceapi.ChannelMetadata{{
-				Name:       api.Channel("engine_temp"),
-				DataSource: dsRid,
-				DataType:   &numericType,
-				// Unit deliberately nil
-			}},
-			wantUnit:     "",
-			wantDataType: "numeric",
-		},
-		{
-			name:         "nil DataType + non-nil Unit: ChannelUnit still populated (cache-write ordering guard)",
-			queryChannel: "engine_temp",
-			searchChannels: []datasourceapi.ChannelMetadata{{
-				Name:       api.Channel("engine_temp"),
-				DataSource: dsRid,
-				// DataType deliberately nil
-				Unit: &runapi.Unit{Symbol: "psia"},
-			}},
-			// An empty inferred type must not short-circuit the unit write.
-			wantUnit:     "psia",
-			wantDataType: "numeric", // frontend-supplied type stands when ChannelMetadata.DataType is nil
-		},
-		{
-			name:           "no name match: empty cache entry written, no re-search on second call",
-			queryChannel:   "missing_channel",
-			searchChannels: []datasourceapi.ChannelMetadata{}, // empty results
-			wantUnit:       "",
-			wantDataType:   "numeric", // unchanged from the frontend-supplied value
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			server := setupServer(t)
-			defer server.Close()
-
-			mockDS := &mockDatasourceService{
-				searchChannelsResponse: datasourceapi.SearchChannelsResponse{Results: tt.searchChannels},
-			}
-			ds := withCatalog(&Datasource{datasourceService: mockDS, resourceHTTPClient: server.Client()})
-			config := &models.PluginSettings{
-				BaseUrl: server.URL,
-				Secrets: &models.SecretPluginSettings{AuthToken: "test-key"},
-			}
-			query := backend.DataQuery{
-				RefID: "A",
-				JSON: mustMarshal(NominalQueryModel{
-					AssetRid: assetRid, Channel: tt.queryChannel, DataScopeName: "default",
-					ChannelDataType: "numeric", Aggregations: []string{AggMean},
-				}),
-			}
-
-			prep1, err1 := newTestQueryExecution(ds, config).prepareQuery(context.Background(), query)
-			if err1 != nil {
-				t.Fatalf("first prepare: %v", err1.Error)
-			}
-			if prep1.Model.ChannelUnit != tt.wantUnit {
-				t.Errorf("first call ChannelUnit = %q, want %q", prep1.Model.ChannelUnit, tt.wantUnit)
-			}
-			if prep1.Model.ChannelDataType != tt.wantDataType {
-				t.Errorf("first call ChannelDataType = %q, want %q", prep1.Model.ChannelDataType, tt.wantDataType)
-			}
-
-			// Second call must hit the cache regardless of the first-call shape
-			// (populated, type-only, unit-only, or empty miss).
-			prep2, err2 := newTestQueryExecution(ds, config).prepareQuery(context.Background(), query)
-			if err2 != nil {
-				t.Fatalf("second prepare: %v", err2.Error)
-			}
-			if prep2.Model.ChannelUnit != tt.wantUnit {
-				t.Errorf("cache-hit ChannelUnit = %q, want %q", prep2.Model.ChannelUnit, tt.wantUnit)
-			}
-			if got := mockDS.searchChannelsCallCount(); got != 1 {
-				t.Errorf("expected 1 SearchChannels call (cache hit on second), got %d", got)
 			}
 		})
 	}
@@ -788,7 +623,7 @@ func TestPrepareRunQueries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			q := backend.DataQuery{RefID: "A", JSON: mustMarshal(tt.qm), TimeRange: tt.tr, MaxDataPoints: 100}
-			prepared, response := newTestQueryExecution(ds, nil).prepareQuery(context.Background(), q)
+			prepared, response := prepareOne(newTestQueryExecution(ds, nil), q)
 			switch {
 			case tt.wantErr != "":
 				if response == nil || response.Error == nil || !strings.Contains(response.Error.Error(), tt.wantErr) {
@@ -860,7 +695,7 @@ func TestPrepareQueryIgnoresTemplateSourcesForAlerts(t *testing.T) {
 	for _, fromAlert := range []bool{false, true} {
 		e := newTestQueryExecution(withCatalog(&Datasource{}), nil)
 		e.fromAlert = fromAlert
-		_, response := e.prepareQuery(context.Background(), q)
+		_, response := prepareOne(e, q)
 		if failed := response != nil; failed == fromAlert {
 			t.Errorf("fromAlert=%v: response = %+v", fromAlert, response)
 		}
@@ -871,7 +706,7 @@ func TestPrepareQueryRunLookupFailureKeepsStatus(t *testing.T) {
 	ds := &Datasource{runService: failingRunService{}, runCache: newTTLCache[*runItem](runCacheTTL)}
 	qm := NominalQueryModel{RunRid: testRunA, Channel: "c", DataScopeName: "s", ChannelDataType: ChannelDataTypeNumeric}
 	q := backend.DataQuery{RefID: "A", JSON: mustMarshal(qm), MaxDataPoints: 100}
-	_, response := newTestQueryExecution(ds, nil).prepareQuery(context.Background(), q)
+	_, response := prepareOne(newTestQueryExecution(ds, nil), q)
 	if response == nil || response.Status != backend.StatusBadGateway || response.Error == nil || response.Error.Error() != "Failed to load run: down" {
 		t.Fatalf("response = %+v, want 502 with %q", response, "Failed to load run: down")
 	}

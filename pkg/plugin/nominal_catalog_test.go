@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -22,7 +24,7 @@ import (
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
-	runapi "github.com/nominal-io/nominal-api-go/scout/run/api"
+	channelmetadataapi "github.com/nominal-io/nominal-api-go/timeseries/channelmetadata/api"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/rid"
 )
@@ -133,7 +135,7 @@ func TestNominalCatalogDataSourceRidsForScopeFiltersExactScope(t *testing.T) {
 		},
 	}
 
-	catalog := newNominalCatalog(nil, nil)
+	catalog := newNominalCatalog(nil, nil, nil)
 	got := catalog.DataSourceRidsForScope(asset, "scope-a")
 	if len(got) != 3 {
 		t.Fatalf("len(DataSourceRidsForScope) = %d, want 3; got %v", len(got), got)
@@ -157,7 +159,7 @@ func TestNominalCatalogDataSourceRidsForScopeSupportsExactAndAllScopes(t *testin
 	logSetRid := "ri.scout.main.data-source.logset1"
 	otherRid := "ri.scout.main.data-source.other"
 	malformedRid := "not-a-rid"
-	catalog := newNominalCatalog(nil, nil)
+	catalog := newNominalCatalog(nil, nil, nil)
 
 	asset := &SingleAssetResponse{
 		Rid:   "ri.scout.main.asset.asset1",
@@ -190,7 +192,7 @@ func TestNominalCatalogDataSourceRidsForScopeSupportsExactAndAllScopes(t *testin
 
 func TestNominalCatalogHasSupportedDataSource(t *testing.T) {
 	datasetRid := "ri.scout.main.data-source.dataset1"
-	catalog := newNominalCatalog(nil, nil)
+	catalog := newNominalCatalog(nil, nil, nil)
 
 	supported := AssetSearchResult{
 		Rid:   "ri.scout.main.asset.supported",
@@ -235,7 +237,7 @@ func TestNominalCatalogFetchAssetByRidUsesOwnCache(t *testing.T) {
 			AuthToken: "test-key",
 		},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 
 	first, err := catalog.FetchAssetByRid(context.Background(), config, assetRid)
 	if err != nil {
@@ -265,7 +267,7 @@ func TestNominalCatalogFetchAssetsByRidFetchesOnlyUncachedAssets(t *testing.T) {
 	}, nil)
 	defer server.Close()
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 
 	if _, err := catalog.FetchAssetByRid(context.Background(), config, cached); err != nil {
 		t.Fatalf("FetchAssetByRid returned error: %v", err)
@@ -305,7 +307,7 @@ func TestNominalCatalogFetchAssetByRidReturnsCopy(t *testing.T) {
 			AuthToken: "test-key",
 		},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 
 	first, err := catalog.FetchAssetByRid(context.Background(), config, assetRid)
 	if err != nil {
@@ -351,7 +353,7 @@ func TestNominalCatalogFetchAssetByRidCachesNotFound(t *testing.T) {
 		BaseUrl: server.URL,
 		Secrets: &models.SecretPluginSettings{AuthToken: "test-key"},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 
 	first, err := catalog.FetchAssetByRid(context.Background(), config, "ri.scout.main.asset.missing")
 	if err != nil {
@@ -385,7 +387,7 @@ func TestNominalCatalogFetchAssetByRidSurfacesHTTPError(t *testing.T) {
 			AuthToken: "test-key",
 		},
 	}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 
 	if _, err := catalog.FetchAssetByRid(context.Background(), config, "ri.scout.main.asset.missing"); err == nil {
 		t.Fatal("FetchAssetByRid error = nil, want non-nil")
@@ -412,7 +414,7 @@ func TestNominalCatalogFetchAssetByRidRequiresResourceHTTPClient(t *testing.T) {
 			AuthToken: "test-key",
 		},
 	}
-	catalog := newNominalCatalog(nil, &mockDatasourceService{})
+	catalog := newNominalCatalog(nil, &mockDatasourceService{}, nil)
 
 	if _, err := catalog.FetchAssetByRid(context.Background(), config, assetRid); err == nil || !strings.Contains(err.Error(), "resource HTTP client is not configured") {
 		t.Fatalf("FetchAssetByRid error = %v, want missing resource HTTP client error", err)
@@ -486,31 +488,28 @@ func TestTTLCacheCachesFailureForFailureTTL(t *testing.T) {
 	})
 }
 
-func TestNominalCatalogInferChannelMetadataCachesFailedSearch(t *testing.T) {
-	assetRid := "ri.scout.main.asset.metadata"
-	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server, _ := newCountingAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid:        assetRid,
-			DataScopes: []AssetDataScope{{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}}},
-		},
-	}, nil)
-	defer server.Close()
+func TestChannelTypesCachesFailureBriefly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const datasetRid = "ri.catalog.main.dataset.fail"
+		metadata := &mockChannelMetadata{err: errors.New("status 429")}
+		catalog := newNominalCatalog(nil, &mockDatasourceService{}, metadata)
+		config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+		key := channelKey{source: datasetRid, channel: "state"}
 
-	mockDS := &mockDatasourceService{searchChannelsError: errors.New("status 429")}
-	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), mockDS)
-
-	for range 2 {
-		qm := NominalQueryModel{AssetRid: assetRid, DataScopeName: "scope-a", Channel: "state", ChannelDataType: ChannelDataTypeNumeric}
-		catalog.InferChannelMetadata(context.Background(), config, &qm)
-		if qm.ChannelDataType != ChannelDataTypeNumeric {
-			t.Fatalf("ChannelDataType = %q, want stored %q kept on failure", qm.ChannelDataType, ChannelDataTypeNumeric)
+		for range 2 {
+			if got := catalog.ChannelTypes(context.Background(), config, []channelKey{key}); len(got) != 0 {
+				t.Fatalf("ChannelTypes = %v, want none after a failed lookup", got)
+			}
 		}
-	}
-	if got := mockDS.searchChannelsCallCount(); got != 1 {
-		t.Fatalf("SearchChannels calls = %d, want 1: the failed lookup must not repeat on the next refresh", got)
-	}
+		if got := len(metadata.calls()); got != 1 {
+			t.Fatalf("metadata calls = %d, want 1: the failure must not repeat on the next refresh", got)
+		}
+		time.Sleep(failedLookupCacheTTL)
+		catalog.ChannelTypes(context.Background(), config, []channelKey{key})
+		if got := len(metadata.calls()); got != 2 {
+			t.Fatalf("metadata calls = %d, want 2 once the failure expires", got)
+		}
+	})
 }
 
 func TestTTLCacheLoadPanicIsCachedLikeAFailure(t *testing.T) {
@@ -533,66 +532,6 @@ func TestTTLCacheLoadPanicIsCachedLikeAFailure(t *testing.T) {
 	}
 }
 
-func TestNominalCatalogInferChannelMetadataUsesOwnCache(t *testing.T) {
-	assetRid := "ri.scout.main.asset.metadata"
-	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid:   assetRid,
-			Title: "Metadata Asset",
-			DataScopes: []AssetDataScope{
-				{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
-			},
-		},
-	}, nil)
-	defer server.Close()
-
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	mockDS := &mockDatasourceService{
-		searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-			Results: []datasourceapi.ChannelMetadata{
-				{
-					Name:       api.Channel("state"),
-					DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "dataset1")),
-					DataType:   &stringType,
-				},
-			},
-		},
-	}
-	config := &models.PluginSettings{
-		BaseUrl: server.URL,
-		Secrets: &models.SecretPluginSettings{
-			AuthToken: "test-key",
-		},
-	}
-	catalog := newNominalCatalog(server.Client(), mockDS)
-
-	first := NominalQueryModel{AssetRid: assetRid, DataScopeName: "scope-a", Channel: "state", ChannelDataType: ChannelDataTypeNumeric}
-	catalog.InferChannelMetadata(context.Background(), config, &first)
-	if first.ChannelDataType != ChannelDataTypeString {
-		t.Fatalf("first ChannelDataType = %q, want %q", first.ChannelDataType, ChannelDataTypeString)
-	}
-
-	second := NominalQueryModel{AssetRid: assetRid, DataScopeName: "scope-a", Channel: "state", ChannelDataType: ChannelDataTypeNumeric}
-	catalog.InferChannelMetadata(context.Background(), config, &second)
-	if second.ChannelDataType != ChannelDataTypeString {
-		t.Fatalf("second ChannelDataType = %q, want %q", second.ChannelDataType, ChannelDataTypeString)
-	}
-	if int(assetFetches.Load()) != 1 {
-		t.Fatalf("asset fetch count = %d, want 1", int(assetFetches.Load()))
-	}
-	if got := mockDS.searchChannelsCallCount(); got != 1 {
-		t.Fatalf("SearchChannels calls = %d, want 1", got)
-	}
-	req := mockDS.searchChannelsRequestSnapshot()
-	if req.FuzzySearchText != "state" {
-		t.Fatalf("FuzzySearchText = %q, want %q", req.FuzzySearchText, "state")
-	}
-	if len(req.ExactMatch) != 1 || req.ExactMatch[0] != "state" {
-		t.Fatalf("ExactMatch = %v, want [state]", req.ExactMatch)
-	}
-}
-
 func TestFuzzySearchTextFor(t *testing.T) {
 	cases := map[string]string{
 		"temp":  "temp",
@@ -610,179 +549,347 @@ func TestFuzzySearchTextFor(t *testing.T) {
 	}
 }
 
-func TestNominalCatalogInferChannelMetadataForDataset(t *testing.T) {
-	datasetRid := "ri.catalog.main.dataset.metadata"
-	server, assetFetches := newCountingAssetServer(t, nil, nil)
-	defer server.Close()
+// secondLookupFails answers its first call after a second and fails the second call after two.
+type secondLookupFails struct {
+	mockChannelMetadata
+	calls atomic.Int32
+}
 
-	numericType := api.New_SeriesDataType(api.SeriesDataType_DOUBLE)
-	mockDS := &mockDatasourceService{
-		searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-			Results: []datasourceapi.ChannelMetadata{
-				{Name: api.Channel("speed"), DataType: &numericType, Unit: &runapi.Unit{Symbol: "m/s"}},
-			},
-		},
+func (m *secondLookupFails) BatchGetChannelMetadata(ctx context.Context, token bearertoken.Token, req channelmetadataapi.BatchGetChannelMetadataRequest) (channelmetadataapi.BatchGetChannelMetadataResponse, error) {
+	if m.calls.Add(1) == 1 {
+		time.Sleep(time.Second)
+		return m.mockChannelMetadata.BatchGetChannelMetadata(ctx, token, req)
 	}
-	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), mockDS)
+	time.Sleep(2 * time.Second)
+	return channelmetadataapi.BatchGetChannelMetadataResponse{}, errors.New("status 429")
+}
 
-	for range 2 {
-		qm := NominalQueryModel{DatasetRid: datasetRid, Channel: "speed", ChannelDataType: ChannelDataTypeString}
-		catalog.InferChannelMetadata(context.Background(), config, &qm)
-		if qm.ChannelDataType != ChannelDataTypeNumeric || qm.ChannelUnit != "m/s" {
-			t.Fatalf("inferred (%q, %q), want (%q, %q)", qm.ChannelDataType, qm.ChannelUnit, ChannelDataTypeNumeric, "m/s")
+// Two lookups that share a channel can finish out of order. A failure arriving after the other
+// lookup found the type does not replace it.
+func TestChannelTypesKeepsFoundTypeWhenOverlappingLookupFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const datasetRid = "ri.catalog.main.dataset.overlap"
+		metadata := &secondLookupFails{mockChannelMetadata: mockChannelMetadata{types: map[string]api.SeriesDataType_Value{
+			datasetRid + "/a": api.SeriesDataType_STRING,
+			datasetRid + "/b": api.SeriesDataType_DOUBLE,
+		}}}
+		catalog := newNominalCatalog(nil, &mockDatasourceService{}, metadata)
+		config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+		a := channelKey{source: datasetRid, channel: "a"}
+		b := channelKey{source: datasetRid, channel: "b"}
+		c := channelKey{source: datasetRid, channel: "c"}
+
+		go catalog.ChannelTypes(context.Background(), config, []channelKey{a, b})
+		synctest.Wait()
+		go catalog.ChannelTypes(context.Background(), config, []channelKey{a, c})
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		if got := catalog.ChannelTypes(context.Background(), config, []channelKey{a})[a]; got != ChannelDataTypeString {
+			t.Errorf("type of a = %q, want %q kept after the later failed lookup", got, ChannelDataTypeString)
 		}
-	}
-	if got := int(assetFetches.Load()); got != 0 {
-		t.Fatalf("asset fetch count = %d, want 0", got)
-	}
-	if got := mockDS.searchChannelsCallCount(); got != 1 {
-		t.Fatalf("SearchChannels calls = %d, want 1", got)
-	}
-	if got := mockDS.searchChannelsRequestSnapshot().DataSources; len(got) != 1 || got[0].String() != datasetRid {
-		t.Fatalf("searched data sources = %v, want [%s]", got, datasetRid)
-	}
+		if got := len(metadata.mockChannelMetadata.calls()); got != 1 {
+			t.Errorf("metadata calls = %d, want only the first lookup's: a must be served from the cache", got)
+		}
+	})
 }
 
-func TestChannelMetadataEntryForExactMatch(t *testing.T) {
-	numericType := api.New_SeriesDataType(api.SeriesDataType_DOUBLE)
+// recordingSearch answers channel searches with the channels in types, keyed by channel name, and
+// fails the searches for the names in fail.
+type recordingSearch struct {
+	mockDatasourceService
+	types map[string]api.SeriesDataType_Value
+	fail  []string
 
-	tests := []struct {
-		name        string
-		channels    []datasourceapi.ChannelMetadata
-		channelName string
-		wantEntry   channelMetadataCacheEntry
-		wantOK      bool
-	}{
-		{
-			name: "exact match returns normalized type and trimmed unit",
-			channels: []datasourceapi.ChannelMetadata{{
-				Name:     api.Channel("engine_temp"),
-				DataType: &numericType,
-				Unit:     &runapi.Unit{Symbol: " Cel "},
-			}},
-			channelName: "engine_temp",
-			wantEntry: channelMetadataCacheEntry{
-				channelDataType: "numeric",
-				unit:            "Cel",
-			},
-			wantOK: true,
-		},
-		{
-			name: "case mismatch is ignored",
-			channels: []datasourceapi.ChannelMetadata{{
-				Name:     api.Channel("Engine_Temp"),
-				DataType: &numericType,
-				Unit:     &runapi.Unit{Symbol: "Cel"},
-			}},
-			channelName: "engine_temp",
-			wantOK:      false,
-		},
-		{
-			name: "exact match with no usable metadata is ignored",
-			channels: []datasourceapi.ChannelMetadata{{
-				Name: api.Channel("engine_temp"),
-			}},
-			channelName: "engine_temp",
-			wantOK:      false,
-		},
-		{
-			name: "unit-only exact match returns entry",
-			channels: []datasourceapi.ChannelMetadata{{
-				Name: api.Channel("engine_temp"),
-				Unit: &runapi.Unit{Symbol: "psia"},
-			}},
-			channelName: "engine_temp",
-			wantEntry: channelMetadataCacheEntry{
-				unit: "psia",
-			},
-			wantOK: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := channelMetadataEntryForExactMatch(tt.channels, tt.channelName)
-			if ok != tt.wantOK {
-				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
-			}
-			if got.channelDataType != tt.wantEntry.channelDataType {
-				t.Errorf("channelDataType = %q, want %q", got.channelDataType, tt.wantEntry.channelDataType)
-			}
-			if got.unit != tt.wantEntry.unit {
-				t.Errorf("unit = %q, want %q", got.unit, tt.wantEntry.unit)
-			}
-		})
-	}
+	requests []datasourceapi.SearchChannelsRequest // guarded by mockDatasourceService.mu
 }
 
-func TestInferChannelTypeDeduplicatesWithinRequest(t *testing.T) {
-	assetRid := "ri.scout.main.asset.dedup1"
-	dataSourceRid := "ri.scout.main.data-source.ds1"
+func (m *recordingSearch) SearchChannels(_ context.Context, _ bearertoken.Token, req datasourceapi.SearchChannelsRequest) (datasourceapi.SearchChannelsResponse, error) {
+	m.mu.Lock()
+	m.requests = append(m.requests, req)
+	m.mu.Unlock()
+	name := req.ExactMatch[0]
+	if slices.Contains(m.fail, name) {
+		return datasourceapi.SearchChannelsResponse{}, errors.New("status 503")
+	}
+	other := api.New_SeriesDataType(api.SeriesDataType_DOUBLE)
+	// A contains match with a longer name comes first and must be skipped.
+	results := []datasourceapi.ChannelMetadata{{Name: api.Channel(name + "_prev"), DataType: &other}}
+	if t, ok := m.types[name]; ok {
+		dataType := api.New_SeriesDataType(t)
+		results = append(results, datasourceapi.ChannelMetadata{Name: api.Channel(name), DataType: &dataType})
+	}
+	return datasourceapi.SearchChannelsResponse{Results: results}, nil
+}
 
+func (m *recordingSearch) searched() []datasourceapi.SearchChannelsRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.requests)
+}
+
+// One asset lookup and one metadata call cover channels on datasets and on asset data scopes, and
+// only a channel without a metadata row is searched. A channel found nowhere and a scope that does
+// not exist are left out, and the next call is served from the cache.
+func TestChannelTypesLooksUpUncachedChannelsTogether(t *testing.T) {
+	const (
+		assetRid     = "ri.scout.main.asset.types"
+		otherAsset   = "ri.scout.main.asset.unknown"
+		datasetRid   = "ri.catalog.main.dataset.direct"
+		scopeDataset = "ri.catalog.main.dataset.scope"
+		connection   = "ri.data-source.main.connection.scope"
+	)
 	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid:   assetRid,
-			Title: "Test Asset",
-			DataScopes: []AssetDataScope{
-				{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
-			},
-		},
+		assetRid: {Rid: assetRid, DataScopes: []AssetDataScope{
+			{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: new(scopeDataset)}},
+			{DataScopeName: "scope-b", DataSource: AssetDataSource{Type: "connection", Connection: new(connection)}},
+		}},
 	}, nil)
 	defer server.Close()
+	metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{
+		scopeDataset + "/state": api.SeriesDataType_STRING,
+		connection + "/speed":   api.SeriesDataType_DOUBLE,
+		datasetRid + "/count":   api.SeriesDataType_INT,
+		datasetRid + "/frame":   api.SeriesDataType_STRUCT,
+	}}
+	search := &recordingSearch{}
+	catalog := newNominalCatalog(server.Client(), search, metadata)
+	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
 
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	mockDS := &mockDatasourceService{
-		searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-			Results: []datasourceapi.ChannelMetadata{
-				{
-					Name:       api.Channel("temperature"),
-					DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds1")),
-					DataType:   &stringType,
-				},
-			},
-		},
+	state := channelKey{source: assetRid, scope: "scope-a", channel: "state"}
+	speed := channelKey{source: assetRid, scope: "scope-b", channel: "speed"}
+	count := channelKey{source: datasetRid, channel: "count"}
+	frame := channelKey{source: datasetRid, channel: "frame"}
+	keys := []channelKey{
+		state, speed, count, frame, state,
+		{source: assetRid, scope: "scope-a", channel: "gone"},
+		{source: assetRid, scope: "no-such-scope", channel: "state"},
+		{source: otherAsset, scope: "scope-a", channel: "state"},
 	}
-	mockCompute := &mockComputeService{
-		batchComputeResponse: computeapi.BatchComputeWithUnitsResponse{
-			Results: []computeapi.ComputeWithUnitsResult{
-				createMockEnumComputeResult("a"),
-				createMockEnumComputeResult("b"),
-				createMockEnumComputeResult("c"),
-			},
-		},
-	}
+	want := map[channelKey]string{state: ChannelDataTypeString, speed: ChannelDataTypeNumeric, count: ChannelDataTypeNumeric, frame: ChannelDataTypeNumeric}
 
-	ds := withCatalog(&Datasource{
-		computeService:     mockCompute,
-		datasourceService:  mockDS,
-		resourceHTTPClient: server.Client(),
+	for range 2 {
+		if got := catalog.ChannelTypes(context.Background(), config, keys); !maps.Equal(got, want) {
+			t.Fatalf("ChannelTypes = %v, want %v", got, want)
+		}
+	}
+	if got := assetFetches.Load(); got != 1 {
+		t.Errorf("asset lookups = %d, want 1", got)
+	}
+	wantAsked := [][]string{{scopeDataset + "/state", connection + "/speed", datasetRid + "/count", datasetRid + "/frame", scopeDataset + "/gone"}}
+	if got := metadata.calls(); !reflect.DeepEqual(got, wantAsked) {
+		t.Errorf("metadata calls = %v, want %v", got, wantAsked)
+	}
+	if got := search.searched(); len(got) != 1 || got[0].ExactMatch[0] != "gone" {
+		t.Errorf("searches = %+v, want one for the channel without a metadata row", got)
+	}
+}
+
+// The metadata call has no row for a channel of a derived dataset. Each channel without a row gets
+// one exact-match search, and the channels with a row get none.
+func TestChannelTypesSearchesChannelsWithoutMetadataRows(t *testing.T) {
+	const (
+		stored  = "ri.catalog.main.dataset.stored"
+		derived = "ri.catalog.main.dataset.derived"
+	)
+	metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{stored + "/state": api.SeriesDataType_STRING}}
+	search := &recordingSearch{types: map[string]api.SeriesDataType_Value{"mode": api.SeriesDataType_STRING}}
+	catalog := newNominalCatalog(nil, search, metadata)
+	config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+	state := channelKey{source: stored, channel: "state"}
+	mode := channelKey{source: derived, channel: "mode"}
+	keys := []channelKey{state, mode, {source: derived, channel: "gone"}}
+	want := map[channelKey]string{state: ChannelDataTypeString, mode: ChannelDataTypeString}
+
+	for range 2 {
+		if got := catalog.ChannelTypes(context.Background(), config, keys); !maps.Equal(got, want) {
+			t.Fatalf("ChannelTypes = %v, want %v", got, want)
+		}
+	}
+	if got := len(metadata.calls()); got != 1 {
+		t.Errorf("metadata calls = %d, want 1", got)
+	}
+	got := search.searched()
+	slices.SortFunc(got, func(a, b datasourceapi.SearchChannelsRequest) int {
+		return strings.Compare(a.ExactMatch[0], b.ExactMatch[0])
 	})
-
-	timeRange := backend.TimeRange{
-		From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-		To:   time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC),
+	derivedSource := []rids.DataSourceRid{rids.DataSourceRid(rid.MustNew("catalog", "main", "dataset", "derived"))}
+	wantSearched := []datasourceapi.SearchChannelsRequest{
+		{FuzzySearchText: "gone", ExactMatch: []string{"gone"}, DataSources: derivedSource},
+		{FuzzySearchText: "mode", ExactMatch: []string{"mode"}, DataSources: derivedSource},
 	}
+	if !reflect.DeepEqual(got, wantSearched) {
+		t.Errorf("searches = %+v, want %+v", got, wantSearched)
+	}
+}
 
-	// 3 queries for the same asset+scope+channel should make 1 asset fetch
-	// and 1 SearchChannels call.
-	req := newQueryRequestForURL(server.URL, []backend.DataQuery{
-		{RefID: "A", JSON: mustMarshal(NominalQueryModel{AssetRid: assetRid, Channel: "temperature", DataScopeName: "default"}), TimeRange: timeRange},
-		{RefID: "B", JSON: mustMarshal(NominalQueryModel{AssetRid: assetRid, Channel: "temperature", DataScopeName: "default"}), TimeRange: timeRange},
-		{RefID: "C", JSON: mustMarshal(NominalQueryModel{AssetRid: assetRid, Channel: "temperature", DataScopeName: "default"}), TimeRange: timeRange},
+// A failed search leaves out its channel and caches the failure briefly, like a failed lookup. The
+// other channels of the same lookup keep their types.
+func TestChannelTypesCachesFailedSearchBriefly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const derived = "ri.catalog.main.dataset.derived"
+		metadata := &mockChannelMetadata{}
+		search := &recordingSearch{types: map[string]api.SeriesDataType_Value{"ok": api.SeriesDataType_DOUBLE}, fail: []string{"fail"}}
+		catalog := newNominalCatalog(nil, search, metadata)
+		config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+		ok := channelKey{source: derived, channel: "ok"}
+		keys := []channelKey{ok, {source: derived, channel: "fail"}}
+		want := map[channelKey]string{ok: ChannelDataTypeNumeric}
+
+		for range 2 {
+			if got := catalog.ChannelTypes(context.Background(), config, keys); !maps.Equal(got, want) {
+				t.Fatalf("ChannelTypes = %v, want %v", got, want)
+			}
+		}
+		if got := len(search.searched()); got != 2 {
+			t.Fatalf("searches = %d, want 2: the failure must not repeat on the next refresh", got)
+		}
+		time.Sleep(failedLookupCacheTTL)
+		catalog.ChannelTypes(context.Background(), config, keys)
+		if got := metadata.calls(); !reflect.DeepEqual(got, [][]string{{derived + "/ok", derived + "/fail"}, {derived + "/fail"}}) {
+			t.Errorf("metadata calls = %v, want the failed channel alone looked up again", got)
+		}
+		if got := search.searched(); len(got) != 3 || got[2].ExactMatch[0] != "fail" {
+			t.Errorf("searches = %+v, want one more for the failed channel only", got)
+		}
 	})
+}
 
-	_, err := ds.QueryData(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+// When the asset request fails, the channels of assets already cached still get their types, the
+// others are left out, and the lookup does not fail as a whole.
+func TestChannelTypesUsesCachedAssetsWhenAssetRequestFails(t *testing.T) {
+	const (
+		cachedAsset  = "ri.scout.main.asset.cached"
+		missingAsset = "ri.scout.main.asset.uncached"
+		datasetRid   = "ri.catalog.main.dataset.direct"
+		scopeDataset = "ri.catalog.main.dataset.scope"
+	)
+	scope := []AssetDataScope{{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: new(scopeDataset)}}}
+	backing, _ := newCountingAssetServer(t, map[string]SingleAssetResponse{
+		cachedAsset:  {Rid: cachedAsset, DataScopes: scope},
+		missingAsset: {Rid: missingAsset, DataScopes: scope},
+	}, nil)
+	defer backing.Close()
+	var down atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, `{"error":"down"}`, http.StatusServiceUnavailable)
+			return
+		}
+		backing.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{
+		scopeDataset + "/state": api.SeriesDataType_STRING,
+		datasetRid + "/count":   api.SeriesDataType_INT,
+	}}
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, metadata)
+	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+	if _, err := catalog.FetchAssetByRid(context.Background(), config, cachedAsset); err != nil {
+		t.Fatalf("FetchAssetByRid: %v", err)
 	}
+	down.Store(true)
 
-	if int(assetFetches.Load()) != 1 {
-		t.Errorf("expected 1 asset fetch call (cached), got %d", int(assetFetches.Load()))
+	cached := channelKey{source: cachedAsset, scope: "default", channel: "state"}
+	uncached := channelKey{source: missingAsset, scope: "default", channel: "state"}
+	count := channelKey{source: datasetRid, channel: "count"}
+	want := map[channelKey]string{cached: ChannelDataTypeString, count: ChannelDataTypeNumeric}
+	if got := catalog.ChannelTypes(context.Background(), config, []channelKey{cached, uncached, count}); !maps.Equal(got, want) {
+		t.Fatalf("ChannelTypes = %v, want %v", got, want)
 	}
-	if got := mockDS.searchChannelsCallCount(); got != 1 {
-		t.Errorf("expected 1 SearchChannels call (deduplicated), got %d", got)
+	if got := metadata.calls(); !reflect.DeepEqual(got, [][]string{{scopeDataset + "/state", datasetRid + "/count"}}) {
+		t.Errorf("metadata calls = %v, want one for the cached asset and the dataset", got)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// An asset request that stalls does not use up the lookup's time: the channels of datasets and of
+// cached assets still get their types.
+func TestChannelTypesLooksUpOtherChannelsWhenAssetRequestStalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			cachedAsset  = "ri.scout.main.asset.cached"
+			stalledAsset = "ri.scout.main.asset.stalled"
+			datasetRid   = "ri.catalog.main.dataset.direct"
+			scopeDataset = "ri.catalog.main.dataset.scope"
+		)
+		var stall atomic.Bool
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if stall.Load() {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			body := fmt.Sprintf(`{%q:{"rid":%q,"dataScopes":[{"dataScopeName":"default","dataSource":{"type":"dataset","dataset":%q}}]}}`, cachedAsset, cachedAsset, scopeDataset)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{
+			scopeDataset + "/state": api.SeriesDataType_STRING,
+			datasetRid + "/label":   api.SeriesDataType_STRING,
+		}}
+		catalog := newNominalCatalog(client, &mockDatasourceService{}, metadata)
+		config := &models.PluginSettings{BaseUrl: "http://nominal.test", Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+		if _, err := catalog.FetchAssetByRid(context.Background(), config, cachedAsset); err != nil {
+			t.Fatalf("FetchAssetByRid: %v", err)
+		}
+		stall.Store(true)
+
+		cached := channelKey{source: cachedAsset, scope: "default", channel: "state"}
+		label := channelKey{source: datasetRid, channel: "label"}
+		keys := []channelKey{cached, label, {source: stalledAsset, scope: "default", channel: "state"}}
+		catalog.ChannelTypes(context.Background(), config, keys)
+		time.Sleep(40 * time.Second)
+		synctest.Wait()
+
+		want := map[channelKey]string{cached: ChannelDataTypeString, label: ChannelDataTypeString}
+		if got := catalog.ChannelTypes(context.Background(), config, []channelKey{cached, label}); !maps.Equal(got, want) {
+			t.Fatalf("ChannelTypes = %v, want %v", got, want)
+		}
+	})
+}
+
+// staleFirstLookup answers its first call after two seconds without any channel, as if the channels
+// were not there yet. Later calls answer at once.
+type staleFirstLookup struct {
+	mockChannelMetadata
+	calls atomic.Int32
+}
+
+func (m *staleFirstLookup) BatchGetChannelMetadata(ctx context.Context, token bearertoken.Token, req channelmetadataapi.BatchGetChannelMetadataRequest) (channelmetadataapi.BatchGetChannelMetadataResponse, error) {
+	if m.calls.Add(1) == 1 {
+		time.Sleep(2 * time.Second)
+		return channelmetadataapi.BatchGetChannelMetadataResponse{}, nil
+	}
+	return m.mockChannelMetadata.BatchGetChannelMetadata(ctx, token, req)
+}
+
+// An older lookup that did not find a channel, finishing after a newer one that did, keeps the type.
+func TestChannelTypesKeepsFoundTypeWhenOlderLookupMissesIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const datasetRid = "ri.catalog.main.dataset.overlap"
+		metadata := &staleFirstLookup{mockChannelMetadata: mockChannelMetadata{types: map[string]api.SeriesDataType_Value{
+			datasetRid + "/a": api.SeriesDataType_STRING,
+		}}}
+		catalog := newNominalCatalog(nil, &mockDatasourceService{}, metadata)
+		config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+		a := channelKey{source: datasetRid, channel: "a"}
+		b := channelKey{source: datasetRid, channel: "b"}
+		c := channelKey{source: datasetRid, channel: "c"}
+
+		go catalog.ChannelTypes(context.Background(), config, []channelKey{a, b})
+		synctest.Wait()
+		if got := catalog.ChannelTypes(context.Background(), config, []channelKey{a, c})[a]; got != ChannelDataTypeString {
+			t.Fatalf("type of a = %q, want %q from the newer lookup", got, ChannelDataTypeString)
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		if got := catalog.ChannelTypes(context.Background(), config, []channelKey{a})[a]; got != ChannelDataTypeString {
+			t.Errorf("type of a = %q, want %q kept after the older lookup missed it", got, ChannelDataTypeString)
+		}
+	})
 }
 
 func TestAssetCacheTTLReusedAcrossRequests(t *testing.T) {
@@ -800,18 +907,7 @@ func TestAssetCacheTTLReusedAcrossRequests(t *testing.T) {
 	}, nil)
 	defer server.Close()
 
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	mockDS := &mockDatasourceService{
-		searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-			Results: []datasourceapi.ChannelMetadata{
-				{
-					Name:       api.Channel("temperature"),
-					DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds1")),
-					DataType:   &stringType,
-				},
-			},
-		},
-	}
+	metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{dataSourceRid + "/temperature": api.SeriesDataType_STRING}}
 	mockCompute := &mockComputeService{
 		batchComputeResponse: computeapi.BatchComputeWithUnitsResponse{
 			Results: []computeapi.ComputeWithUnitsResult{
@@ -822,7 +918,7 @@ func TestAssetCacheTTLReusedAcrossRequests(t *testing.T) {
 
 	ds := withCatalog(&Datasource{
 		computeService:     mockCompute,
-		datasourceService:  mockDS,
+		channelMetadata:    metadata,
 		resourceHTTPClient: server.Client(),
 	})
 
@@ -849,70 +945,6 @@ func TestAssetCacheTTLReusedAcrossRequests(t *testing.T) {
 	}
 }
 
-func TestChannelTypeCacheTTLReusedAcrossRequests(t *testing.T) {
-	assetRid := "ri.scout.main.asset.ttl2"
-	dataSourceRid := "ri.scout.main.data-source.ds2"
-
-	server := newTestAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid:   assetRid,
-			Title: "Test Asset",
-			DataScopes: []AssetDataScope{
-				{DataScopeName: "default", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
-			},
-		},
-	}, nil)
-	defer server.Close()
-
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	mockDS := &mockDatasourceService{
-		searchChannelsResponse: datasourceapi.SearchChannelsResponse{
-			Results: []datasourceapi.ChannelMetadata{
-				{
-					Name:       api.Channel("temperature"),
-					DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds2")),
-					DataType:   &stringType,
-				},
-			},
-		},
-	}
-	mockCompute := &mockComputeService{
-		batchComputeResponse: computeapi.BatchComputeWithUnitsResponse{
-			Results: []computeapi.ComputeWithUnitsResult{
-				createMockEnumComputeResult("a"),
-			},
-		},
-	}
-
-	ds := withCatalog(&Datasource{
-		computeService:     mockCompute,
-		datasourceService:  mockDS,
-		resourceHTTPClient: server.Client(),
-	})
-
-	timeRange := backend.TimeRange{
-		From: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-		To:   time.Date(2024, 1, 1, 1, 0, 0, 0, time.UTC),
-	}
-	makeReq := func() *backend.QueryDataRequest {
-		return newQueryRequestForURL(server.URL, []backend.DataQuery{
-			{RefID: "A", JSON: mustMarshal(NominalQueryModel{AssetRid: assetRid, Channel: "temperature", DataScopeName: "default"}), TimeRange: timeRange},
-		})
-	}
-
-	// Two separate QueryData calls should reuse the cached channel type.
-	if _, err := ds.QueryData(context.Background(), makeReq()); err != nil {
-		t.Fatalf("first call: %v", err)
-	}
-	if _, err := ds.QueryData(context.Background(), makeReq()); err != nil {
-		t.Fatalf("second call: %v", err)
-	}
-
-	if got := mockDS.searchChannelsCallCount(); got != 1 {
-		t.Errorf("expected 1 SearchChannels call across 2 QueryData calls (TTL cache), got %d", got)
-	}
-}
-
 func TestGetChannelDataType(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -928,8 +960,7 @@ func TestGetChannelDataType(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ch := datasourceapi.ChannelMetadata{DataType: tt.dataType}
-			got := getChannelDataType(ch)
+			got := getChannelDataType(tt.dataType)
 			if got != tt.expected {
 				t.Errorf("getChannelDataType() = %q, want %q", got, tt.expected)
 			}
@@ -1047,7 +1078,7 @@ func TestNominalCatalogFetchAssetByRidSharesFlightWithSurvivingCaller(t *testing
 	})
 
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 	var canceled, survivor assetLookupResult
 	runSurvivingCallerScenario(t, blocker,
 		func(ctx context.Context) {
@@ -1083,7 +1114,7 @@ func TestNominalCatalogFetchAssetsByRidSharesFlightWithSurvivingCaller(t *testin
 	})
 
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 	var canceledErr, survivorErr error
 	var survivor map[string]SingleAssetResponse
 	runSurvivingCallerScenario(t, blocker,
@@ -1105,52 +1136,31 @@ func TestNominalCatalogFetchAssetsByRidSharesFlightWithSurvivingCaller(t *testin
 	}
 }
 
-func TestNominalCatalogInferChannelMetadataSharesFlightWithSurvivingCaller(t *testing.T) {
-	const assetRid = "ri.scout.main.asset.infercancel"
-	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server, assetFetches := newCountingAssetServer(t, map[string]SingleAssetResponse{
-		assetRid: {
-			Rid: assetRid,
-			DataScopes: []AssetDataScope{
-				{DataScopeName: "scope-a", DataSource: AssetDataSource{Type: "dataset", Dataset: &dataSourceRid}},
-			},
-		},
-	}, nil)
-	t.Cleanup(server.Close)
-
+func TestChannelTypesSharesFlightWithSurvivingCaller(t *testing.T) {
+	const datasetRid = "ri.catalog.main.dataset.infercancel"
 	blocker := newBlockingLookup()
 	t.Cleanup(blocker.unblock)
-	stringType := api.New_SeriesDataType(api.SeriesDataType_STRING)
-	mockDS := &mockDatasourceService{
-		searchChannelsFunc: func(_ context.Context, _ bearertoken.Token, _ datasourceapi.SearchChannelsRequest) (datasourceapi.SearchChannelsResponse, error) {
-			blocker.block()
-			return datasourceapi.SearchChannelsResponse{Results: []datasourceapi.ChannelMetadata{{
-				Name:       api.Channel("state"),
-				DataSource: rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "dataset1")),
-				DataType:   &stringType,
-			}}}, nil
-		},
+	metadata := &mockChannelMetadata{
+		types: map[string]api.SeriesDataType_Value{datasetRid + "/state": api.SeriesDataType_STRING},
+		wait:  func(context.Context) { blocker.block() },
 	}
-	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), mockDS)
-	canceledModel := NominalQueryModel{AssetRid: assetRid, DataScopeName: "scope-a", Channel: "state", ChannelDataType: ChannelDataTypeNumeric}
-	survivorModel := canceledModel
+	config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+	catalog := newNominalCatalog(nil, &mockDatasourceService{}, metadata)
+	key := channelKey{source: datasetRid, channel: "state"}
+	var canceled, survivor map[channelKey]string
 	runSurvivingCallerScenario(t, blocker,
-		func(ctx context.Context) { catalog.InferChannelMetadata(ctx, config, &canceledModel) },
-		func(ctx context.Context) { catalog.InferChannelMetadata(ctx, config, &survivorModel) },
+		func(ctx context.Context) { canceled = catalog.ChannelTypes(ctx, config, []channelKey{key}) },
+		func(ctx context.Context) { survivor = catalog.ChannelTypes(ctx, config, []channelKey{key}) },
 	)
 
-	if canceledModel.ChannelDataType != ChannelDataTypeNumeric {
-		t.Fatalf("canceled caller ChannelDataType = %q, want %q", canceledModel.ChannelDataType, ChannelDataTypeNumeric)
+	if len(canceled) != 0 {
+		t.Fatalf("canceled caller types = %v, want none", canceled)
 	}
-	if survivorModel.ChannelDataType != ChannelDataTypeString {
-		t.Fatalf("surviving caller ChannelDataType = %q, want %q", survivorModel.ChannelDataType, ChannelDataTypeString)
+	if survivor[key] != ChannelDataTypeString {
+		t.Fatalf("surviving caller types = %v, want %q", survivor, ChannelDataTypeString)
 	}
 	if got := blocker.calls.Load(); got != 1 {
-		t.Fatalf("SearchChannels calls = %d, want 1", got)
-	}
-	if int(assetFetches.Load()) != 1 {
-		t.Fatalf("asset backend calls = %d, want 1", int(assetFetches.Load()))
+		t.Fatalf("metadata calls = %d, want 1", got)
 	}
 }
 
@@ -1175,7 +1185,7 @@ func TestNominalCatalogFetchAssetByRidSharesFailureAndRetriesAfter(t *testing.T)
 	})
 
 	config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, nil)
 
 	results := make([]assetLookupResult, callers)
 	var wg sync.WaitGroup
@@ -1230,17 +1240,11 @@ func TestNominalCatalogDoesNotDispatchPreCanceledMiss(t *testing.T) {
 			},
 		},
 		{
-			name: "channel metadata inference",
+			name: "channel types",
 			call: func(t *testing.T, ctx context.Context, catalog *NominalCatalog, config *models.PluginSettings) {
-				qm := NominalQueryModel{
-					AssetRid:        "ri.scout.main.asset.canceled",
-					DataScopeName:   "scope-a",
-					Channel:         "state",
-					ChannelDataType: ChannelDataTypeNumeric,
-				}
-				catalog.InferChannelMetadata(ctx, config, &qm)
-				if qm.ChannelDataType != ChannelDataTypeNumeric {
-					t.Fatalf("pre-canceled inference mutated ChannelDataType to %q", qm.ChannelDataType)
+				key := channelKey{source: "ri.scout.main.asset.canceled", scope: "scope-a", channel: "state"}
+				if got := catalog.ChannelTypes(ctx, config, []channelKey{key}); len(got) != 0 {
+					t.Fatalf("pre-canceled ChannelTypes = %v, want none", got)
 				}
 			},
 		},
@@ -1255,9 +1259,9 @@ func TestNominalCatalogDoesNotDispatchPreCanceledMiss(t *testing.T) {
 				blocker.unblock()
 				server.Close()
 			})
-			mockDS := &mockDatasourceService{}
+			metadata := &mockChannelMetadata{}
 			config := &models.PluginSettings{BaseUrl: server.URL, Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
-			catalog := newNominalCatalog(server.Client(), mockDS)
+			catalog := newNominalCatalog(server.Client(), &mockDatasourceService{}, metadata)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
@@ -1268,18 +1272,21 @@ func TestNominalCatalogDoesNotDispatchPreCanceledMiss(t *testing.T) {
 				t.Fatal("pre-canceled cache miss dispatched a backend request")
 			case <-time.After(100 * time.Millisecond):
 			}
-			if got := mockDS.searchChannelsCallCount(); got != 0 {
-				t.Fatalf("SearchChannels calls = %d, want 0", got)
+			if got := len(metadata.calls()); got != 0 {
+				t.Fatalf("metadata calls = %d, want 0", got)
 			}
 		})
 	}
 }
 
-func TestChannelMetadataCacheKeyKeepsDelimiterNamesDistinct(t *testing.T) {
-	a := channelMetadataCacheKey("asset", "scope|x", "chan")
-	b := channelMetadataCacheKey("asset", "scope", "x|chan")
-	if a == b {
-		t.Fatalf("cache keys collide across the separator: %q", a)
+func TestChannelTypeCacheKeyKeepsDelimiterNamesDistinct(t *testing.T) {
+	config := &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "test-key"}}
+	a := channelTypeCacheKey(context.Background(), config, channelKey{source: "asset", scope: "scope|x", channel: "chan"})
+	b := channelTypeCacheKey(context.Background(), config, channelKey{source: "asset", scope: "scope", channel: "x|chan"})
+	c := channelTypeCacheKey(context.Background(), config, channelKey{source: "asset", scope: `scope"|"x`, channel: "chan"})
+	d := channelTypeCacheKey(context.Background(), config, channelKey{source: "asset", scope: "scope", channel: `x"|"chan`})
+	if a == b || c == d {
+		t.Fatalf("cache keys collide across the separator: %q, %q", a, c)
 	}
 }
 

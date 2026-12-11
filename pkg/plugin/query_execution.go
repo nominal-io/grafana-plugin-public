@@ -39,14 +39,11 @@ func newNominalQueryExecution(datasource *Datasource, config *models.PluginSetti
 func (e *NominalQueryExecution) Execute(ctx context.Context, queries []backend.DataQuery) *backend.QueryDataResponse {
 	response := backend.NewQueryDataResponse()
 
+	allPrepared, failed := e.prepareQueries(ctx, queries)
+	maps.Copy(response.Responses, failed)
 	var batchable, sqlQueries, eventQueries []preparedQuery
-	for _, q := range queries {
-		prepared, prepErr := e.prepareQuery(ctx, q)
-		if prepErr != nil {
-			response.Responses[q.RefID] = *prepErr
-			continue
-		}
-
+	for _, prepared := range allPrepared {
+		q := prepared.Query
 		switch prepared.Kind {
 		case preparedQueryConnectionTest:
 			response.Responses[q.RefID] = e.handleConnectionTestQuery(ctx)
