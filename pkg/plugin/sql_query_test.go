@@ -488,7 +488,7 @@ func TestExecuteSQLQueryReportsUnusableBaseURL(t *testing.T) {
 	ds.workspaceRid = &workspace
 	e := newNominalQueryExecution(ds, &models.PluginSettings{Secrets: &models.SecretPluginSettings{AuthToken: "k"}})
 	response := executeTestSQLQuery(t, context.Background(), e, `{"queryType":"sql","rawSql":"SELECT 1"}`)
-	const want = "SQL queries need an https Nominal API base URL"
+	const want = "SQL queries need an https Nominal API base URL, or an http one on 127.0.0.1 when Nominal runs on the same machine (e.g. Nominal Desktop)"
 	if response.Status != backend.StatusBadRequest || response.ErrorSource != backend.ErrorSourceDownstream || response.Error == nil || response.Error.Error() != want {
 		t.Errorf("executeSQLQuery() = %v, %q, %v; want %v, downstream, %q", response.Status, response.ErrorSource, response.Error, backend.StatusBadRequest, want)
 	}
