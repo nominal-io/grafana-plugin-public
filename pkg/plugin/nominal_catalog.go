@@ -1,14 +1,10 @@
 package plugin
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
-	"net/http"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -21,7 +17,11 @@ import (
 	"github.com/nominal-io/nominal-api-go/api/rids"
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
+	assetapi "github.com/nominal-io/nominal-api-go/scout/asset/api"
+	assetservice "github.com/nominal-io/nominal-api-go/scout/assets"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
+	ridsapi "github.com/nominal-io/nominal-api-go/scout/rids/api"
+	runapi "github.com/nominal-io/nominal-api-go/scout/run/api"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/rid"
 	"golang.org/x/sync/singleflight"
@@ -159,21 +159,21 @@ func recoverLoad[V any](ctx context.Context, load func(context.Context) (V, erro
 }
 
 type NominalCatalog struct {
-	resourceHTTPClient *http.Client
-	datasourceService  datasourceservice.DataSourceServiceClient
+	assetService      assetservice.AssetServiceClient
+	datasourceService datasourceservice.DataSourceServiceClient
 
-	assetCache           *ttlCache[*SingleAssetResponse]
+	assetCache           *ttlCache[*assetItem]
 	assetBatches         singleflight.Group
 	channelMetadataCache *ttlCache[channelMetadataCacheEntry]
 }
 
-func newNominalCatalog(resourceHTTPClient *http.Client, datasourceService datasourceservice.DataSourceServiceClient) *NominalCatalog {
+func newNominalCatalog(assetService assetservice.AssetServiceClient, datasourceService datasourceservice.DataSourceServiceClient) *NominalCatalog {
 	channelMetadataCache := newTTLCache[channelMetadataCacheEntry](catalogCacheTTL)
 	channelMetadataCache.failureTTL = failedLookupCacheTTL
 	return &NominalCatalog{
-		resourceHTTPClient:   resourceHTTPClient,
+		assetService:         assetService,
 		datasourceService:    datasourceService,
-		assetCache:           newTTLCache[*SingleAssetResponse](catalogCacheTTL),
+		assetCache:           newTTLCache[*assetItem](catalogCacheTTL),
 		channelMetadataCache: channelMetadataCache,
 	}
 }
@@ -192,20 +192,62 @@ type AssetDataScope struct {
 	DataSource    AssetDataSource `json:"dataSource"`
 }
 
-// SingleAssetResponse represents a single asset from the batch lookup API.
-type SingleAssetResponse struct {
+// assetItem is an asset as the plugin uses it, and as the asset routes return it.
+type assetItem struct {
 	Rid        string           `json:"rid"`
 	Title      string           `json:"title"`
+	Labels     []string         `json:"labels"`
 	DataScopes []AssetDataScope `json:"dataScopes"`
+}
+
+func newAssetItem(asset assetapi.Asset) assetItem {
+	item := assetItem{
+		Rid:        rid.ResourceIdentifier(asset.Rid).String(),
+		Title:      asset.Title,
+		Labels:     make([]string, len(asset.Labels)),
+		DataScopes: make([]AssetDataScope, len(asset.DataScopes)),
+	}
+	for i, label := range asset.Labels {
+		item.Labels[i] = string(label)
+	}
+	for i, scope := range asset.DataScopes {
+		item.DataScopes[i] = AssetDataScope{DataScopeName: string(scope.DataScopeName), DataSource: newAssetDataSource(scope.DataSource)}
+	}
+	return item
+}
+
+// newAssetDataSource keeps the RID of a data source the plugin can query, and only the type of
+// any other.
+func newAssetDataSource(source runapi.DataSource) AssetDataSource {
+	var out AssetDataSource
+	_ = source.AcceptFuncs(
+		func(r rids.DatasetRid) error {
+			out = AssetDataSource{Type: "dataset", Dataset: new(r.String())}
+			return nil
+		},
+		func(r runapi.ConnectionRid) error {
+			out = AssetDataSource{Type: "connection", Connection: new(r.String())}
+			return nil
+		},
+		func(r runapi.LogSetRid) error {
+			out = AssetDataSource{Type: "logSet", LogSet: new(r.String())}
+			return nil
+		},
+		func(rids.VideoRid) error { out.Type = "video"; return nil },
+		func(rids.SpatialRid) error { out.Type = "spatial"; return nil },
+		func(typeName string) error { out.Type = typeName; return nil },
+	)
+	return out
 }
 
 // clone returns a deep copy so cached entries can never be mutated through a
 // returned asset. nil-safe: not-found assets are cached and returned as nil.
-func (a *SingleAssetResponse) clone() *SingleAssetResponse {
+func (a *assetItem) clone() *assetItem {
 	if a == nil {
 		return nil
 	}
 	out := *a
+	out.Labels = slices.Clone(a.Labels)
 	if a.DataScopes != nil {
 		out.DataScopes = make([]AssetDataScope, len(a.DataScopes))
 		for i, scope := range a.DataScopes {
@@ -224,20 +266,6 @@ func cloneStringPtr(s *string) *string {
 	}
 	v := *s
 	return &v
-}
-
-// AssetSearchResult represents a single asset returned by the search API.
-type AssetSearchResult struct {
-	Rid         string           `json:"rid"`
-	Title       string           `json:"title"`
-	Description string           `json:"description"`
-	DataScopes  []AssetDataScope `json:"dataScopes"`
-}
-
-// AssetResponse represents the API response for asset search.
-type AssetResponse struct {
-	Results       []AssetSearchResult `json:"results"`
-	NextPageToken string              `json:"nextPageToken"`
 }
 
 // isSupportedDataSourceType returns true for data source types that support channel queries.
@@ -265,22 +293,24 @@ func dataSourceRidFor(ds AssetDataSource) (string, bool) {
 	return "", false
 }
 
-func (c *NominalCatalog) HasSupportedDataSource(asset AssetSearchResult) bool {
-	for _, scope := range asset.DataScopes {
-		if isSupportedDataSourceType(scope.DataSource.Type) {
-			return true
-		}
-	}
-	return false
+// hasSupportedScope reports whether the asset has a data scope the plugin can query.
+func (a assetItem) hasSupportedScope() bool {
+	return slices.ContainsFunc(a.DataScopes, func(scope AssetDataScope) bool {
+		return isSupportedDataSourceType(scope.DataSource.Type)
+	})
 }
 
 // FetchAssetByRid fetches a single asset by its RID using the batch lookup endpoint.
 // Results are cached for catalogCacheTTL; a not-found asset is cached and returned
 // as nil. The returned value is a copy, so callers may mutate it without affecting
 // the cache or other callers.
-func (c *NominalCatalog) FetchAssetByRid(ctx context.Context, config *models.PluginSettings, assetRid string) (*SingleAssetResponse, error) {
-	asset, err := c.assetCache.get(ctx, newCacheScope(ctx, config), assetRid, func(fetchCtx context.Context) (*SingleAssetResponse, error) {
-		return c.fetchAssetByRidUncached(fetchCtx, config, assetRid)
+func (c *NominalCatalog) FetchAssetByRid(ctx context.Context, config *models.PluginSettings, assetRid string) (*assetItem, error) {
+	asset, err := c.assetCache.get(ctx, newCacheScope(ctx, config), assetRid, func(fetchCtx context.Context) (*assetItem, error) {
+		assets, err := c.fetchAssetsByRidUncached(fetchCtx, config, []string{assetRid})
+		if asset, ok := assets[assetRid]; ok {
+			return &asset, nil
+		}
+		return nil, err
 	})
 	if err != nil {
 		return nil, err
@@ -291,9 +321,9 @@ func (c *NominalCatalog) FetchAssetByRid(ctx context.Context, config *models.Plu
 // FetchAssetsByRid fetches several assets, serving cached ones from the FetchAssetByRid cache and
 // fetching the rest in one request. Assets that do not exist are left out. If the request fails,
 // the cached assets are still returned with the error.
-func (c *NominalCatalog) FetchAssetsByRid(ctx context.Context, config *models.PluginSettings, assetRids []string) (map[string]SingleAssetResponse, error) {
+func (c *NominalCatalog) FetchAssetsByRid(ctx context.Context, config *models.PluginSettings, assetRids []string) (map[string]assetItem, error) {
 	scope := newCacheScope(ctx, config)
-	assets := make(map[string]SingleAssetResponse, len(assetRids))
+	assets := make(map[string]assetItem, len(assetRids))
 	var missing []string
 	for _, assetRid := range assetRids {
 		entry, hit := c.assetCache.lookup(scope, assetRid)
@@ -309,13 +339,13 @@ func (c *NominalCatalog) FetchAssetsByRid(ctx context.Context, config *models.Pl
 	}
 	// Callers asking for the same assets share one request.
 	slices.Sort(missing)
-	fetched, err := detachedFlight(ctx, &c.assetBatches, scope, strings.Join(missing, "\x00"), func(loadCtx context.Context) (map[string]SingleAssetResponse, error) {
+	fetched, err := detachedFlight(ctx, &c.assetBatches, scope, strings.Join(missing, "\x00"), func(loadCtx context.Context) (map[string]assetItem, error) {
 		fetched, err := c.fetchAssetsByRidUncached(loadCtx, config, missing)
 		if err != nil {
 			return nil, err
 		}
 		for _, assetRid := range missing {
-			var cached *SingleAssetResponse
+			var cached *assetItem
 			if asset, ok := fetched[assetRid]; ok {
 				cached = asset.clone()
 			}
@@ -329,147 +359,87 @@ func (c *NominalCatalog) FetchAssetsByRid(ctx context.Context, config *models.Pl
 	return assets, err
 }
 
-// postNominalJSON marshals body as JSON and POSTs it to {config baseURL}+path
-// with the standard Authorization and Content-Type headers. It reads and
-// closes the response body itself: on non-200 it returns a typed *apiError
-// carrying the upstream status and body, otherwise the raw response bytes.
-func (c *NominalCatalog) postNominalJSON(ctx context.Context, config *models.PluginSettings, path string, body any) ([]byte, error) {
-	baseURL := config.GetAPIBaseURL()
-	if baseURL == "" {
-		baseURL = defaultAPIBaseURL
+// fetchAssetsByRidUncached looks the assets up by RID. A value that is not a RID matches no asset.
+func (c *NominalCatalog) fetchAssetsByRidUncached(ctx context.Context, config *models.PluginSettings, assetRids []string) (map[string]assetItem, error) {
+	parsed := make([]ridsapi.AssetRid, 0, len(assetRids))
+	for _, assetRid := range assetRids {
+		if r, err := rid.ParseRID(assetRid); err == nil {
+			parsed = append(parsed, ridsapi.AssetRid(r))
+		}
 	}
-	baseURL = strings.TrimSuffix(baseURL, "/")
-
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	assets := make(map[string]assetItem, len(parsed))
+	if len(parsed) == 0 {
+		return assets, nil
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+config.Secrets.AuthToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	if c.resourceHTTPClient == nil {
-		return nil, fmt.Errorf("resource HTTP client is not configured")
-	}
-	resp, err := c.resourceHTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-
-	respBody, readErr := io.ReadAll(resp.Body)
-	resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, newAPIError(resp.StatusCode, respBody)
-	}
-	if readErr != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", readErr)
-	}
-
-	return respBody, nil
-}
-
-func (c *NominalCatalog) fetchAssetsByRidUncached(ctx context.Context, config *models.PluginSettings, assetRids []string) (map[string]SingleAssetResponse, error) {
-	body, err := c.postNominalJSON(ctx, config, "/scout/v1/asset/multiple", assetRids)
+	found, err := c.assetService.GetAssets(ctx, bearertoken.Token(config.Secrets.AuthToken), parsed)
 	if err != nil {
 		return nil, err
 	}
-
-	var assetMap map[string]SingleAssetResponse
-	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&assetMap); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	for assetRid, asset := range found {
+		assets[rid.ResourceIdentifier(assetRid).String()] = newAssetItem(asset)
 	}
-	return assetMap, nil
+	return assets, nil
 }
 
-func (c *NominalCatalog) fetchAssetByRidUncached(ctx context.Context, config *models.PluginSettings, assetRid string) (*SingleAssetResponse, error) {
-	assetMap, err := c.fetchAssetsByRidUncached(ctx, config, []string{assetRid})
+// The two orders the asset searches use. The picker lists the best title matches first, and newest
+// first when there is no text. Variables keep their order stable as assets are added.
+var (
+	// RELEVANCE is newer than the pinned API client's enum.
+	pickerAssetSort   = assetapi.AssetSortOptions{Field: new(assetapi.New_AssetSortField("RELEVANCE")), IsDescending: true}
+	variableAssetSort = assetapi.AssetSortOptions{Field: new(assetapi.New_AssetSortField(assetapi.AssetSortField_CREATED_AT))}
+)
+
+// pickerAssetLimit is how many assets a picker search returns.
+const pickerAssetLimit = 50
+
+// searchAssets returns at least limit assets that match query in the configured workspace, in the
+// given order, or every match when there are fewer. It can return more than limit.
+func (c *NominalCatalog) searchAssets(ctx context.Context, config *models.PluginSettings, query assetapi.SearchAssetsQuery, limit int, sort assetapi.AssetSortOptions) ([]assetItem, error) {
+	workspaceRid, err := parseWorkspaceRid(config.WorkspaceRid)
 	if err != nil {
 		return nil, err
 	}
-	if asset, ok := assetMap[assetRid]; ok {
-		return &asset, nil
+	if workspaceRid != nil {
+		query = assetapi.NewSearchAssetsQueryFromAnd([]assetapi.SearchAssetsQuery{query, assetapi.NewSearchAssetsQueryFromWorkspace(*workspaceRid)})
 	}
-	return nil, nil
-}
-
-// withWorkspaceFilter ANDs a search-assets query with a workspace clause; empty RID returns the query unchanged.
-func withWorkspaceFilter(query interface{}, workspaceRid string) interface{} {
-	if workspaceRid == "" {
-		return query
+	// One request usually covers the whole search. Each extra page is a full search round trip.
+	pageSize := min(limit, 1000)
+	request := assetapi.SearchAssetsRequest{Query: query, Sort: sort, PageSize: &pageSize}
+	ctx, cancel := context.WithTimeout(ctx, resourceRequestTimeout)
+	defer cancel()
+	token := bearertoken.Token(config.Secrets.AuthToken)
+	assets := []assetItem{}
+	for len(assets) < limit {
+		page, err := c.assetService.SearchAssets(ctx, token, request)
+		if err != nil {
+			return nil, err
+		}
+		for _, asset := range page.Results {
+			assets = append(assets, newAssetItem(asset))
+		}
+		if page.NextPageToken == nil || len(page.Results) < pageSize {
+			break
+		}
+		request.NextPageToken = page.NextPageToken
 	}
-	clause := map[string]interface{}{"type": "workspace", "workspace": workspaceRid}
-	if query == nil {
-		return clause
-	}
-	return map[string]interface{}{"type": "and", "and": []interface{}{query, clause}}
+	return assets, nil
 }
 
 // assetSearchQuery matches like the Nominal app's asset search: every whitespace-separated
 // term must appear, case-insensitively, in the asset's name, description, labels, or properties.
-func assetSearchQuery(searchText string) interface{} {
+func assetSearchQuery(searchText string) assetapi.SearchAssetsQuery {
 	terms := strings.Fields(searchText)
 	if len(terms) == 0 {
-		return map[string]interface{}{"type": "searchText", "searchText": ""}
+		return assetapi.NewSearchAssetsQueryFromSearchText("")
 	}
-	arms := make([]interface{}, len(terms))
+	arms := make([]assetapi.SearchAssetsQuery, len(terms))
 	for i, term := range terms {
-		arms[i] = map[string]interface{}{"type": "exactSubstring", "exactSubstring": term}
+		arms[i] = assetapi.NewSearchAssetsQueryFromExactSubstring(term)
 	}
 	if len(arms) == 1 {
 		return arms[0]
 	}
-	return map[string]interface{}{"type": "and", "and": arms}
-}
-
-// FetchAssetsForVariable fetches assets from the Nominal API using direct HTTP calls.
-func (c *NominalCatalog) FetchAssetsForVariable(ctx context.Context, config *models.PluginSettings, searchText string, maxResults int) ([]AssetResponse, error) {
-	var allResults []AssetResponse
-	pageToken := ""
-	// One request usually covers the whole variable. Each extra page is a full search round trip.
-	pageSize := min(maxResults, 1000)
-	totalFetched := 0
-
-	query := withWorkspaceFilter(assetSearchQuery(searchText), config.WorkspaceRid)
-
-	for totalFetched < maxResults {
-		requestBody := map[string]interface{}{
-			"query": query,
-			"sort": map[string]interface{}{
-				"field":        "CREATED_AT",
-				"isDescending": false,
-			},
-			"pageSize": pageSize,
-		}
-		if pageToken != "" {
-			requestBody["nextPageToken"] = pageToken
-		}
-
-		body, err := c.postNominalJSON(ctx, config, "/scout/v1/search-assets", requestBody)
-		if err != nil {
-			return nil, err
-		}
-
-		var assetResp AssetResponse
-		if err := json.NewDecoder(bytes.NewReader(body)).Decode(&assetResp); err != nil {
-			return nil, fmt.Errorf("failed to decode response: %w", err)
-		}
-
-		allResults = append(allResults, assetResp)
-		totalFetched += len(assetResp.Results)
-
-		if assetResp.NextPageToken == "" || len(assetResp.Results) < pageSize {
-			break
-		}
-		pageToken = assetResp.NextPageToken
-	}
-
-	return allResults, nil
+	return assetapi.NewSearchAssetsQueryFromAnd(arms)
 }
 
 // InferChannelMetadata verifies (or backfills) channel metadata — both data type
@@ -676,7 +646,7 @@ func getChannelDataType(channel datasourceapi.ChannelMetadata) string {
 
 // DataSourceRidsForScope returns the parsed DataSource RIDs from data scopes on
 // the asset. An empty dataScopeName includes every supported scope.
-func (c *NominalCatalog) DataSourceRidsForScope(asset *SingleAssetResponse, dataScopeName string) []rids.DataSourceRid {
+func (c *NominalCatalog) DataSourceRidsForScope(asset *assetItem, dataScopeName string) []rids.DataSourceRid {
 	var out []rids.DataSourceRid
 	for _, scope := range asset.DataScopes {
 		if dataScopeName != "" && scope.DataScopeName != dataScopeName {

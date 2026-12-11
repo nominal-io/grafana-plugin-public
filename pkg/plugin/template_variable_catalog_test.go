@@ -10,9 +10,9 @@ import (
 )
 
 func TestTemplateVariableCatalogAssetsFiltersAndShapesMetricFindValues(t *testing.T) {
-	searchResults := []AssetResponse{
+	searchResults := []assetSearchPage{
 		{
-			Results: []AssetSearchResult{
+			Results: []assetItem{
 				{
 					Rid:   "ri.scout.main.asset.1",
 					Title: "Asset With Dataset",
@@ -34,7 +34,7 @@ func TestTemplateVariableCatalogAssetsFiltersAndShapesMetricFindValues(t *testin
 	server := newTestAssetServer(t, nil, searchResults)
 	defer server.Close()
 
-	nominalCatalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	nominalCatalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{})
 	templateCatalog := newTemplateVariableCatalog(nominalCatalog)
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
@@ -59,7 +59,7 @@ func TestTemplateVariableCatalogDatascopesFiltersAndHandlesUnresolvedVariables(t
 	assetRid := "ri.scout.main.asset.1"
 	datasetRid := "ri.scout.main.data-source.dataset1"
 	videoRid := "ri.scout.main.data-source.video1"
-	server := newTestAssetServer(t, map[string]SingleAssetResponse{
+	server := newTestAssetServer(t, map[string]assetItem{
 		assetRid: {
 			Rid:   assetRid,
 			Title: "Asset",
@@ -71,7 +71,7 @@ func TestTemplateVariableCatalogDatascopesFiltersAndHandlesUnresolvedVariables(t
 	}, nil)
 	defer server.Close()
 
-	nominalCatalog := newNominalCatalog(server.Client(), &mockDatasourceService{})
+	nominalCatalog := newNominalCatalog(newTestAssetService(server.URL), &mockDatasourceService{})
 	templateCatalog := newTemplateVariableCatalog(nominalCatalog)
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
@@ -103,7 +103,7 @@ func TestTemplateVariableCatalogDatascopesFiltersAndHandlesUnresolvedVariables(t
 func TestTemplateVariableCatalogChannelVariablesDedupesAndHandlesUnresolvedVariables(t *testing.T) {
 	assetRid := "ri.scout.main.asset.1"
 	dataSourceRid := "ri.scout.main.data-source.dataset1"
-	server := newTestAssetServer(t, map[string]SingleAssetResponse{
+	server := newTestAssetServer(t, map[string]assetItem{
 		assetRid: {
 			Rid:   assetRid,
 			Title: "Asset",
@@ -123,7 +123,7 @@ func TestTemplateVariableCatalogChannelVariablesDedupesAndHandlesUnresolvedVaria
 			},
 		},
 	}
-	nominalCatalog := newNominalCatalog(server.Client(), mockDS)
+	nominalCatalog := newNominalCatalog(newTestAssetService(server.URL), mockDS)
 	templateCatalog := newTemplateVariableCatalog(nominalCatalog)
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
@@ -165,7 +165,7 @@ func TestTemplateVariableCatalogDatasetRidReadsNoAsset(t *testing.T) {
 			Results: []datasourceapi.ChannelMetadata{{Name: api.Channel("rpm")}},
 		},
 	}
-	templateCatalog := newTemplateVariableCatalog(newNominalCatalog(server.Client(), mockDS))
+	templateCatalog := newTemplateVariableCatalog(newNominalCatalog(newTestAssetService(server.URL), mockDS))
 	config := &models.PluginSettings{
 		BaseUrl: server.URL,
 		Secrets: &models.SecretPluginSettings{AuthToken: "test-key"},

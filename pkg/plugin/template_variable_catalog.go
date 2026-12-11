@@ -70,24 +70,19 @@ func (c *TemplateVariableCatalog) Assets(ctx context.Context, config *models.Plu
 		req.MaxResults = 500
 	}
 
-	assetResponses, err := c.nominal.FetchAssetsForVariable(ctx, config, req.SearchText, req.MaxResults)
+	assets, err := c.nominal.searchAssets(ctx, config, assetSearchQuery(req.SearchText), req.MaxResults, variableAssetSort)
 	if err != nil {
 		return nil, err
 	}
 
 	result := make([]metricFindValue, 0)
-outer:
-	for _, resp := range assetResponses {
-		for _, asset := range resp.Results {
-			if c.nominal.HasSupportedDataSource(asset) {
-				result = append(result, metricFindValue{
-					Text:  asset.Title,
-					Value: asset.Rid,
-				})
-				if len(result) >= req.MaxResults {
-					break outer
-				}
-			}
+	for _, asset := range assets {
+		if !asset.hasSupportedScope() {
+			continue
+		}
+		result = append(result, metricFindValue{Text: asset.Title, Value: asset.Rid})
+		if len(result) >= req.MaxResults {
+			break
 		}
 	}
 	return result, nil

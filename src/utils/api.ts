@@ -13,38 +13,23 @@ export const badRequestMessage = (error: unknown, fallback: string): string => {
   return status === 400 && typeof data?.error === 'string' ? data.error : fallback;
 };
 
-export type WeakTimestampType = 'ABSOLUTE' | 'RELATIVE' | 'PENDING' | 'UNKNOWN';
-
-export interface Duration {
-  seconds: number;
-  nanos: number;
-  picos?: number;
-}
-
 export type DataSource =
   | { type: 'dataset'; dataset: string }
   | { type: 'connection'; connection: string }
   | { type: 'logSet'; logSet: string }
-  | { type: 'video'; video: string };
+  | { type: 'video' | 'spatial' };
 
 export interface DataScope {
   dataScopeName: string;
   dataSource: DataSource;
-  offset?: Duration;
-  timestampType: WeakTimestampType;
-  seriesTags: Record<string, string>;
 }
 
+/** An asset as the plugin backend returns it. */
 export interface Asset {
   rid: string;
   title: string;
-  description?: string;
   labels: string[];
   dataScopes: DataScope[];
-  properties: Record<string, string>;
-  createdBy?: string;
-  createdAt?: string;
-  updatedAt?: string;
 }
 
 export interface Channel {
@@ -108,7 +93,6 @@ export const createBasicAsset = (rid: string, title: string): Asset => ({
   title,
   labels: [],
   dataScopes: [],
-  properties: {},
 });
 
 /** Fetches assets by exact RID, in the order asked. Unknown RIDs are skipped. */
@@ -126,20 +110,10 @@ export const fetchAnyAssetByRid = async (ds: ResourceClient, rid: string): Promi
   return (await fetchAssetsByRid(ds, [rid]))[0] ?? null;
 };
 
-/** Searches all assets, including those without supported data scopes. */
+/** Searches all assets, including those without supported data scopes: up to 50 that match any word of
+ *  the text, best title match first, or the newest assets when the text is empty. */
 export const searchAllAssets = async (ds: ResourceClient, searchText: string): Promise<Asset[]> => {
-  const response = await ds.resource(resourceRoutes.searchAssets, {
-    query: {
-      searchText: searchText || '',
-      type: 'searchText',
-    },
-    sort: {
-      field: 'CREATED_AT',
-      isDescending: false,
-    },
-    pageSize: 50,
-  });
-
+  const response = await ds.resource(resourceRoutes.searchAssets, { searchText });
   return response?.results ?? [];
 };
 

@@ -248,7 +248,7 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assetRid := "ri.scout.main.asset.prepare1"
 			dataSourceRid := "ri.scout.main.data-source.ds1"
-			server := newTestAssetServer(t, map[string]SingleAssetResponse{
+			server := newTestAssetServer(t, map[string]assetItem{
 				assetRid: {
 					Rid:   assetRid,
 					Title: "Test Asset",
@@ -272,8 +272,8 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 				},
 			}
 			ds := withCatalog(&Datasource{
-				datasourceService:  mockDS,
-				resourceHTTPClient: server.Client(),
+				datasourceService: mockDS,
+				assetService:      newTestAssetService(server.URL),
 			})
 			config := &models.PluginSettings{
 				BaseUrl: server.URL,
@@ -346,7 +346,7 @@ func TestPrepareQueryInfersChannelUnit(t *testing.T) {
 	)
 	setupServer := func(t *testing.T) *httptest.Server {
 		dsRidRef := dataSourceRid
-		return newTestAssetServer(t, map[string]SingleAssetResponse{
+		return newTestAssetServer(t, map[string]assetItem{
 			assetRid: {
 				Rid:   assetRid,
 				Title: "Test Asset",
@@ -423,7 +423,7 @@ func TestPrepareQueryInfersChannelUnit(t *testing.T) {
 			mockDS := &mockDatasourceService{
 				searchChannelsResponse: datasourceapi.SearchChannelsResponse{Results: tt.searchChannels},
 			}
-			ds := withCatalog(&Datasource{datasourceService: mockDS, resourceHTTPClient: server.Client()})
+			ds := withCatalog(&Datasource{datasourceService: mockDS, assetService: newTestAssetService(server.URL)})
 			config := &models.PluginSettings{
 				BaseUrl: server.URL,
 				Secrets: &models.SecretPluginSettings{AuthToken: "test-key"},

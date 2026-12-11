@@ -144,7 +144,7 @@ func TestBuildEventSearch(t *testing.T) {
 }
 
 func TestExecuteEventQueries(t *testing.T) {
-	assetServer := newTestAssetServer(t, map[string]SingleAssetResponse{testEventAssetA: {Rid: testEventAssetA, Title: "Asset A"}}, nil)
+	assetServer := newTestAssetServer(t, map[string]assetItem{testEventAssetA: {Rid: testEventAssetA, Title: "Asset A"}}, nil)
 	defer assetServer.Close()
 	events := &fakeEventService{events: []event.Event{testEvent(t, "Launch", "d", 0, testEventAssetA)}}
 	ds := newTestDatasource(assetServer.URL, nil, nil)

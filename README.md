@@ -309,7 +309,7 @@ With Backend Plugin (Go + TypeScript): The backend plugin uses `/resources/` end
   ```sh
   curl -s -X POST "http://localhost:3000/api/datasources/uid/{UID}/resources/search-assets" \
     -H 'Content-Type: application/json' \
-    -d '{"query":{"type":"searchText","searchText":""},"sort":{"field":"CREATED_AT","isDescending":true},"pageSize":10}' | jq
+    -d '{"searchText":"engine"}' | jq
   ```
 
 - Find Your Datasource

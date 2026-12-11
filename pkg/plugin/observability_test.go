@@ -13,9 +13,11 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	authapi "github.com/nominal-io/nominal-api-go/authentication/api"
+	assetservice "github.com/nominal-io/nominal-api-go/scout/assets"
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
 	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
+	conjureerrors "github.com/palantir/conjure-go-runtime/v2/conjure-go-contract/errors"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/uuid"
 )
@@ -172,71 +174,6 @@ func TestFormatUserError_StatusOnlyError(t *testing.T) {
 	}
 }
 
-func TestInstanceIDFromError_ReadsFromAPIError(t *testing.T) {
-	const id = "abcd1234-5678-90ab-cdef-000000000001"
-	apiErr := newAPIError(http.StatusInternalServerError, []byte(conjureErrorBody(id)))
-	if got := instanceIDFromError(apiErr); got != id {
-		t.Errorf("instanceIDFromError(*apiError) = %q, want %q", got, id)
-	}
-	if got := instanceIDFromError(errors.New("no instance id here")); got != "" {
-		t.Errorf("instanceIDFromError(plain) = %q, want empty", got)
-	}
-	if got := instanceIDFromError(nil); got != "" {
-		t.Errorf("instanceIDFromError(nil) = %q, want empty", got)
-	}
-}
-
-func TestErrorFieldsFromConjure_FromAPIError(t *testing.T) {
-	const id = "55555555-6666-7777-8888-999999999999"
-	apiErr := newAPIError(http.StatusInternalServerError, []byte(conjureErrorBody(id)))
-	asMap := keyValueSliceToMap(errorFieldsFromConjure(apiErr))
-
-	if got := asMap["error_instance_id"]; got != id {
-		t.Errorf("error_instance_id = %v, want %s", got, id)
-	}
-	if got := asMap["error_code"]; got != "INTERNAL" {
-		t.Errorf("error_code = %v, want INTERNAL", got)
-	}
-	if got := asMap["error_name"]; got != "Default:Internal" {
-		t.Errorf("error_name = %v, want Default:Internal", got)
-	}
-}
-
-// TestAPIError_NoBodyLeak guards the leak-fix invariant: even when the upstream
-// Conjure body carries `parameters` with user-supplied values, *apiError must
-// never render them via Error(). Logging callers do `"error", err`, so anything
-// in Error() lands in logs — keeping `parameters` out of Error() is what makes
-// the structured-fields path safe to share with the signing-reviewer constraint.
-func TestAPIError_NoBodyLeak(t *testing.T) {
-	const id = "deadbeef-1111-2222-3333-444444444444"
-	const userValue = "secret-user-input-do-not-log"
-	body := `{
-		"errorCode": "INVALID_ARGUMENT",
-		"errorName": "Default:InvalidArgument",
-		"errorInstanceId": "` + id + `",
-		"parameters": {"value": "` + userValue + `"}
-	}`
-	apiErr := newAPIError(http.StatusBadRequest, []byte(body))
-
-	if strings.Contains(apiErr.Error(), userValue) {
-		t.Errorf("apiError.Error() leaked user-supplied parameter value: %q", apiErr.Error())
-	}
-	if !strings.Contains(apiErr.Error(), id) {
-		t.Errorf("apiError.Error() should include instance ID, got %q", apiErr.Error())
-	}
-}
-
-func TestAPIError_UnstructuredBodyDroppedFromError(t *testing.T) {
-	// Non-Conjure response — body should not surface via Error() at all.
-	apiErr := newAPIError(http.StatusBadGateway, []byte("<html>upstream proxy says no</html>"))
-	if strings.Contains(apiErr.Error(), "html") || strings.Contains(apiErr.Error(), "proxy") {
-		t.Errorf("apiError.Error() leaked non-Conjure body: %q", apiErr.Error())
-	}
-	if got := apiErr.Error(); got != "API returned status 502" {
-		t.Errorf("apiError.Error() = %q, want %q", got, "API returned status 502")
-	}
-}
-
 // conjureHTTP401NoBody returns the error a Conjure client produces when the
 // server (or a proxy in front of it) responds 401 with an empty body — a
 // werror with statusCode=401 rather than a typed conjureerrors.Error.
@@ -258,14 +195,7 @@ func conjureHTTP401NoBody(t *testing.T) error {
 }
 
 func TestClassifyConnectionError(t *testing.T) {
-	const id = "11111111-1111-1111-1111-111111111111"
-	apiErrWithStatus := func(status int, code, name string) error {
-		return newAPIError(status, []byte(`{
-			"errorCode": "`+code+`",
-			"errorName": "`+name+`",
-			"errorInstanceId": "`+id+`"
-		}`))
-	}
+	unauthorized, internal := conjureerrors.NewUnauthorized(), conjureerrors.NewInternal()
 
 	cases := []struct {
 		name        string
@@ -274,15 +204,15 @@ func TestClassifyConnectionError(t *testing.T) {
 		wantStatus  int
 	}{
 		{
-			name:        "apiError status 401 -> auth message",
-			err:         apiErrWithStatus(http.StatusUnauthorized, "UNAUTHORIZED", "Default:Unauthorized"),
-			wantMessage: "Invalid API key - authentication failed (errorInstanceId: " + id + ")",
+			name:        "Conjure 401 -> auth message",
+			err:         unauthorized,
+			wantMessage: "Invalid API key - authentication failed (errorInstanceId: " + unauthorized.InstanceID().String() + ")",
 			wantStatus:  http.StatusUnauthorized,
 		},
 		{
-			name:        "apiError non-401 status falls to generic",
-			err:         apiErrWithStatus(http.StatusInternalServerError, "INTERNAL", "Default:Internal"),
-			wantMessage: "Failed to connect to Nominal API (errorInstanceId: " + id + ")",
+			name:        "Conjure non-401 status falls to generic",
+			err:         internal,
+			wantMessage: "Failed to connect to Nominal API (errorInstanceId: " + internal.InstanceID().String() + ")",
 			wantStatus:  http.StatusServiceUnavailable,
 		},
 		{
@@ -359,9 +289,9 @@ func TestEntryPointsSeedRequestIdentity(t *testing.T) {
 			DecryptedSecureJSONData: map[string]string{"apiKey": "x"},
 		}
 		ds := withCatalog(&Datasource{
-			settings:           settings,
-			authService:        authapi.NewAuthenticationServiceV2Client(conjureClient),
-			resourceHTTPClient: &http.Client{Transport: newUserAgentTransport(http.DefaultTransport)},
+			settings:     settings,
+			authService:  authapi.NewAuthenticationServiceV2Client(conjureClient),
+			assetService: assetservice.NewAssetServiceClient(conjureClient),
 		})
 		return ds, settings
 	}
@@ -548,9 +478,9 @@ func TestCancelledResourceRequestIsNotLoggedAsError(t *testing.T) {
 		wantLogs  int32
 	}{
 		{"cancelled channel search", "channels", `{"dataSourceRids":["ri.catalog.main.dataset.a"]}`, true, 0},
-		{"cancelled asset search", "search-assets", `{"query":{"type":"searchText","searchText":""}}`, true, 0},
+		{"cancelled asset search", "search-assets", `{"searchText":""}`, true, 0},
 		{"failed channel search", "channels", `{"dataSourceRids":["ri.catalog.main.dataset.a"]}`, false, 1},
-		{"failed asset search", "search-assets", `{"query":{"type":"searchText","searchText":""}}`, false, 1},
+		{"failed asset search", "search-assets", `{"searchText":""}`, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := countErrorLogs(t)
@@ -561,6 +491,7 @@ func TestCancelledResourceRequestIsNotLoggedAsError(t *testing.T) {
 				defer cancel()
 			}
 			ds := newTestDatasource(srv.URL, &mockAuthService{}, datasourceservice.NewDataSourceServiceClient(conjureClient))
+			ds.nominalCatalog.assetService = assetservice.NewAssetServiceClient(conjureClient)
 			err := ds.CallResource(ctx, &backend.CallResourceRequest{Path: tc.path, Method: http.MethodPost, Body: []byte(tc.body)},
 				backend.CallResourceResponseSenderFunc(func(*backend.CallResourceResponse) error { return nil }))
 			if err != nil || logger.errors.Load() != tc.wantLogs {
