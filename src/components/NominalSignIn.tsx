@@ -25,7 +25,7 @@ export function NominalSignIn({ datasource, onSignedIn }: Props) {
 
   const signIn = useCallback(async () => {
     setError(undefined);
-    const popup = window.open('', 'nominal-sign-in', 'width=520,height=680');
+    const popup = window.open('', 'nominal-nominalds-datasource.sign-in', 'width=520,height=680');
     if (!popup) {
       setError('Allow popups for this site to sign in to Nominal.');
       return;

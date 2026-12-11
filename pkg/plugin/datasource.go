@@ -415,6 +415,6 @@ func (d *Datasource) CallResource(ctx context.Context, req *backend.CallResource
 	ctx = contextWithPluginRequestIdentity(ctx, req.PluginContext)
 	ctx = withGrafanaUser(ctx, req.GetHTTPHeader(backend.GrafanaUserSignInTokenHeaderName))
 	log.DefaultLogger.Debug("=== CallResource called ===")
-	log.DefaultLogger.Debug("CallResource called", "path", req.Path, "method", req.Method, "url", req.URL)
+	log.DefaultLogger.Debug("CallResource called", "path", req.Path, "method", req.Method)
 	return newNominalResourceHandler(d).Handle(ctx, req, sender)
 }

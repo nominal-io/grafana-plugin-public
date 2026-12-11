@@ -54,7 +54,7 @@ import { ridType, ridValueCount } from './utils/rid';
 import { adhocRows } from './utils/adhocFilters';
 import { expandTemplateValues, interpolateRegex, interpolateTagFilters, isAllSelected } from './utils/templateValues';
 
-const SIGN_IN_REDIRECT_KEY = 'nominal-sign-in-redirect';
+const SIGN_IN_REDIRECT_KEY = 'nominal-nominalds-datasource.sign-in-redirect';
 
 function shouldRedirectToLogin(request: DataQueryRequest<NominalQuery>): boolean {
   const params = new URLSearchParams(window.location.search);
