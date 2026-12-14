@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.17.2](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.17.1...nominal-grafana-plugin@0.17.2) (2026-12-14)
+
+
+### Performance
+
+* look up the channel types of a request's queries in one call instead of one channel search per channel, and take units from the query results, so dashboards make far fewer calls to Nominal ([#331](https://github.com/nominal-io/grafana-plugin-public/issues/331))
+* fetch the runs of several queries in one call ([#332](https://github.com/nominal-io/grafana-plugin-public/issues/332))
+
+
+### Bug Fixes
+
+* key Nominal sign-ins on the Grafana org, login and user, so anonymous viewers can't sign in and alert rules can't use a data source with Nominal sign-in ([#306](https://github.com/nominal-io/grafana-plugin-public/issues/306))
+* ask Grafana Enterprise and Cloud not to cache queries and lookups on data sources with Nominal sign-in ([#307](https://github.com/nominal-io/grafana-plugin-public/issues/307))
+* keep OAuth response text out of logs, the health check and the sign-in error page, and prefix browser storage keys with the plugin ID ([#329](https://github.com/nominal-io/grafana-plugin-public/issues/329))
+
+
+### Chores
+
+* **deps:** update Go to 1.27.5 and other Go dependencies ([#295](https://github.com/nominal-io/grafana-plugin-public/issues/295), [#335](https://github.com/nominal-io/grafana-plugin-public/issues/335), [#336](https://github.com/nominal-io/grafana-plugin-public/issues/336))
+
 ## [0.17.1](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.17.0...nominal-grafana-plugin@0.17.1) (2026-12-10)
 
 
