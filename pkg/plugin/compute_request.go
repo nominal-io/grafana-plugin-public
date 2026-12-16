@@ -161,27 +161,47 @@ func (e *NominalQueryExecution) buildSeriesPlan(qm NominalQueryModel, timeRange 
 	}
 }
 
-// numericInput returns the numeric series a query reads: the channel, or one field of a struct
-// channel. Rows where the field is missing or not a number are left out.
+// numericInput returns the numeric series a query reads: the channel, one field of a struct
+// channel, or one element of an array channel. Rows where the field is missing or not a number,
+// or the array has no element at the index, are left out.
 func numericInput(qm NominalQueryModel, sel computeapi1.SelectSeries) computeapi1.NumericSeries {
-	if qm.ChannelDataType != ChannelDataTypeStruct {
-		return computeapi1.NewNumericSeriesFromSelectNumeric(sel)
+	switch qm.ChannelDataType {
+	case ChannelDataTypeStruct:
+		return computeapi1.NewNumericSeriesFromExtractFromStruct(computeapi1.ExtractNumericFromStructSeries{
+			Input:     computeapi1.NewStructSeriesFromSelectStruct(sel),
+			FieldPath: structFieldPath(qm),
+		})
+	case ChannelDataTypeDoubleArray:
+		return computeapi1.NewNumericSeriesFromSelect1dArrayIndex(computeapi1.SelectIndexFrom1dNumericArraySeries{
+			Input: computeapi1.NewNumeric1dArraySeriesFromSelectNumeric1dArray(sel),
+			Index: arrayIndexConstant(qm),
+		})
 	}
-	return computeapi1.NewNumericSeriesFromExtractFromStruct(computeapi1.ExtractNumericFromStructSeries{
-		Input:     computeapi1.NewStructSeriesFromSelectStruct(sel),
-		FieldPath: structFieldPath(qm),
-	})
+	return computeapi1.NewNumericSeriesFromSelectNumeric(sel)
 }
 
-// enumInput returns the string series a query reads: the channel, or one field of a struct channel.
+// enumInput returns the string series a query reads: the channel, one field of a struct channel,
+// or one element of an array channel.
 func enumInput(qm NominalQueryModel, sel computeapi1.SelectSeries) computeapi1.EnumSeries {
-	if qm.ChannelDataType != ChannelDataTypeStruct {
-		return computeapi1.NewEnumSeriesFromSelectEnum(sel)
+	switch qm.ChannelDataType {
+	case ChannelDataTypeStruct:
+		return computeapi1.NewEnumSeriesFromExtractFromStruct(computeapi1.ExtractEnumFromStructSeries{
+			Input:     computeapi1.NewStructSeriesFromSelectStruct(sel),
+			FieldPath: structFieldPath(qm),
+		})
+	case ChannelDataTypeStringArray:
+		return computeapi1.NewEnumSeriesFromSelect1dArrayIndex(computeapi1.SelectIndexFrom1dEnumArraySeries{
+			Input: computeapi1.NewEnum1dArraySeriesFromSelectEnum1dArray(sel),
+			Index: arrayIndexConstant(qm),
+		})
 	}
-	return computeapi1.NewEnumSeriesFromExtractFromStruct(computeapi1.ExtractEnumFromStructSeries{
-		Input:     computeapi1.NewStructSeriesFromSelectStruct(sel),
-		FieldPath: structFieldPath(qm),
-	})
+	return computeapi1.NewEnumSeriesFromSelectEnum(sel)
+}
+
+// arrayIndexConstant is the query's array index, which finishComputeQuery has checked.
+func arrayIndexConstant(qm NominalQueryModel) computeapi.IntegerConstant {
+	index, _ := qm.arrayIndex()
+	return computeapi.NewIntegerConstantFromLiteral(index)
 }
 
 func structFieldPath(qm NominalQueryModel) []computeapi.StringConstant {
