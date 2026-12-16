@@ -27,6 +27,7 @@ import { useNominalQueryBuilder } from './queryBuilder/useNominalQueryBuilder';
 import type { SourceMode } from './queryBuilder/queryBuilderTypes';
 import { isRunnable } from './queryBuilder/useAggregationRun';
 import { toAggregationComboboxOptions, toChannelOption } from './queryBuilder/queryBuilderOptions';
+import { useSearchPause } from './queryBuilder/searchPause';
 import { SqlQueryEditor } from './SqlQueryEditor';
 import { TagSection } from './TagFilterRows';
 import { LogSearch } from './LogSearch';
@@ -208,6 +209,10 @@ function BuilderQueryEditor({
     () => toAggregationComboboxOptions(aggregation.aggregationState.options),
     [aggregation.aggregationState.options]
   );
+  const datasetSearch = useSearchPause(dataset.datasetOptions);
+  const assetSearch = useSearchPause(asset.assetOptions);
+  const runSearch = useSearchPause(run.runOptions);
+  const channelSearch = useSearchPause(channel.channelOptions);
 
   return (
     <div className={styles.root}>
@@ -218,48 +223,59 @@ function BuilderQueryEditor({
           )}
           <Stack gap={1} direction="row" wrap alignItems="center" data-testid="query-editor-asset-scope-row">
             {mode === 'dataset' ? (
-              <InlineField label="Dataset" labelWidth={8} invalid={!!dataset.datasetError} error={dataset.datasetError}>
-                <Combobox
-                  key="dataset"
-                  id="nominal-query-dataset-picker"
-                  value={dataset.datasetSelectValue}
-                  options={dataset.datasetOptions}
-                  onChange={(selection) => dataset.selectDataset(selection.value)}
-                  placeholder="Search datasets or paste a RID..."
-                  isClearable={false}
-                  {...COMBOBOX_PROPS}
-                  data-testid="dataset-combobox"
-                />
-              </InlineField>
+              <div {...datasetSearch.wrapper}>
+                <InlineField
+                  label="Dataset"
+                  labelWidth={8}
+                  invalid={!!dataset.datasetError}
+                  error={dataset.datasetError}
+                >
+                  <Combobox
+                    key="dataset"
+                    id="nominal-query-dataset-picker"
+                    value={dataset.datasetSelectValue}
+                    options={datasetSearch.options}
+                    onChange={(selection) => dataset.selectDataset(selection.value)}
+                    placeholder="Search datasets or paste a RID..."
+                    isClearable={false}
+                    {...COMBOBOX_PROPS}
+                    data-testid="dataset-combobox"
+                  />
+                </InlineField>
+              </div>
             ) : (
-              <InlineField label="Asset" labelWidth={8} invalid={!!asset.assetError} error={asset.assetError}>
-                <Combobox
-                  key="asset"
-                  id="nominal-query-asset-picker"
-                  value={asset.assetSelectValue}
-                  options={asset.assetOptions}
-                  onChange={(selection) => asset.selectAsset(selection?.value ?? '')}
-                  placeholder={asset.assetPlaceholder ?? 'Search assets or paste a RID...'}
-                  isClearable
-                  {...COMBOBOX_PROPS}
-                  data-testid="asset-combobox"
-                />
-              </InlineField>
+              <div {...assetSearch.wrapper}>
+                <InlineField label="Asset" labelWidth={8} invalid={!!asset.assetError} error={asset.assetError}>
+                  <Combobox
+                    key="asset"
+                    id="nominal-query-asset-picker"
+                    value={asset.assetSelectValue}
+                    options={assetSearch.options}
+                    onChange={(selection) => asset.selectAsset(selection?.value ?? '')}
+                    placeholder={asset.assetPlaceholder ?? 'Search assets or paste a RID...'}
+                    isClearable
+                    {...COMBOBOX_PROPS}
+                    data-testid="asset-combobox"
+                  />
+                </InlineField>
+              </div>
             )}
             {mode === 'asset' && (
-              <InlineField label="Run" labelWidth={8} invalid={!!run.runError} error={run.runError}>
-                <Combobox
-                  key="run"
-                  id="nominal-query-run-picker"
-                  value={run.runSelectValue}
-                  options={run.runOptions}
-                  onChange={(selection) => run.selectRun(selection?.value ?? '')}
-                  placeholder={query.assetRid ? 'Any run' : 'Search runs or paste a RID...'}
-                  isClearable
-                  {...COMBOBOX_PROPS}
-                  data-testid="run-combobox"
-                />
-              </InlineField>
+              <div {...runSearch.wrapper}>
+                <InlineField label="Run" labelWidth={8} invalid={!!run.runError} error={run.runError}>
+                  <Combobox
+                    key="run"
+                    id="nominal-query-run-picker"
+                    value={run.runSelectValue}
+                    options={runSearch.options}
+                    onChange={(selection) => run.selectRun(selection?.value ?? '')}
+                    placeholder={query.assetRid ? 'Any run' : 'Search runs or paste a RID...'}
+                    isClearable
+                    {...COMBOBOX_PROPS}
+                    data-testid="run-combobox"
+                  />
+                </InlineField>
+              </div>
             )}
             {mode === 'dataset' && dataset.searchTruncated && (
               <span className={styles.searchNotice}>More datasets may match. Refine your search.</span>
@@ -284,24 +300,26 @@ function BuilderQueryEditor({
           {source.complete && (
             <Stack gap={1} direction="row" wrap alignItems="center" data-testid="query-editor-channel-aggregation-row">
               {source.canSearchChannels && (
-                <InlineField label="Channel" labelWidth={8}>
-                  {/*
-                    TODO: show the channel type with Combobox prefixIcon. On Grafana 12.4, Icon keeps
-                    drawing its first glyph when the name changes while that SVG is still loading, as
-                    it does when the type is inferred right after the editor opens.
-                  */}
-                  <Combobox
-                    id="nominal-query-channel-picker"
-                    key={source.channelPickerKey}
-                    value={channel.channelSelectValue}
-                    onChange={(selection) => channel.selectChannel(toChannelOption(selection))}
-                    options={channel.channelOptions}
-                    placeholder="Search for channel..."
-                    isClearable={false}
-                    {...COMBOBOX_PROPS}
-                    data-testid="channel-combobox"
-                  />
-                </InlineField>
+                <div {...channelSearch.wrapper}>
+                  <InlineField label="Channel" labelWidth={8}>
+                    {/*
+                      TODO: show the channel type with Combobox prefixIcon. On Grafana 12.4, Icon keeps
+                      drawing its first glyph when the name changes while that SVG is still loading, as
+                      it does when the type is inferred right after the editor opens.
+                    */}
+                    <Combobox
+                      id="nominal-query-channel-picker"
+                      key={source.channelPickerKey}
+                      value={channel.channelSelectValue}
+                      onChange={(selection) => channel.selectChannel(toChannelOption(selection))}
+                      options={channelSearch.options}
+                      placeholder="Search for channel..."
+                      isClearable={false}
+                      {...COMBOBOX_PROPS}
+                      data-testid="channel-combobox"
+                    />
+                  </InlineField>
+                </div>
               )}
 
               {query?.channel && (

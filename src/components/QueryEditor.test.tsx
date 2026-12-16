@@ -87,6 +87,11 @@ jest.mock('@grafana/ui', () => {
   };
 });
 
+jest.mock('./queryBuilder/searchPause', () => ({
+  // These tests call the loaders directly; searchPause.test.tsx covers the pause.
+  useSearchPause: (load: unknown) => ({ options: load }),
+}));
+
 jest.mock('./NominalSignIn', () => ({
   NominalSignIn: ({ datasource, onSignedIn }: { datasource: any; onSignedIn: () => void }) =>
     datasource.usesOAuth ? (
