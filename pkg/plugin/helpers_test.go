@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,12 +25,15 @@ import (
 	authapi "github.com/nominal-io/nominal-api-go/authentication/api"
 	datasourceapi "github.com/nominal-io/nominal-api-go/datasource/api"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
+	assetservice "github.com/nominal-io/nominal-api-go/scout/assets"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	computeapi1 "github.com/nominal-io/nominal-api-go/scout/compute/api1"
 	datasourceservice "github.com/nominal-io/nominal-api-go/scout/datasource"
 	tagapi "github.com/nominal-io/nominal-api-go/scout/tag/api"
 	"github.com/nominal-io/nominal-api-go/timeseries/channelmetadata"
 	channelmetadataapi "github.com/nominal-io/nominal-api-go/timeseries/channelmetadata/api"
+	conjurehttpclient "github.com/palantir/conjure-go-runtime/v2/conjure-go-client/httpclient"
+	conjureerrors "github.com/palantir/conjure-go-runtime/v2/conjure-go-contract/errors"
 	"github.com/palantir/pkg/bearertoken"
 	"github.com/palantir/pkg/safelong"
 	"github.com/palantir/pkg/uuid"
@@ -264,7 +268,7 @@ func callResourceAndCapture(t *testing.T, ds *Datasource, req *backend.CallResou
 	return captured
 }
 
-func newTestAssetServer(t *testing.T, assets map[string]SingleAssetResponse, searchResults []AssetResponse) *httptest.Server {
+func newTestAssetServer(t *testing.T, assets map[string]assetItem, searchResults []assetSearchPage) *httptest.Server {
 	t.Helper()
 	server, _ := newCountingAssetServer(t, assets, searchResults)
 	return server
@@ -272,7 +276,8 @@ func newTestAssetServer(t *testing.T, assets map[string]SingleAssetResponse, sea
 
 // newCountingAssetServer is newTestAssetServer plus a count of batch asset
 // lookups, for tests that assert how often the backend was actually reached.
-func newCountingAssetServer(t *testing.T, assets map[string]SingleAssetResponse, searchResults []AssetResponse) (*httptest.Server, *atomic.Int64) {
+// Every search gets the first of searchResults.
+func newCountingAssetServer(t *testing.T, assets map[string]assetItem, searchResults []assetSearchPage) (*httptest.Server, *atomic.Int64) {
 	t.Helper()
 	var assetFetches atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -287,26 +292,86 @@ func newCountingAssetServer(t *testing.T, assets map[string]SingleAssetResponse,
 				http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
 				return
 			}
-			result := make(map[string]SingleAssetResponse)
+			result := make(map[string]any)
 			for _, rid := range rids {
 				if asset, ok := assets[rid]; ok {
-					result[rid] = asset
+					result[rid] = assetJSON(asset)
 				}
 			}
 			json.NewEncoder(w).Encode(result)
 
 		case "/scout/v1/search-assets":
+			var page assetSearchPage
 			if len(searchResults) > 0 {
-				json.NewEncoder(w).Encode(searchResults[0])
-			} else {
-				json.NewEncoder(w).Encode(AssetResponse{})
+				page = searchResults[0]
 			}
+			json.NewEncoder(w).Encode(page)
 
 		default:
 			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 		}
 	}))
 	return server, &assetFetches
+}
+
+// assetSearchPage is one page from the fake search-assets endpoint.
+type assetSearchPage struct {
+	Results       []assetItem
+	NextPageToken string
+}
+
+func (p assetSearchPage) MarshalJSON() ([]byte, error) {
+	results := make([]any, len(p.Results))
+	for i, asset := range p.Results {
+		results[i] = assetJSON(asset)
+	}
+	body := map[string]any{"results": results}
+	if p.NextPageToken != "" {
+		body["nextPageToken"] = p.NextPageToken
+	}
+	return json.Marshal(body)
+}
+
+// assetJSON encodes an asset the way the asset API does. A fixture data source without a RID gets a
+// placeholder one, because the API always sends it.
+func assetJSON(asset assetItem) map[string]any {
+	scopes := make([]any, len(asset.DataScopes))
+	for i, scope := range asset.DataScopes {
+		source := scope.DataSource
+		sourceRid, ok := dataSourceRidFor(source)
+		if !ok {
+			sourceRid = "ri.test.main." + strings.ToLower(source.Type) + ".placeholder"
+		}
+		scopes[i] = map[string]any{
+			"dataScopeName": scope.DataScopeName,
+			"dataSource":    map[string]any{"type": source.Type, source.Type: sourceRid},
+		}
+	}
+	return map[string]any{"rid": asset.Rid, "title": asset.Title, "labels": asset.Labels, "dataScopes": scopes}
+}
+
+// newTestAssetService returns an asset API client for a fake server.
+func newTestAssetService(baseURL string, params ...conjurehttpclient.ClientParam) assetservice.AssetServiceClient {
+	client, err := newConjureClient(baseURL, params...)
+	if err != nil {
+		panic(err)
+	}
+	return assetservice.NewAssetServiceClient(client)
+}
+
+// upstreamError is the error a Conjure client returns when the Nominal API answers with status.
+func upstreamError(status int) error {
+	switch status {
+	case http.StatusBadRequest:
+		return conjureerrors.NewInvalidArgument()
+	case http.StatusUnauthorized:
+		return conjureerrors.NewUnauthorized()
+	case http.StatusForbidden:
+		return conjureerrors.NewPermissionDenied()
+	case http.StatusNotFound:
+		return conjureerrors.NewNotFound()
+	}
+	return conjureerrors.NewInternal()
 }
 
 func newTestDatasource(baseURL string, authSvc authapi.AuthenticationServiceV2Client, dsSvc datasourceservice.DataSourceServiceClient) *Datasource {
@@ -316,6 +381,7 @@ func newTestDatasource(baseURL string, authSvc authapi.AuthenticationServiceV2Cl
 			DecryptedSecureJSONData: map[string]string{"apiKey": "test-api-key"},
 		},
 		authService:         authSvc,
+		assetService:        newTestAssetService(baseURL),
 		datasourceService:   dsSvc,
 		resourceHTTPClient:  &http.Client{},
 		defaultSQLWorkspace: newTTLCache[string](catalogCacheTTL),
@@ -327,7 +393,7 @@ func withCatalog(ds *Datasource) *Datasource {
 	if ds.datasourceService == nil {
 		ds.datasourceService = &mockDatasourceService{}
 	}
-	ds.nominalCatalog = newNominalCatalog(ds.resourceHTTPClient, ds.datasourceService, ds.channelMetadata)
+	ds.nominalCatalog = newNominalCatalog(ds.assetService, ds.datasourceService, ds.channelMetadata)
 	ds.templateVariableCatalog = newTemplateVariableCatalog(ds.nominalCatalog)
 	return ds
 }

@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
+	assetapi "github.com/nominal-io/nominal-api-go/scout/asset/api"
 	"github.com/palantir/pkg/rid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -152,23 +154,35 @@ func requirePost(req *backend.CallResourceRequest, sender backend.CallResourceRe
 	return false, jsonErrorResponse(sender, http.StatusMethodNotAllowed, "Method not allowed. Use POST.")
 }
 
+// assetSearchRequest is the body of the search-assets route.
+type assetSearchRequest struct {
+	SearchText string `json:"searchText"`
+	// Query is where a browser tab still running the previous frontend sends the text.
+	Query struct {
+		SearchText string `json:"searchText"`
+	} `json:"query"`
+}
+
+// handleSearchAssets serves the asset picker: up to pickerAssetLimit assets that match any word of
+// the text, best title match first.
 func (h *NominalResourceHandler) handleSearchAssets(ctx context.Context, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender) error {
 	if ok, err := requirePost(req, sender); !ok {
 		return err
 	}
-	var search map[string]any
+	var search assetSearchRequest
 	if ok, err := decodeResourceJSON(req.Body, sender, &search, "Failed to parse search-assets request body"); !ok {
 		return err
-	}
-	if search == nil {
-		return jsonErrorResponse(sender, http.StatusBadRequest, "Invalid request body")
 	}
 	config, ok, err := h.datasource.loadResourceSettings(ctx, sender, "search-assets: failed to load settings")
 	if !ok {
 		return err
 	}
-	search["query"] = withWorkspaceFilter(search["query"], config.WorkspaceRid)
-	return h.nominalPostResponse(ctx, sender, config, "/scout/v1/search-assets", search)
+	text := cmp.Or(search.SearchText, search.Query.SearchText)
+	assets, err := h.datasource.nominalCatalog.searchAssets(ctx, config, assetapi.NewSearchAssetsQueryFromSearchText(text), pickerAssetLimit, pickerAssetSort)
+	if err != nil {
+		return nominalAPIErrorResponse(sender, err, "search-assets")
+	}
+	return jsonMarshalResponse(sender, http.StatusOK, map[string][]assetItem{"results": assets})
 }
 
 func (h *NominalResourceHandler) handleAssetsByRid(ctx context.Context, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender) error {
@@ -191,7 +205,11 @@ func (h *NominalResourceHandler) handleAssetsByRid(ctx context.Context, req *bac
 	if !ok {
 		return err
 	}
-	return h.nominalPostResponse(ctx, sender, config, "/scout/v1/asset/multiple", rids)
+	assets, err := h.datasource.nominalCatalog.FetchAssetsByRid(ctx, config, rids)
+	if err != nil {
+		return nominalAPIErrorResponse(sender, err, "assets-by-rid")
+	}
+	return jsonMarshalResponse(sender, http.StatusOK, assets)
 }
 
 // ridsRequest is the body of the routes that look items up by RID.
@@ -266,14 +284,15 @@ func grpcErrorResponse(ctx context.Context, sender backend.CallResourceResponseS
 	return nominalErrorResponse(sender, int(code), err, message)
 }
 
-// nominalPostResponse POSTs body to a fixed upstream path under the datasource API
-// key and returns the upstream JSON body unchanged. Upstream error statuses
-// are passed through, with the errorInstanceId appended to the message.
-func (h *NominalResourceHandler) nominalPostResponse(ctx context.Context, sender backend.CallResourceResponseSender, config *models.PluginSettings, upstreamPath string, body any) error {
-	responseBody, err := h.datasource.nominalCatalog.postNominalJSON(ctx, config, upstreamPath, body)
-	if err != nil {
-		logErrorWithConjureFields("Nominal API request failed", err, "path", upstreamPath)
-		return nominalErrorResponse(sender, upstreamStatus(err), err, appendInstanceID("Nominal API request failed", err))
+// nominalAPIErrorResponse logs a failed Nominal API call and replies with the status Nominal
+// answered with. A call the plugin's own deadline cut off gets 504, and any other call without an
+// answer gets 502. A 5xx that the API client retried until the deadline keeps its status, because the
+// client returns the last answer.
+func nominalAPIErrorResponse(sender backend.CallResourceResponseSender, err error, route string) error {
+	logErrorWithConjureFields("Nominal API request failed", err, "route", route)
+	httpStatus := upstreamStatus(err)
+	if extractErrorDetails(err).Status == 0 && errors.Is(err, context.DeadlineExceeded) {
+		httpStatus = http.StatusGatewayTimeout
 	}
-	return jsonBytesResponse(sender, http.StatusOK, responseBody)
+	return nominalErrorResponse(sender, httpStatus, err, appendInstanceID("Nominal API request failed", err))
 }

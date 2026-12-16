@@ -21,11 +21,8 @@ const assetA: Asset = {
     {
       dataScopeName: 'default',
       dataSource: { type: 'dataset', dataset: 'ri.scout.main.dataset.a' },
-      timestampType: 'ABSOLUTE',
-      seriesTags: {},
     },
   ],
-  properties: {},
 };
 
 const assetB: Asset = {

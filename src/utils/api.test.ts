@@ -9,6 +9,7 @@ import {
   getSupportedScopeNames,
   getSupportedScopes,
   resolveDataSourceRids,
+  searchAssets,
 } from './api';
 
 const VALID_RID = 'ri.scout.main.asset.abc-123';
@@ -23,8 +24,6 @@ beforeEach(() => {
 const scope = (name: string, dataSource: DataScope['dataSource']): DataScope => ({
   dataScopeName: name,
   dataSource,
-  timestampType: 'ABSOLUTE',
-  seriesTags: {},
 });
 
 const buildAsset = (overrides: Partial<Asset> = {}): Asset => ({
@@ -46,14 +45,14 @@ describe('getDataSourceRid', () => {
   });
 
   it('returns undefined for type=video (unsupported)', () => {
-    expect(getDataSourceRid({ type: 'video', video: 'ri.video.x' })).toBeUndefined();
+    expect(getDataSourceRid({ type: 'video' })).toBeUndefined();
   });
 });
 
 describe('getSupportedScopes / getSupportedScopeNames', () => {
   const supported = scope('ds1', { type: 'dataset', dataset: 'ri.dataset.a' });
   const connection = scope('ds2', { type: 'connection', connection: 'ri.conn.b' });
-  const unsupported = scope('vid', { type: 'video', video: 'ri.video.c' });
+  const unsupported = scope('vid', { type: 'video' });
 
   it('keeps dataset/connection/logSet scopes and drops video', () => {
     const asset = buildAsset({ dataScopes: [supported, connection, unsupported] });
@@ -74,7 +73,7 @@ describe('getSupportedScopes / getSupportedScopeNames', () => {
 describe('resolveDataSourceRids', () => {
   const dataset = scope('ds1', { type: 'dataset', dataset: 'ri.dataset.a' });
   const connection = scope('ds2', { type: 'connection', connection: 'ri.conn.b' });
-  const video = scope('ds3', { type: 'video', video: 'ri.video.c' });
+  const video = scope('ds3', { type: 'video' });
 
   it('returns rids for all supported scopes when no filter is given', () => {
     const asset = buildAsset({ dataScopes: [dataset, connection] });
@@ -109,7 +108,6 @@ describe('createBasicAsset', () => {
       title: 'Placeholder',
       labels: [],
       dataScopes: [],
-      properties: {},
     });
   });
 });
@@ -157,6 +155,20 @@ describe('fetchAnyAssetByRid', () => {
     post.mockRejectedValue(new Error('Network error'));
 
     await expect(fetchAnyAssetByRid(ds, VALID_RID)).rejects.toThrow('Network error');
+  });
+});
+
+describe('searchAssets', () => {
+  it('sends only the text and keeps the assets with a supported scope', async () => {
+    const supported = buildAsset({
+      rid: 'ri.scout.main.asset.a',
+      dataScopes: [scope('s', { type: 'dataset', dataset: 'ri.d' })],
+    });
+    const videoOnly = buildAsset({ rid: 'ri.scout.main.asset.b', dataScopes: [scope('v', { type: 'video' })] });
+    post.mockResolvedValue({ results: [supported, videoOnly] });
+
+    expect(await searchAssets(ds, 'test stand')).toEqual([supported]);
+    expect(post).toHaveBeenCalledWith('search-assets', { searchText: 'test stand' });
   });
 });
 

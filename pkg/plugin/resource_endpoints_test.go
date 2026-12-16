@@ -131,9 +131,9 @@ func TestHandleChannelsSearch(t *testing.T) {
 
 func TestHandleAssetsVariable(t *testing.T) {
 	t.Run("returns assets with dataset or connection data sources in text/value format", func(t *testing.T) {
-		searchResults := []AssetResponse{
+		searchResults := []assetSearchPage{
 			{
-				Results: []AssetSearchResult{
+				Results: []assetItem{
 					{
 						Rid:   "ri.scout.main.asset.1",
 						Title: "Asset With Dataset",
@@ -199,9 +199,9 @@ func TestHandleAssetsVariable(t *testing.T) {
 	})
 
 	t.Run("respects maxResults", func(t *testing.T) {
-		assets := make([]AssetSearchResult, 5)
+		assets := make([]assetItem, 5)
 		for i := range assets {
-			assets[i] = AssetSearchResult{
+			assets[i] = assetItem{
 				Rid:   fmt.Sprintf("ri.scout.main.asset.%d", i),
 				Title: fmt.Sprintf("Asset %d", i),
 				DataScopes: []AssetDataScope{
@@ -209,7 +209,7 @@ func TestHandleAssetsVariable(t *testing.T) {
 				},
 			}
 		}
-		searchResults := []AssetResponse{{Results: assets}}
+		searchResults := []assetSearchPage{{Results: assets}}
 
 		server := newTestAssetServer(t, nil, searchResults)
 		defer server.Close()
@@ -233,7 +233,7 @@ func TestHandleAssetsVariable(t *testing.T) {
 	})
 
 	t.Run("handles empty body with defaults", func(t *testing.T) {
-		server := newTestAssetServer(t, nil, []AssetResponse{{Results: nil}})
+		server := newTestAssetServer(t, nil, []assetSearchPage{{Results: nil}})
 		defer server.Close()
 
 		ds := newTestDatasource(server.URL, &mockAuthService{}, &mockDatasourceService{})
@@ -274,9 +274,15 @@ func TestHandleAssetsVariablePagination(t *testing.T) {
 				if reqBody["pageSize"] != float64(1000) {
 					t.Errorf("pageSize = %v, want 1000", reqBody["pageSize"])
 				}
-				results := make([]AssetSearchResult, 1000)
+				sort, _ := json.Marshal(reqBody["sort"])
+				query, _ := json.Marshal(reqBody["query"])
+				wantQuery := `{"and":[{"exactSubstring":"turbine","type":"exactSubstring"},{"exactSubstring":"north","type":"exactSubstring"}],"type":"and"}`
+				if string(sort) != `{"field":"CREATED_AT","isDescending":false}` || string(query) != wantQuery {
+					t.Errorf("sort = %s, query = %s; want CREATED_AT ascending and every word required", sort, query)
+				}
+				results := make([]assetItem, 1000)
 				for i := range results {
-					results[i] = AssetSearchResult{
+					results[i] = assetItem{
 						Rid:   fmt.Sprintf("ri.scout.main.asset.page1-%d", i),
 						Title: fmt.Sprintf("Page1 Asset %d", i),
 						DataScopes: []AssetDataScope{
@@ -284,14 +290,14 @@ func TestHandleAssetsVariablePagination(t *testing.T) {
 						},
 					}
 				}
-				json.NewEncoder(w).Encode(AssetResponse{Results: results, NextPageToken: "page2token"})
+				json.NewEncoder(w).Encode(assetSearchPage{Results: results, NextPageToken: "page2token"})
 				return
 			}
 
 			// Page 2: return 10 more assets with no next page token
-			results := make([]AssetSearchResult, 10)
+			results := make([]assetItem, 10)
 			for i := range results {
-				results[i] = AssetSearchResult{
+				results[i] = assetItem{
 					Rid:   fmt.Sprintf("ri.scout.main.asset.page2-%d", i),
 					Title: fmt.Sprintf("Page2 Asset %d", i),
 					DataScopes: []AssetDataScope{
@@ -299,13 +305,13 @@ func TestHandleAssetsVariablePagination(t *testing.T) {
 					},
 				}
 			}
-			json.NewEncoder(w).Encode(AssetResponse{Results: results})
+			json.NewEncoder(w).Encode(assetSearchPage{Results: results})
 		}))
 		defer server.Close()
 
 		ds := newTestDatasource(server.URL, &mockAuthService{}, &mockDatasourceService{})
 
-		body, _ := json.Marshal(map[string]interface{}{"maxResults": 2000})
+		body, _ := json.Marshal(map[string]interface{}{"maxResults": 2000, "searchText": "turbine north"})
 		req := &backend.CallResourceRequest{Path: "assets", Method: "POST", Body: body}
 		resp := callResourceAndCapture(t, ds, req)
 		if resp.Status != http.StatusOK {
@@ -337,9 +343,9 @@ func TestHandleAssetsVariablePagination(t *testing.T) {
 			}
 
 			// Always return a full page with a next token
-			results := make([]AssetSearchResult, 50)
+			results := make([]assetItem, 50)
 			for i := range results {
-				results[i] = AssetSearchResult{
+				results[i] = assetItem{
 					Rid:   fmt.Sprintf("ri.scout.main.asset.%d", i),
 					Title: fmt.Sprintf("Asset %d", i),
 					DataScopes: []AssetDataScope{
@@ -347,7 +353,7 @@ func TestHandleAssetsVariablePagination(t *testing.T) {
 					},
 				}
 			}
-			json.NewEncoder(w).Encode(AssetResponse{Results: results, NextPageToken: "next"})
+			json.NewEncoder(w).Encode(assetSearchPage{Results: results, NextPageToken: "next"})
 		}))
 		defer server.Close()
 
@@ -379,8 +385,8 @@ func TestHandleDatascopesVariable(t *testing.T) {
 	datasetRid := "ri.scout.main.data-source.ds1"
 	connectionRid := "ri.scout.main.data-source.conn1"
 
-	makeAsset := func() map[string]SingleAssetResponse {
-		return map[string]SingleAssetResponse{
+	makeAsset := func() map[string]assetItem {
+		return map[string]assetItem{
 			assetRid: {
 				Rid:   assetRid,
 				Title: "Test Asset",
@@ -473,7 +479,7 @@ func TestHandleDatascopesVariable(t *testing.T) {
 
 	t.Run("asset not found returns empty array 200", func(t *testing.T) {
 		// Empty asset map, so the asset is not found.
-		server := newTestAssetServer(t, map[string]SingleAssetResponse{}, nil)
+		server := newTestAssetServer(t, map[string]assetItem{}, nil)
 		defer server.Close()
 
 		ds := newTestDatasource(server.URL, &mockAuthService{}, &mockDatasourceService{})
@@ -496,8 +502,8 @@ func TestHandleChannelVariables(t *testing.T) {
 	assetRid := "ri.scout.main.asset.ch123"
 	datasetRid := "ri.scout.main.data-source.ds1"
 
-	makeAssetWithDS := func() map[string]SingleAssetResponse {
-		return map[string]SingleAssetResponse{
+	makeAssetWithDS := func() map[string]assetItem {
+		return map[string]assetItem{
 			assetRid: {
 				Rid:   assetRid,
 				Title: "Test Asset",
@@ -555,7 +561,7 @@ func TestHandleChannelVariables(t *testing.T) {
 	})
 
 	t.Run("filters by dataScopeName", func(t *testing.T) {
-		twoScopeAsset := map[string]SingleAssetResponse{
+		twoScopeAsset := map[string]assetItem{
 			assetRid: {
 				Rid:   assetRid,
 				Title: "Test Asset",
@@ -632,7 +638,7 @@ func TestHandleChannelVariables(t *testing.T) {
 
 	t.Run("uses connection datasource RID when type is connection", func(t *testing.T) {
 		connectionRid := "ri.scout.main.data-source.conn1"
-		connAsset := map[string]SingleAssetResponse{
+		connAsset := map[string]assetItem{
 			assetRid: {
 				Rid:   assetRid,
 				Title: "Connection Asset",
@@ -750,7 +756,7 @@ func TestHandleChannelVariables(t *testing.T) {
 	})
 
 	t.Run("no datasource RIDs returns empty 200", func(t *testing.T) {
-		videoAsset := map[string]SingleAssetResponse{
+		videoAsset := map[string]assetItem{
 			assetRid: {
 				Rid:   assetRid,
 				Title: "Video Asset",
@@ -980,7 +986,7 @@ func TestHandleChannelVariables(t *testing.T) {
 func TestVariableAndChannelRoutesPassOnUpstreamStatus(t *testing.T) {
 	assetRid := "ri.scout.main.asset.up123"
 	datasetRid := "ri.scout.main.data-source.ds1"
-	asset := map[string]SingleAssetResponse{
+	asset := map[string]assetItem{
 		assetRid: {
 			Rid:        assetRid,
 			DataScopes: []AssetDataScope{{DataScopeName: "scope1", DataSource: AssetDataSource{Type: "dataset", Dataset: &datasetRid}}},
@@ -1003,8 +1009,8 @@ func TestVariableAndChannelRoutesPassOnUpstreamStatus(t *testing.T) {
 		{"assets 401", "assets", []byte(`{}`), http.StatusUnauthorized, nil, http.StatusUnauthorized, "Failed to fetch assets", backend.ErrorSourceDownstream},
 		{"datascopes 404", "datascopes", assetBody, http.StatusNotFound, nil, http.StatusNotFound, "Failed to fetch asset", backend.ErrorSourceDownstream},
 		{"channelvariables asset 403", "channelvariables", assetBody, http.StatusForbidden, nil, http.StatusForbidden, "Failed to fetch asset", backend.ErrorSourceDownstream},
-		{"channelvariables search 401", "channelvariables", assetBody, 0, &apiError{Status: http.StatusUnauthorized}, http.StatusUnauthorized, "Channels search failed", backend.ErrorSourceDownstream},
-		{"channels 403", "channels", channelsBody, 0, &apiError{Status: http.StatusForbidden}, http.StatusForbidden, "Channels search failed", backend.ErrorSourceDownstream},
+		{"channelvariables search 401", "channelvariables", assetBody, 0, upstreamError(http.StatusUnauthorized), http.StatusUnauthorized, "Channels search failed", backend.ErrorSourceDownstream},
+		{"channels 403", "channels", channelsBody, 0, upstreamError(http.StatusForbidden), http.StatusForbidden, "Channels search failed", backend.ErrorSourceDownstream},
 		{"channels without an answer", "channels", channelsBody, 0, fmt.Errorf("connection reset"), http.StatusBadGateway, "Channels search failed", backend.ErrorSourcePlugin},
 	}
 	for _, tt := range tests {
@@ -1331,7 +1337,7 @@ func TestHandleTagSearchFailures(t *testing.T) {
 		return func(req tagapi.BatchGetAvailableTagValuesRequest) (tagapi.BatchGetAvailableTagValuesResponse, error) {
 			for id := range req.Requests {
 				if slices.Contains(bad, id) {
-					return tagapi.BatchGetAvailableTagValuesResponse{}, &apiError{Status: status, ErrorName: "scope " + id + " cannot be read"}
+					return tagapi.BatchGetAvailableTagValuesResponse{}, upstreamError(status)
 				}
 			}
 			resp := tagapi.BatchGetAvailableTagValuesResponse{Results: map[string][]api.TagValue{}}

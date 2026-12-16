@@ -9,11 +9,8 @@ const assetA: Asset = {
     {
       dataScopeName: 'default',
       dataSource: { type: 'dataset', dataset: 'ri.scout.main.dataset.a' },
-      timestampType: 'ABSOLUTE',
-      seriesTags: {},
     },
   ],
-  properties: {},
 };
 
 const assetB: Asset = {
@@ -156,7 +153,6 @@ describe('assetIdentity', () => {
         title: 'Asset (RID)',
         labels: [],
         dataScopes: [],
-        properties: {},
       },
       pendingAssetRid: null,
       notFound: false,

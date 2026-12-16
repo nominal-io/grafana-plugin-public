@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -106,8 +105,8 @@ func (t *userAgentTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return t.next.RoundTrip(r)
 }
 
-// errorDetails is the unified projection of an error's Nominal classification,
-// extracted from either a typed conjureerrors.Error or a raw-HTTP *apiError.
+// errorDetails is the projection of an error's Nominal classification, extracted
+// from a typed conjureerrors.Error or a Conjure client's status-coded error.
 // Status is 0 for transport-level failures that never received an HTTP response.
 type errorDetails struct {
 	Status     int
@@ -135,21 +134,15 @@ func extractErrorDetails(err error) errorDetails {
 			Name:       cErr.Name(),
 		}
 	}
-	var apiErr *apiError
-	if errors.As(err, &apiErr) {
-		return errorDetails{
-			Status:     apiErr.Status,
-			InstanceID: apiErr.InstanceID,
-			Code:       apiErr.ErrorCode,
-			Name:       apiErr.ErrorName,
-		}
-	}
 	// Conjure wraps non-Conjure error responses (empty body, non-JSON, malformed
 	// JSON) as a werror carrying a typed `statusCode` param rather than a
 	// conjureerrors.Error — so a proxy-served 401 HTML page still classifies as
-	// 401 here without reaching string matching.
-	if status, ok := conjurehttpclient.StatusCodeFromError(err); ok {
-		return errorDetails{Status: status}
+	// 401 here without reaching string matching. StatusCodeFromError does not
+	// look through plain %w wrapping, so walk that chain here.
+	for ; err != nil; err = errors.Unwrap(err) {
+		if status, ok := conjurehttpclient.StatusCodeFromError(err); ok {
+			return errorDetails{Status: status}
+		}
 	}
 	return errorDetails{}
 }
@@ -171,10 +164,8 @@ func logErrorWithConjureFields(msg string, err error, extra ...any) {
 	log.DefaultLogger.Error(msg, fields...)
 }
 
-// errorFieldsFromConjure returns structured Conjure-error fields for either
-// the typed generated-client path or the raw-HTTP path (via *apiError). Both
-// emit the same triple {error_instance_id, error_code, error_name} so log
-// consumers don't have to special-case by source.
+// errorFieldsFromConjure returns the structured Conjure-error fields
+// {error_instance_id, error_code, error_name} that err carries.
 func errorFieldsFromConjure(err error) []any {
 	d := extractErrorDetails(err)
 	if d.empty() {
@@ -205,54 +196,9 @@ func appendInstanceID(msg string, err error) string {
 	return fmt.Sprintf("%s (errorInstanceId: %s)", msg, id)
 }
 
-// instanceIDFromError returns the Conjure errorInstanceId carried by err,
-// reading from either the typed Conjure error or the raw-HTTP *apiError type.
-// Returns "" when neither is present.
+// instanceIDFromError returns the Conjure errorInstanceId carried by err, or "".
 func instanceIDFromError(err error) string {
 	return extractErrorDetails(err).InstanceID
-}
-
-// apiError is the typed error returned by the raw-HTTP fetchers. It carries
-// only the Conjure classification triple (errorCode, errorName, errorInstanceId)
-// — never the response body's free-form text or the `parameters` map, both of
-// which can include user-supplied values. This is the structural fix that
-// makes raw-HTTP error logging match the generated-client path without
-// re-leaking body content.
-type apiError struct {
-	Status     int
-	ErrorCode  string
-	ErrorName  string
-	InstanceID string
-}
-
-func (e *apiError) Error() string {
-	switch {
-	case e.InstanceID != "":
-		return fmt.Sprintf("API returned status %d: %s %s (errorInstanceId: %s)",
-			e.Status, e.ErrorCode, e.ErrorName, e.InstanceID)
-	case e.ErrorCode != "" || e.ErrorName != "":
-		return fmt.Sprintf("API returned status %d: %s %s", e.Status, e.ErrorCode, e.ErrorName)
-	default:
-		return fmt.Sprintf("API returned status %d", e.Status)
-	}
-}
-
-// newAPIError parses a Conjure error body when present and returns an
-// *apiError carrying status + classification fields. Body content beyond the
-// three classification fields is deliberately discarded.
-func newAPIError(status int, body []byte) *apiError {
-	e := &apiError{Status: status}
-	var parsed struct {
-		ErrorCode       string `json:"errorCode"`
-		ErrorName       string `json:"errorName"`
-		ErrorInstanceID string `json:"errorInstanceId"`
-	}
-	if err := json.Unmarshal(body, &parsed); err == nil {
-		e.ErrorCode = parsed.ErrorCode
-		e.ErrorName = parsed.ErrorName
-		e.InstanceID = parsed.ErrorInstanceID
-	}
-	return e
 }
 
 // classifyConnectionError returns a user-facing message (with errorInstanceId
@@ -288,8 +234,8 @@ func upstreamStatus(err error) int {
 }
 
 // formatUserError builds a "<prefix>: <details>" message with a labeled
-// trace ID for any error carrying the Conjure classification triple (typed
-// Conjure errors or raw-HTTP *apiError), avoiding the duplicate ID that "%v"
+// trace ID for any error carrying the Conjure classification triple, avoiding
+// the duplicate ID that "%v"
 // on a Conjure error would produce. Falls back to fmt.Sprintf("%s: %v", ...)
 // for transport-level and other unclassified errors.
 func formatUserError(prefix string, err error) string {

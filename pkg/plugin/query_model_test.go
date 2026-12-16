@@ -243,7 +243,7 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assetRid := "ri.scout.main.asset.prepare1"
 			dataSourceRid := "ri.scout.main.data-source.ds1"
-			server := newTestAssetServer(t, map[string]SingleAssetResponse{
+			server := newTestAssetServer(t, map[string]assetItem{
 				assetRid: {
 					Rid:   assetRid,
 					Title: "Test Asset",
@@ -256,8 +256,8 @@ func TestPrepareQueryInfersMissingChannelType(t *testing.T) {
 
 			metadata := &mockChannelMetadata{types: map[string]api.SeriesDataType_Value{dataSourceRid + "/" + tt.channel: tt.seriesType}}
 			ds := withCatalog(&Datasource{
-				channelMetadata:    metadata,
-				resourceHTTPClient: server.Client(),
+				channelMetadata: metadata,
+				assetService:    newTestAssetService(server.URL),
 			})
 			config := &models.PluginSettings{
 				BaseUrl: server.URL,
