@@ -1,21 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { SelectableValue } from '@grafana/data';
-import { isCompleteComputeQuery, usedTagFilters, type NominalQuery } from '../../types';
+import { isCompleteComputeQuery, usedTagFilters, valueDataType, type NominalQuery } from '../../types';
 import { getAggregationValue, NUMERIC_AGG_OPTIONS } from './queryBuilderOptions';
 import { changeAggregationsQuery } from './queryMutations';
 import type { AggregationState } from './queryBuilderTypes';
 
 export const AGGREGATION_RUN_DELAY_MS = 400;
 
-// A row with values but no key fails the query, so the editor waits until it has a key or is removed.
-export const isRunnable = (query: NominalQuery) =>
-  isCompleteComputeQuery(query) && usedTagFilters(query.tagFilters).every((f) => f.key);
+// A row with values but no key fails the query, and so does a struct channel without a field, so the editor waits
+// until the query has them. channelDataType is the channel's type when known, which for a templated channel can
+// differ from the saved one.
+export const isRunnable = (query: NominalQuery, channelDataType = query.channelDataType) =>
+  isCompleteComputeQuery(query) &&
+  usedTagFilters(query.tagFilters).every((f) => f.key) &&
+  (channelDataType !== 'struct' || Boolean(query.structFieldPath?.trim()));
 
 interface UseAggregationRunArgs {
   query: NominalQuery;
   onChange: (query: NominalQuery) => void;
   onRunQuery: () => void;
-  /** The channel type to show controls for, which can differ from the saved channelDataType. */
+  /** The channel's type, which can differ from the saved channelDataType. */
   channelDataType?: string;
 }
 
@@ -34,6 +38,9 @@ export function useAggregationRun({
   queryRef.current = query;
   const onRunQueryRef = useRef(onRunQuery);
   onRunQueryRef.current = onRunQuery;
+  const channelDataTypeRef = useRef(channelDataType);
+  channelDataTypeRef.current = channelDataType;
+  const valueType = valueDataType({ channelDataType, structFieldType: query?.structFieldType });
 
   // The fields a debounced rerun follows, compared by value so a content-identical copy (Grafana
   // re-clones query targets) does not rerun. Rows without values and blank split keys do not count.
@@ -43,6 +50,7 @@ export function useAggregationRun({
     (query?.splitByTags ?? []).filter((key) => key.trim()),
     // The mode alone changes nothing while the search is empty.
     query?.logSearch ? [query.logSearch, query.logSearchMode] : null,
+    query?.structFieldPath ? [query.structFieldPath, query.structFieldType] : null,
   ]);
   const lastDebouncedRunKeyRef = useRef(runKey);
 
@@ -62,7 +70,7 @@ export function useAggregationRun({
       return;
     }
     lastSelectionKeyRef.current = selectionKey;
-    if (isRunnable(queryRef.current)) {
+    if (isRunnable(queryRef.current, channelDataTypeRef.current)) {
       onRunQueryRef.current();
     }
   }, [selectionKey]);
@@ -74,7 +82,7 @@ export function useAggregationRun({
     }
     lastDebouncedRunKeyRef.current = runKey;
 
-    if (!isRunnable(queryRef.current)) {
+    if (!isRunnable(queryRef.current, channelDataTypeRef.current)) {
       return;
     }
     const timer = setTimeout(() => onRunQueryRef.current(), AGGREGATION_RUN_DELAY_MS);
@@ -90,7 +98,7 @@ export function useAggregationRun({
   );
 
   const aggregationState = useMemo<AggregationState>(() => {
-    if (channelDataType === 'string') {
+    if (valueType === 'string') {
       return {
         kind: 'string',
         tooltip: 'String channels only support Mode (most frequent value per time bucket)',
@@ -98,7 +106,7 @@ export function useAggregationRun({
         options: NUMERIC_AGG_OPTIONS,
       };
     }
-    if (channelDataType === 'log') {
+    if (valueType === 'log') {
       return {
         kind: 'log',
         tooltip: 'Log channels return raw entries without aggregation',
@@ -112,7 +120,7 @@ export function useAggregationRun({
       value: getAggregationValue(query?.aggregations),
       options: NUMERIC_AGG_OPTIONS,
     };
-  }, [query?.aggregations, channelDataType]);
+  }, [query?.aggregations, valueType]);
 
   return { aggregationState, changeAggregations };
 }

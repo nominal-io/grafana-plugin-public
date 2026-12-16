@@ -864,6 +864,23 @@ describe('channel data type inference effect', () => {
     });
   });
 
+  it('keeps the struct field of a templated channel when the variable picks another type', async () => {
+    const onChange = jest.fn();
+    render(
+      <QueryEditor
+        query={makeQuery({ channel: '$logChan', structFieldPath: 'meta.site', structFieldType: 'string' })}
+        onChange={onChange}
+        onRunQuery={jest.fn()}
+        datasource={mockDatasource}
+      />
+    );
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith(
+        expect.objectContaining({ channelDataType: 'log', structFieldPath: 'meta.site', structFieldType: 'string' })
+      );
+    });
+  });
+
   it('skips /channels when channelDataType is already set for a direct channel', async () => {
     const onChange = jest.fn();
 

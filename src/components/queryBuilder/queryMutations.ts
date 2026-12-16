@@ -5,6 +5,7 @@ import {
   QUERY_TYPE_COMPUTE,
   type LogSearchMode,
   type NominalQuery,
+  type StructFieldType,
   type TagFilter,
 } from '../../types';
 
@@ -32,13 +33,17 @@ export function changeSelectedDataScopeQuery(query: NominalQuery, dataScopeName:
   };
 }
 
-// Tag filters, Split by and the log search mean different things on log and other channels.
-function clearedWhenKindChanges(query: NominalQuery, newType: string): NominalQuery {
+// Tag filters, Split by and the log search mean different things on log and other channels. A struct field
+// applies only to a struct channel. A templated channel keeps it, since the variable can pick a struct channel
+// again and the backend ignores the field on other channels.
+function clearedWhenKindChanges(query: NominalQuery, newType: string, channel = query.channel): NominalQuery {
   const oldType = query.channelDataType;
+  const { structFieldPath: _p, structFieldType: _t, ...unstructured } = query;
+  const kept = !newType || newType === 'struct' || channel?.includes('$') ? query : unstructured;
   if (!oldType || !newType || (oldType === 'log') === (newType === 'log')) {
-    return query;
+    return kept;
   }
-  const { tagFilters: _f, splitByTags: _s, logSearch: _l, logSearchMode: _m, ...rest } = query;
+  const { tagFilters: _f, splitByTags: _s, logSearch: _l, logSearchMode: _m, ...rest } = kept;
   return rest;
 }
 
@@ -53,7 +58,7 @@ export function changeSelectedChannelQuery(
   }
 ): NominalQuery {
   return {
-    ...clearedWhenKindChanges(query, dataType),
+    ...clearedWhenKindChanges(query, dataType, channel),
     channel,
     channelDataType: dataType,
     // A dataset query has no data scope; do not add an empty one.
@@ -113,6 +118,14 @@ export function changeTagFilterQuery(query: NominalQuery, index: number, patch: 
 export function changeSplitByQuery(query: NominalQuery, splitByTags: string[]): NominalQuery {
   const { splitByTags: _previous, ...rest } = query;
   return splitByTags.length > 0 ? { ...rest, splitByTags } : rest;
+}
+
+export function changeStructFieldQuery(
+  query: NominalQuery,
+  patch: { structFieldPath?: string; structFieldType?: StructFieldType }
+): NominalQuery {
+  const { structFieldPath, ...rest } = { ...query, ...patch };
+  return structFieldPath ? { ...rest, structFieldPath } : rest;
 }
 
 export function changeLogSearchQuery(
