@@ -6,6 +6,7 @@ import {
   fetchRunsByRid,
   formatRunLabel,
   searchRuns,
+  type ResourceClient,
   type RunItem,
 } from '../../utils/api';
 import { multiValueRids, ridType } from '../../utils/rid';
@@ -19,7 +20,7 @@ import type { PickerOption, PickerOptionsLoader } from './queryBuilderTypes';
 interface UseRunSelectionArgs {
   query: NominalQuery;
   onChange: (query: NominalQuery) => void;
-  datasourceUrl: string;
+  datasource: ResourceClient;
   runRidResolution: TemplateValueResolution;
   /** The run variable is set to All, which means no run. */
   runOnAll: boolean;
@@ -72,7 +73,7 @@ function runAssetError(
 export function useRunSelection({
   query,
   onChange,
-  datasourceUrl,
+  datasource,
   runRidResolution,
   runOnAll,
   assetRidResolution,
@@ -100,13 +101,13 @@ export function useRunSelection({
       return;
     }
     let cancelled = false;
-    fetchRunsByRid(datasourceUrl, [rid])
+    fetchRunsByRid(datasource, [rid])
       .then(([found]) => !cancelled && setLookup({ rid, run: found ?? null }))
       .catch((error) => !cancelled && setLookup({ rid, run: null, failed: { error } }));
     return () => {
       cancelled = true;
     };
-  }, [datasourceUrl, rid, ridError, pickCount]);
+  }, [datasource, rid, ridError, pickCount]);
 
   const current = lookup?.rid === rid ? lookup : undefined;
   const run = current?.run ?? null;
@@ -128,7 +129,7 @@ export function useRunSelection({
         return dashboardVariableOptions(searchText);
       }
       try {
-        const runs = await searchRuns(datasourceUrl, { searchText, ...(assetRid && { assetRids: [assetRid] }) });
+        const runs = await searchRuns(datasource, { searchText, ...(assetRid && { assetRids: [assetRid] }) });
         return runs.map((found) => ({
           label: formatRunLabel(found, timeZone),
           value: found.rid,
@@ -144,7 +145,7 @@ export function useRunSelection({
         return [];
       }
     },
-    [datasourceUrl, assetRid, timeZone]
+    [datasource, assetRid, timeZone]
   );
 
   const runAssets = useMemo(() => {
@@ -153,7 +154,7 @@ export function useRunSelection({
       if (!run?.assetRids.length) {
         return Promise.resolve([]);
       }
-      return (loaded ??= fetchAssetsByRid(datasourceUrl, run.assetRids).then(
+      return (loaded ??= fetchAssetsByRid(datasource, run.assetRids).then(
         (assets) => assets.map(assetToOption),
         (error) => {
           // A request the server rejects fails the same way again, so only other failures are retried.
@@ -164,7 +165,7 @@ export function useRunSelection({
         }
       ));
     };
-  }, [datasourceUrl, run]);
+  }, [datasource, run]);
 
   const runSelectValue = useMemo<PickerOption | null>(() => {
     if (!snapshot.raw) {

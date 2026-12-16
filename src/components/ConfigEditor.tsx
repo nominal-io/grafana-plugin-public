@@ -187,12 +187,16 @@ export function ConfigEditor(props: Props) {
       <div className={styles.quickSetup}>
         <h4 className={styles.quickSetupTitle}>Quick Setup Guide:</h4>
         <p className={styles.quickSetupNote}>
-          All three values can be copied from <strong>Settings &gt; API keys</strong> in the Nominal app (e.g.
-          https://app.gov.nominal.io/settings/org/api-keys).
+          In Nominal, open <strong>Settings &gt; API keys</strong> to copy the Base URL
+          {usesOAuth ? ' and Workspace RID.' : ', API key and Workspace RID.'}
         </p>
         <ol className={styles.quickSetupList}>
           <li>Paste the Base URL, including the /api path (e.g. https://api.gov.nominal.io/api)</li>
-          <li>Create a Nominal API key and paste it in the API Key field</li>
+          {usesOAuth ? (
+            <li>Enter the OAuth Client ID that Nominal registered for this Grafana, and its secret if it has one</li>
+          ) : (
+            <li>Create a Nominal API key and paste it in the API Key field</li>
+          )}
           <li>Recommended: paste a Workspace RID to choose the SQL workspace and limit asset and dataset search</li>
           <li>Click &quot;Save &amp; Test&quot; to verify and save the configuration</li>
           <li>In a panel, choose Compute or SQL for each query using this data source</li>

@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { dateTimeFormat } from '@grafana/data';
 import type { NominalQuery } from '../../types';
-import { badRequestMessage, fetchDatasetsByRid, searchDatasets, type Dataset, type TagSource } from '../../utils/api';
+import {
+  badRequestMessage,
+  fetchDatasetsByRid,
+  searchDatasets,
+  type Dataset,
+  type ResourceClient,
+  type TagSource,
+} from '../../utils/api';
 import { ridType } from '../../utils/rid';
 import { changeDatasetRidQuery } from './queryMutations';
 import { resolvedRidError } from './queryBuilderOptions';
@@ -13,7 +20,7 @@ import type { ChannelSource, PickerOptionsLoader, PickerOption } from './queryBu
 interface UseDatasetSelectionArgs {
   query: NominalQuery;
   onChange: (query: NominalQuery) => void;
-  datasourceUrl: string;
+  datasource: ResourceClient;
   datasetRidResolution: TemplateValueResolution;
   markInteracted: () => void;
   /** Whether the dataset picker is shown. */
@@ -37,7 +44,7 @@ export interface DatasetSelectionModel {
 export function useDatasetSelection({
   query,
   onChange,
-  datasourceUrl,
+  datasource,
   datasetRidResolution,
   markInteracted,
   active,
@@ -59,7 +66,7 @@ export function useDatasetSelection({
       return;
     }
     let cancelled = false;
-    fetchDatasetsByRid(datasourceUrl, [resolved])
+    fetchDatasetsByRid(datasource, [resolved])
       .then((found) => {
         if (!cancelled) {
           setLookup({ rid: resolved, dataset: found.find((d) => d.rid === resolved) ?? null });
@@ -76,7 +83,7 @@ export function useDatasetSelection({
     return () => {
       cancelled = true;
     };
-  }, [datasourceUrl, resolved, isResolved, ridError, pickCount]);
+  }, [datasource, resolved, isResolved, ridError, pickCount]);
 
   const current = lookup?.rid === resolved ? lookup.dataset : undefined;
   const selectedDataset = current ?? null;
@@ -101,7 +108,7 @@ export function useDatasetSelection({
         return dashboardVariableOptions(searchText);
       }
       try {
-        const { datasets, truncated, partial } = await searchDatasets(datasourceUrl, searchText);
+        const { datasets, truncated, partial } = await searchDatasets(datasource, searchText);
         if (searchRequestId.current === requestId) {
           setSearchTruncated(truncated);
           if (partial) {
@@ -125,7 +132,7 @@ export function useDatasetSelection({
         return [];
       }
     },
-    [datasourceUrl, timeZone]
+    [datasource, timeZone]
   );
 
   const datasetSelectValue = useMemo<PickerOption | null>(() => {
