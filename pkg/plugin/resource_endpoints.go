@@ -317,6 +317,11 @@ type tagSearchSource struct {
 	RunRid        string `json:"runRid"`
 }
 
+// hasSearchableSource reports whether s names a dataset, or an asset or run with a data scope.
+func hasSearchableSource(s tagSearchSource) bool {
+	return s.DatasetRid != "" || ((s.AssetRid != "" || s.RunRid != "") && s.DataScopeName != "")
+}
+
 // tagSearchRequest lists the sources to search with one shared channel, filter set and range.
 // From and To are epoch milliseconds.
 type tagSearchRequest struct {
@@ -355,8 +360,7 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 	}
 	empty := tagSearchResponse{Values: []string{}}
 	sources := slices.DeleteFunc(slices.Clone(body.Sources), func(s tagSearchSource) bool {
-		hasSource := s.DatasetRid != "" || ((s.AssetRid != "" || s.RunRid != "") && s.DataScopeName != "")
-		return !hasSource || hasUnresolvedTemplateVariable(s.AssetRid, s.DataScopeName, s.DatasetRid, s.RunRid)
+		return !hasSearchableSource(s) || hasUnresolvedTemplateVariable(s.AssetRid, s.DataScopeName, s.DatasetRid, s.RunRid)
 	})
 	if len(sources) == 0 || hasUnresolvedTemplateVariable(body.Channel, body.Key) {
 		return jsonMarshalResponse(sender, http.StatusOK, empty)
@@ -366,10 +370,7 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 		return err
 	}
 
-	// Rows still being edited (no values yet) or that a query would reject do not narrow the lists.
-	tagFilters := slices.DeleteFunc(slices.Clone(body.TagFilters), func(row TagFilter) bool {
-		return len(row.Values) == 0 || tagFilterError(row, false) != nil
-	})
+	tagFilters := searchableTagFilters(body.TagFilters)
 	filters := tagapi.TagSearchFilters{Range: api.Range{
 		Start: timestampFromTime(time.UnixMilli(*body.From)),
 		End:   timestampFromTime(time.UnixMilli(*body.To)),
@@ -449,6 +450,13 @@ func (h *NominalResourceHandler) handleTagSearch(ctx context.Context, req *backe
 		resp.Error = formatUserError("Tag search failed", err)
 	}
 	return jsonMarshalResponse(sender, http.StatusOK, resp)
+}
+
+// searchableTagFilters drops the rows still being edited (no values yet) and those a query would reject.
+func searchableTagFilters(rows []TagFilter) []TagFilter {
+	return slices.DeleteFunc(slices.Clone(rows), func(row TagFilter) bool {
+		return len(row.Values) == 0 || tagFilterError(row, false) != nil
+	})
 }
 
 // tagBatchFetch reads one page for each pending request id, starting from the id's page token

@@ -100,6 +100,9 @@ export function useNominalQueryBuilder({
     () => (sourceTags && runRid ? { ...sourceTags, runRid } : sourceTags),
     [sourceTags, runRid]
   );
+  // The source tag searches and samples read, undefined while the source or channel holds a variable that did
+  // not resolve.
+  const searchSource = queryResolution.channel.isResolved ? tagSource : undefined;
 
   const channel = useChannelOptions({
     query,
@@ -128,7 +131,7 @@ export function useNominalQueryBuilder({
     isLog: channel.channelDataType === 'log',
     seriesPerGroup:
       aggregation.aggregationState.kind === 'numeric' ? new Set(aggregation.aggregationState.value).size : 1,
-    source: queryResolution.channel.isResolved ? tagSource : undefined,
+    source: searchSource,
     channel: queryResolution.channel.resolved,
   });
 
@@ -161,6 +164,7 @@ export function useNominalQueryBuilder({
     aggregation,
     tagFilters,
     source,
+    search: { source: searchSource, channel: queryResolution.channel.resolved },
     configComplete,
   };
 }
