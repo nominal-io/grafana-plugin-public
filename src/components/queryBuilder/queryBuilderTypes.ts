@@ -8,7 +8,7 @@ export type ChannelOption = PickerOption & { dataType?: string };
 export type ChannelOptionsLoader = (searchText: string) => Promise<ChannelOption[]>;
 export type PickerOptionsLoader = (searchText: string) => Promise<PickerOption[]>;
 
-export type AggregationDisplayKind = 'string' | 'log' | 'numeric';
+export type AggregationDisplayKind = 'string' | 'log' | 'numeric' | 'array';
 export type AggregationOption = SelectableValue<string> & { value: string; group?: string };
 
 export interface AggregationState {
