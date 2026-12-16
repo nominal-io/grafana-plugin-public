@@ -280,6 +280,48 @@ func upstreamStatus(err error) int {
 	return http.StatusBadGateway
 }
 
+// nominalErrorResponse reports a failed Nominal API call with the status Nominal answered,
+// 504 when the request ran out of time, or 502 when Nominal did not answer. A call cancelled
+// by Grafana stays a 500, since nothing reads that reply. sharedKey is true in API-key mode,
+// where every viewer of the data source runs as one Nominal account.
+func nominalErrorResponse(prefix string, err error, sharedKey bool) backend.DataResponse {
+	if errors.Is(err, context.Canceled) {
+		return backend.ErrDataResponse(backend.StatusInternal, formatUserError(prefix, err))
+	}
+	d := extractErrorDetails(err)
+	status := upstreamStatus(err)
+	if d.Status == 0 && errors.Is(err, context.DeadlineExceeded) {
+		status = http.StatusGatewayTimeout
+	}
+	msg := formatUserError(prefix, err)
+	if hint := throttleMessage(status, d.Name, sharedKey); hint != "" {
+		msg = appendInstanceID(prefix+": "+hint, err)
+	}
+	return backend.ErrDataResponseWithSource(backend.Status(status), backend.ErrorSourceFromHTTPStatus(status), msg)
+}
+
+// throttleMessage explains a 429 or 503 from Nominal, and returns "" for any other status.
+// reason is the throttle reason Nominal sent, when there is one.
+func throttleMessage(status int, reason string, sharedKey bool) string {
+	switch status {
+	case http.StatusServiceUnavailable:
+		return "Nominal is busy. Retry shortly."
+	case http.StatusTooManyRequests:
+		msg := "Nominal's request limit for this account was reached. Narrow the time range or retry shortly."
+		switch reason := strings.ToLower(reason); {
+		case strings.Contains(reason, "quota"):
+			msg = "Nominal's read quota for this account was used up. Narrow the time range or retry in a few minutes."
+		case strings.Contains(reason, "concurrent"):
+			msg = "Too many Nominal queries are running at once for this account. Retry shortly or load fewer panels at once."
+		}
+		if sharedKey {
+			msg += " All dashboards using this data source share one Nominal account's limits."
+		}
+		return msg
+	}
+	return ""
+}
+
 // formatUserError builds a "<prefix>: <details>" message with a labeled
 // trace ID for any error carrying the Conjure classification triple (typed
 // Conjure errors or raw-HTTP *apiError), avoiding the duplicate ID that "%v"
