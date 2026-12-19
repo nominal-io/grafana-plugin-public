@@ -75,11 +75,11 @@
     "react-dom": "18.3.1",
     "rxjs": "^7.8.2"
   },
-  "packageManager": "pnpm@10.34.9",
+  "packageManager": "pnpm@10.34.10",
   "pnpm": {
     "overrides": {
       "@isaacs/brace-expansion": "5.0.1",
-      "brace-expansion@>=3.0.0 <5.0.11": "5.1.4",
+      "brace-expansion@>=3.0.0 <5.0.11": "5.1.6",
       "@remix-run/router": "^1.23.2",
       "lodash": "4.18.1",
       "picomatch@2.3.1": "2.3.2",
@@ -100,9 +100,9 @@
       "postcss": ">=8.5.18",
       "uuid": "^11.1.1",
       "browserslist": "^4.28.7",
-      "dompurify": "3.5.0",
+      "dompurify": "3.5.1",
       "cross-spawn@<7.1.2": "7.1.2",
-      "react-router@6": "7.18.7"
+      "react-router@6": "7.18.8"
     }
   }
 }
