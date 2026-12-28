@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.3](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.17.2...nominal-grafana-plugin@0.17.3) (2026-12-28)
+
+
+### Chores
+
+* **deps:** update frontend dependencies (non-major) ([#300](https://github.com/nominal-io/grafana-plugin-public/issues/300)) ([145bf83](https://github.com/nominal-io/grafana-plugin-public/commit/145bf8347c2221ce958189037e4b048640196949))
+
 ## [0.17.2](https://github.com/nominal-io/grafana-plugin-public/compare/nominal-grafana-plugin@0.17.1...nominal-grafana-plugin@0.17.2) (2026-12-14)
 
 
