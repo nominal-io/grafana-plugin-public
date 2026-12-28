@@ -151,7 +151,7 @@ jobs:
           persist-credentials: false
       - name: Resolve Grafana E2E versions
         id: resolve-versions
-        uses: grafana/plugin-actions/e2e-version@c4393f091fd9f2ff7b7c6a09ca9d95c582cc174f # pinned
+        uses: grafana/plugin-actions/e2e-version@c4393f091fd9f2ff7b7c6a09ca9d95c582cc174f # main
         with:
           plugin-directory: src
       # The grafana-dev image tag has no matching @grafana/* npm release, so
@@ -259,7 +259,7 @@ jobs:
           docker compose up -d
 
       - name: Wait for Grafana
-        uses: grafana/plugin-actions/wait-for-grafana@c4393f091fd9f2ff7b7c6a09ca9d95c582cc174f # pinned
+        uses: grafana/plugin-actions/wait-for-grafana@c4393f091fd9f2ff7b7c6a09ca9d95c582cc174f # main
         with:
           url: http://localhost:3000/login
 
@@ -272,7 +272,7 @@ jobs:
 
       - name: Upload e2e test summary
         if: ${{ always() && !cancelled() }}
-        uses: grafana/plugin-actions/playwright-gh-pages/upload-report-artifacts@c4393f091fd9f2ff7b7c6a09ca9d95c582cc174f # pinned
+        uses: grafana/plugin-actions/playwright-gh-pages/upload-report-artifacts@c4393f091fd9f2ff7b7c6a09ca9d95c582cc174f # main
         with:
           upload-report: false
           github-token: ${{ secrets.GITHUB_TOKEN }}
