@@ -306,10 +306,11 @@ func (e *NominalQueryExecution) cacheRuns(ctx context.Context, queries []prepare
 	if d.runService == nil {
 		return
 	}
+	scope := newCacheScope(ctx, e.config)
 	var uncached []string
 	for _, p := range queries {
 		runRid := p.Model.RunRid
-		if _, hit := d.runCache.lookup(runCacheKey(ctx, e.config, runRid)); runRid != "" && !hit && !slices.Contains(uncached, runRid) {
+		if _, hit := d.runCache.lookup(scope, runRid); runRid != "" && !hit && !slices.Contains(uncached, runRid) {
 			uncached = append(uncached, runRid)
 		}
 	}

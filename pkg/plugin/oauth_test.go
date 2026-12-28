@@ -19,7 +19,6 @@ import (
 	"github.com/nominal-io/grafana-plugin-public/pkg/models"
 	"github.com/nominal-io/nominal-api-go/io/nominal/api"
 	workspaceapi "github.com/nominal-io/nominal-api-go/security/api/workspace"
-	"github.com/palantir/pkg/bearertoken"
 )
 
 // grafanaIDToken builds the unsigned part of the ID token Grafana forwards as X-Grafana-Id.
@@ -450,10 +449,10 @@ var oauthCacheRequests = []oauthCacheRequest{
 
 func TestOAuthDefaultWorkspaceIsCachedPerGrafanaAndNominalUser(t *testing.T) {
 	service := &mockWorkspaceService{defaultWorkspace: &workspaceapi.Workspace{Rid: sqlTestWorkspaceRid(t)}}
-	ds := &Datasource{workspaceService: service, defaultSQLWorkspace: newTTLCache[string](time.Minute), usesOAuth: true}
+	ds := &Datasource{workspaceService: service, defaultSQLWorkspace: newTTLCache[string](time.Minute)}
 	requests := append(slices.Clone(oauthCacheRequests), oauthCacheRequest{"grafana-a", "not-a-jwt"}, oauthCacheRequest{"grafana-a", "also-not-a-jwt"})
 	for _, r := range requests {
-		if _, err := ds.resolveSQLWorkspace(oauthTestContext(r.grafanaUser), bearertoken.Token(r.token)); err != nil {
+		if _, err := ds.resolveSQLWorkspace(oauthTestContext(r.grafanaUser), &models.PluginSettings{AuthMode: "oauth", Secrets: &models.SecretPluginSettings{AuthToken: r.token}}); err != nil {
 			t.Fatal(err)
 		}
 	}
