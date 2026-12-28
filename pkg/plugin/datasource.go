@@ -47,9 +47,15 @@ var (
 	_ instancemgmt.InstanceDisposer = (*Datasource)(nil)
 )
 
-// maxBatchComputeSubrequests matches the backend subrequest limit.
-// See scout ComputeResource.SUBREQUEST_LIMIT.
-const maxBatchComputeSubrequests = 300
+// maxBatchComputeSubrequests is the most queries one compute call carries. At the 10,000 point cap
+// with all 7 aggregations, 50 unsplit queries measured about 41 MB of response.
+const maxBatchComputeSubrequests = 50
+
+// maxComputeCallsInFlight is how many compute calls of one request run at once. Measured on a
+// 200-query panel, four calls of 50 at once took about as long, and as much plugin memory, as one
+// call of 200, so large panels keep the latency and memory they had with 300-query calls. Revisit
+// once compute moves to gRPC.
+const maxComputeCallsInFlight = 4
 
 // defaultAPIBaseURL is the fallback Nominal API base URL when none is configured.
 const defaultAPIBaseURL = "https://api.gov.nominal.io/api"
@@ -127,6 +133,7 @@ func NewDatasource(ctx context.Context, settings backend.DataSourceInstanceSetti
 		defaultSQLWorkspace: newTTLCache[string](catalogCacheTTL),
 		runCache:            newTTLCache[*runItem](runCacheTTL),
 		arrayLengths:        newTTLCache[*int](arrayLengthTTL),
+		splitGroupCounts:    newTTLCache[int](catalogCacheTTL),
 		grpcConn:            grpcConn,
 		grpcErr:             err,
 	}
@@ -175,7 +182,9 @@ type Datasource struct {
 	runCache *ttlCache[*runItem]
 	// arrayLengths holds the latest length of array channels that whole-array queries read.
 	arrayLengths *ttlCache[*int]
-	grpcConn     *grpc.ClientConn
+	// splitGroupCounts holds how many groups split queries return, for their size check.
+	splitGroupCounts *ttlCache[int]
+	grpcConn         *grpc.ClientConn
 	// grpcErr says why grpcConn is nil.
 	grpcErr error
 	// defaultSQLWorkspace caches the default workspace of the API key, or of each user in OAuth mode,
