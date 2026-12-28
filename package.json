@@ -100,9 +100,11 @@
       "postcss": ">=8.5.18",
       "uuid": "^11.1.1",
       "browserslist": "^4.28.7",
-      "dompurify": "3.5.2",
+      "dompurify": "3.5.0",
       "cross-spawn@<7.1.2": "7.1.2",
-      "react-router@6": "7.18.8"
+      "react-router@6": "7.18.8",
+      "papaparse": "5.7.2",
+      "parse5": "8.1.1"
     }
   }
 }
