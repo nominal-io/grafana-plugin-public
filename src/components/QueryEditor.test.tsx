@@ -425,10 +425,10 @@ describe('query API selection', () => {
         typeSql('SELECT 1');
       }],
     ])('drops fields that older saved queries hold on %s', async (_, app, edit) => {
-      render(<Host initial={{ ...numeric, buckets: 1000, assetInputMethod: 'direct' } as NominalQuery} app={app} merge={app !== undefined} />);
+      render(<Host initial={{ ...numeric, buckets: 1000, assetInputMethod: 'direct', constant: 6.5 } as NominalQuery} app={app} merge={app !== undefined} />);
       await settleEffects();
       await edit();
-      expect(['buckets', 'assetInputMethod'].filter((key) => key in withoutUndefined(current))).toEqual([]);
+      expect(['buckets', 'assetInputMethod', 'constant'].filter((key) => key in withoutUndefined(current))).toEqual([]);
     });
 
     it('removes the other API fields in the alert rule editor, which merges each change into the stored model', async () => {

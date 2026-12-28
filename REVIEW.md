@@ -26,16 +26,15 @@ pnpm run server
 
 - Set `Base URL` to `https://api-staging.gov.nominal.io/api`.
 - Set API key from shared reviewer credentials.
-- Click `Save & test` and expect success.
+- Click `Save & test` and expect success. This is the first sanity check: it confirms the plugin is wired to the Nominal API with the configured credentials.
 
 5. Open dashboard:
    - `Dashboards` -> `Nominal Review` -> `Nominal Plugin Reviewer - Bootstrap Dashboard`
 
 ![Nominal Review Bootstrap Dashboard](./assets/review-dashboard-example.png)
 
-Panel mapping in provisioned dashboard:
+The provisioned dashboard has one data panel:
 
-- **Panel A**: deterministic sanity query (no Nominal data dependency — always renders).
 - **Panel B**: live staging query. This panel queries a continuously updated dataset
   on staging, so it should render non-empty series at any time. Use the default
   "Last 6 hours" time range or any recent window.

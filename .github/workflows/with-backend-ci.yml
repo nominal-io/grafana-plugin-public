@@ -3,15 +3,7 @@ name: With-Backend CI
 on:
   push:
     branches: [ main ]
-    paths:
-      - '**'
-      - '!archive/**'
-      - '.github/workflows/with-backend-ci.yml'
   pull_request:
-    paths:
-      - '**'
-      - '!archive/**'
-      - '.github/workflows/with-backend-ci.yml'
   workflow_dispatch:
 
 permissions:
