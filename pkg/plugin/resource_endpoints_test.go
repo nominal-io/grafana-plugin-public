@@ -84,6 +84,38 @@ func TestHandleChannelsSearch(t *testing.T) {
 		}
 	})
 
+	t.Run("leaves out channels of a type queries cannot read", func(t *testing.T) {
+		source := rids.DataSourceRid(rid.MustNew("scout", "main", "data-source", "ds1"))
+		channel := func(name string, dataType api.SeriesDataType_Value) datasourceapi.ChannelMetadata {
+			ch := datasourceapi.ChannelMetadata{Name: api.Channel(name), DataSource: source}
+			if dataType != "" {
+				ch.DataType = ptrSeriesDataType(dataType)
+			}
+			return ch
+		}
+		mockDS := &mockDatasourceService{searchChannelsResponse: datasourceapi.SearchChannelsResponse{Results: []datasourceapi.ChannelMetadata{
+			channel("speed", api.SeriesDataType_DOUBLE),
+			channel("pose", api.SeriesDataType_STRUCT),
+			channel("tags", api.SeriesDataType_STRING_ARRAY),
+			channel("untyped", ""),
+		}}}
+		ds := newTestDatasource("https://api.test.com", &mockAuthService{}, mockDS)
+		body, _ := json.Marshal(map[string]any{"dataSourceRids": []string{dsRid}})
+		resp := callResourceAndCapture(t, ds, &backend.CallResourceRequest{Path: "channels", Method: "POST", Body: body})
+
+		var result channelsSearchResponse
+		if err := json.Unmarshal(resp.Body, &result); err != nil {
+			t.Fatalf("status %d, body %s: %v", resp.Status, resp.Body, err)
+		}
+		var got []string
+		for _, ch := range result.Channels {
+			got = append(got, ch.Name+":"+ch.DataType)
+		}
+		if want := []string{"speed:numeric", "untyped:"}; !slices.Equal(got, want) {
+			t.Errorf("channels = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("exactMatch narrows the search to names containing the text", func(t *testing.T) {
 		for _, tc := range []struct {
 			searchText, wantFuzzy string

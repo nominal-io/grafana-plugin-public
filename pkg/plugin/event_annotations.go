@@ -95,7 +95,7 @@ func (e *NominalQueryExecution) executeEventQuery(ctx context.Context, prepared 
 	result, err := e.datasource.eventService.SearchEvents(ctx, token, request)
 	if err != nil {
 		logErrorWithConjureFields("Event search failed", err)
-		return backend.ErrDataResponseWithSource(backend.Status(upstreamStatus(err)), backend.ErrorSourceDownstream, formatUserError("Event search failed", err))
+		return nominalErrorResponse("Event search failed", err, !e.config.UsesOAuth())
 	}
 	// With several assets, each event's text names its asset. A failed lookup leaves out the names
 	// that were not cached.
