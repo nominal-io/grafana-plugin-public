@@ -111,7 +111,7 @@ func TestHandleChannelsSearch(t *testing.T) {
 		for _, ch := range result.Channels {
 			got = append(got, ch.Name+":"+ch.DataType)
 		}
-		if want := []string{"speed:numeric", "untyped:"}; !slices.Equal(got, want) {
+		if want := []string{"speed:numeric", "pose:struct", "untyped:"}; !slices.Equal(got, want) {
 			t.Errorf("channels = %v, want %v", got, want)
 		}
 	})

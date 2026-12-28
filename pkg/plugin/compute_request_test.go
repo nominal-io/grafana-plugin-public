@@ -237,6 +237,9 @@ func TestBuildComputeRequestAlignsBucketedRequests(t *testing.T) {
 	}
 	numeric := NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, Aggregations: []string{AggMean}, Points: pointBudget{Count: 100}}
 	enum := NominalQueryModel{ChannelDataType: ChannelDataTypeString, Points: pointBudget{Count: 100}}
+	structField := func(fieldType string) NominalQueryModel {
+		return NominalQueryModel{ChannelDataType: ChannelDataTypeStruct, StructFieldPath: "a.b", StructFieldType: fieldType, Aggregations: []string{AggMean}, Points: pointBudget{Count: 100}}
+	}
 	tests := []struct {
 		name        string
 		qm          NominalQueryModel
@@ -248,6 +251,8 @@ func TestBuildComputeRequestAlignsBucketedRequests(t *testing.T) {
 		{"numeric buckets from an alert", numeric, true, true, "range"},
 		{"enum buckets", enum, false, true, "end"},
 		{"enum buckets from an alert", enum, true, true, "range"},
+		{"numeric struct field buckets", structField(""), false, true, "end"},
+		{"string struct field buckets from an alert", structField(ChannelDataTypeString), true, true, "range"},
 		{"enum with one point", NominalQueryModel{ChannelDataType: ChannelDataTypeString, Points: pointBudget{Count: 1}}, false, false, ""},
 		{"LTTB", NominalQueryModel{ChannelDataType: ChannelDataTypeNumeric, Aggregations: []string{AggLTTB}, Points: pointBudget{Count: 100}}, false, false, ""},
 	}
@@ -533,6 +538,48 @@ func TestBuildSeriesPlanArrowFormat(t *testing.T) {
 			t.Errorf("numericOutputFields = %v, want nil for enum path", plan.NumericOutputFields)
 		}
 	})
+}
+
+// A struct channel query reads one field, as a numeric or a string series, through the same
+// summarization as a numeric or string channel.
+func TestBuildSeriesPlanReadsStructField(t *testing.T) {
+	qe := newTestQueryExecution(withCatalog(&Datasource{}), nil)
+	dataset := `{"type":"saved","saved":{"rid":{"type":"literal","literal":"ri.catalog.main.dataset.test"}}}`
+	field := `{"type":"extractFromStruct","extractFromStruct":{"input":{"type":"selectStruct","selectStruct":{
+		"name":{"type":"literal","literal":"pose"},"dataset":` + dataset + `}},"fieldPath":[{"type":"literal","literal":"meta.span.max"}]}}`
+	tests := []struct {
+		name         string
+		fieldType    string
+		aggregations []string
+		splitBy      []string
+		// path walks from the plan root to the selectTags node, as in TestBuildSeriesPlanMatchesRequestShape.
+		path     []string
+		wantKeys string
+	}{
+		{"numeric field, bucketed", "", nil, nil, []string{"input", "numeric", "timeShift", "input"}, `[]`},
+		{"numeric field, LTTB", ChannelDataTypeNumeric, []string{AggLTTB}, nil, []string{"input", "numeric"}, `[]`},
+		{"string field", ChannelDataTypeString, nil, nil, []string{"input", "enum", "timeShift", "input"}, `[]`},
+		{"numeric field split by tags", "", nil, []string{"site"}, []string{"input", "numeric", "timeShift", "input"}, `[{"type":"literal","literal":"site"}]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			qm := NominalQueryModel{DatasetRid: "ri.catalog.main.dataset.test", Channel: "pose", ChannelDataType: ChannelDataTypeStruct,
+				StructFieldPath: "meta.span.max", StructFieldType: tt.fieldType, Aggregations: tt.aggregations, SplitByTags: tt.splitBy}
+			node := jsonValue(t, seriesPlanFor(qe, qm))
+			for _, key := range tt.path {
+				m, _ := node.(map[string]any)
+				if key != "input" && m["type"] != key {
+					t.Fatalf("expected %q node, got %v", key, m["type"])
+				}
+				node = m[key]
+			}
+			want := `{"type":"selectTags","selectTags":{"input":` + field + `,"tagKeys":` + tt.wantKeys + `}}`
+			if !reflect.DeepEqual(node, jsonValue(t, json.RawMessage(want))) {
+				got, _ := json.Marshal(node)
+				t.Errorf("series node mismatch\n got: %s\nwant: %s", got, want)
+			}
+		})
+	}
 }
 
 func TestBuildSeriesPlanLTTBUsesRawNumericPoints(t *testing.T) {

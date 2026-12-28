@@ -8,6 +8,8 @@ export const QUERY_TYPE_EVENTS = 'events' as const;
 
 export type LogSearchMode = 'contains' | 'regex';
 
+export type StructFieldType = 'numeric' | 'string';
+
 export type TagFilterOperator = '=' | '!=' | '=~' | '!~';
 
 /** One row of a tag filter. The regex operators use values[0] as the pattern. */
@@ -26,6 +28,9 @@ export interface NominalQuery extends DataQuery {
   channel?: string;
   dataScopeName?: string;
   channelDataType?: string;
+  // Struct channels only. The field to read, such as `meta.span.max` or `items[0].value`, and its type.
+  structFieldPath?: string;
+  structFieldType?: StructFieldType;
 
   // Bucket aggregations, or LTTB alone. Empty means MEAN. Numeric channels only.
   aggregations?: string[];
@@ -58,6 +63,10 @@ export const isCompleteComputeQuery = (q?: Partial<NominalQuery>) =>
     q?.channel?.trim() &&
       (isDatasetQuery(q) || ((q?.assetRid?.trim() || q?.runRid?.trim()) && q?.dataScopeName?.trim()))
   );
+
+/** The type of the values a query reads: its channel's type, or for a struct channel the type of its field. */
+export const valueDataType = (q?: Partial<NominalQuery>) =>
+  q?.channelDataType === 'struct' ? q.structFieldType ?? 'numeric' : q?.channelDataType;
 
 export const isRegexOperator = (operator: TagFilterOperator) => operator === '=~' || operator === '!~';
 

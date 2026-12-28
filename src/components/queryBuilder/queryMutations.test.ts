@@ -7,6 +7,7 @@ import {
   changeSelectedChannelQuery,
   changeSelectedDataScopeQuery,
   changeSplitByQuery,
+  changeStructFieldQuery,
   changeTagFilterQuery,
   inferChannelDataTypeQuery,
   removeTagFilterQuery,
@@ -92,6 +93,32 @@ describe('queryMutations', () => {
       expect(pick(inferChannelDataTypeQuery(start, to))).toEqual(expected);
     });
 
+    const structQuery: NominalQuery = {
+      ...baseQuery,
+      channelDataType: 'struct',
+      structFieldPath: 'meta.site',
+      structFieldType: 'string',
+    };
+    const pickField = (q: NominalQuery) => ({ p: q.structFieldPath, t: q.structFieldType });
+    it.each([
+      { to: 'struct', kept: true },
+      { to: '', kept: true },
+      { to: 'numeric', kept: false },
+      { to: 'log', kept: false },
+    ])('struct to "$to" keeps the field: $kept', ({ to, kept }) => {
+      const expected = kept ? pickField(structQuery) : { p: undefined, t: undefined };
+      expect(pickField(changeSelectedChannelQuery(structQuery, { channel: 'x', dataType: to }))).toEqual(expected);
+      expect(pickField(inferChannelDataTypeQuery(structQuery, to))).toEqual(expected);
+    });
+
+    it('keeps the struct field of a templated channel', () => {
+      const templated = { ...structQuery, channel: '$chan' };
+      expect(pickField(inferChannelDataTypeQuery(templated, 'numeric'))).toEqual(pickField(structQuery));
+      expect(pickField(changeSelectedChannelQuery(structQuery, { channel: '$chan', dataType: 'numeric' }))).toEqual(
+        pickField(structQuery)
+      );
+    });
+
     it('keeps filters while the old type is unknown', () => {
       expect(pick(inferChannelDataTypeQuery({ ...filtered, channelDataType: undefined }, 'log'))).toEqual(
         pick(filtered)
@@ -103,6 +130,14 @@ describe('queryMutations', () => {
     expect(inferChannelDataTypeQuery(baseQuery, 'string')).toEqual(
       expect.objectContaining({ assetRid: 'asset-a', channel: 'temp', channelDataType: 'string' })
     );
+  });
+
+  describe('struct field', () => {
+    it('sets the path and type, and drops a cleared path', () => {
+      const set = changeStructFieldQuery(baseQuery, { structFieldPath: 'meta.span.max', structFieldType: 'numeric' });
+      expect(set).toEqual(expect.objectContaining({ structFieldPath: 'meta.span.max', structFieldType: 'numeric' }));
+      expect(changeStructFieldQuery(set, { structFieldPath: '' })).not.toHaveProperty('structFieldPath');
+    });
   });
 
   describe('split by', () => {

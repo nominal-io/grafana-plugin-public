@@ -3,9 +3,12 @@ import React from 'react';
 import { act, render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import { QueryEditor } from './QueryEditor';
 import { NominalQuery, AggregationType, DEFAULT_AGGREGATIONS } from '../types';
+import { getDefaultTimeRange, LoadingState } from '@grafana/data';
 import { DataSource } from '../datasource';
 import { setupComboboxEnv } from '../test/comboboxEnv';
 import { AGGREGATION_RUN_DELAY_MS } from './queryBuilder/useNominalQueryBuilder';
+import { structFieldPathError } from './StructField';
+import { isRunnable } from './queryBuilder/useAggregationRun';
 
 // Mock Grafana runtime
 const post = jest.fn();
@@ -300,5 +303,192 @@ describe('Aggregation widget', () => {
     });
 
     expect(onRunQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe('Struct field', () => {
+  beforeAll(setupComboboxEnv);
+
+  beforeEach(() => {
+    post.mockReset();
+    post.mockImplementation(async (url: string) => (url.endsWith('/assets-by-rid') ? { [ASSET_RID]: ASSET } : {}));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  function StatefulEditor({
+    initial,
+    onChange,
+    onRunQuery,
+  }: {
+    initial: NominalQuery;
+    onChange: jest.Mock;
+    onRunQuery: jest.Mock;
+  }) {
+    const [query, setQuery] = React.useState(initial);
+    return (
+      <QueryEditor
+        query={query}
+        onChange={(next) => {
+          setQuery(next);
+          onChange(next);
+        }}
+        onRunQuery={onRunQuery}
+        datasource={mockDatasource}
+      />
+    );
+  }
+
+  const fieldInput = () => screen.queryByRole('textbox', { name: 'Struct field path' });
+
+  it.each([
+    { channelDataType: 'numeric', shown: false },
+    { channelDataType: 'string', shown: false },
+    { channelDataType: 'struct', shown: true },
+  ])('shows the field row for a $channelDataType channel: $shown', async ({ channelDataType, shown }) => {
+    render(
+      <QueryEditor
+        query={makeQuery({ channel: 'pose', channelDataType })}
+        onChange={jest.fn()}
+        onRunQuery={jest.fn()}
+        datasource={mockDatasource}
+      />
+    );
+    await settleInitialEffects();
+    expect(Boolean(fieldInput())).toBe(shown);
+    expect(Boolean(screen.queryByRole('radiogroup', { name: 'Struct field type' }))).toBe(shown);
+  });
+
+  it('shows a missing path as an error only after an edit or a failed run', async () => {
+    const struct = makeQuery({ channel: 'pose', channelDataType: 'struct' });
+    const { rerender } = render(<StatefulEditor initial={struct} onChange={jest.fn()} onRunQuery={jest.fn()} />);
+    await settleInitialEffects();
+    expect(screen.queryByText('Set a field path.')).not.toBeInTheDocument();
+
+    const input = fieldInput()!;
+    fireEvent.change(input, { target: { value: 'a' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByText('Set a field path.')).toBeInTheDocument();
+
+    rerender(
+      <QueryEditor
+        query={struct}
+        onChange={jest.fn()}
+        onRunQuery={jest.fn()}
+        datasource={mockDatasource}
+        data={{
+          state: LoadingState.Error,
+          series: [],
+          errors: [{ refId: 'A', message: 'x' }],
+          timeRange: getDefaultTimeRange(),
+        }}
+      />
+    );
+    expect(screen.getByText('Set a field path.')).toBeInTheDocument();
+  });
+
+  it('shows the aggregations of the field type', async () => {
+    const { rerender } = render(
+      <QueryEditor
+        query={makeQuery({
+          channel: 'pose',
+          channelDataType: 'struct',
+          structFieldPath: 'meta.site',
+          structFieldType: 'string',
+        })}
+        onChange={jest.fn()}
+        onRunQuery={jest.fn()}
+        datasource={mockDatasource}
+      />
+    );
+    await settleInitialEffects();
+    expect(screen.getByDisplayValue('Mode')).toBeInTheDocument();
+
+    rerender(
+      <QueryEditor
+        query={makeQuery({ channel: 'pose', channelDataType: 'struct', structFieldPath: 'meta.span.max' })}
+        onChange={jest.fn()}
+        onRunQuery={jest.fn()}
+        datasource={mockDatasource}
+      />
+    );
+    expect(screen.queryByDisplayValue('Mode')).not.toBeInTheDocument();
+    expect(within(getAggregationSection()).getByRole('combobox')).toBeInTheDocument();
+  });
+
+  it('saves the field path and type, and runs once the query has a field', async () => {
+    jest.useFakeTimers();
+    const onChange = jest.fn();
+    const onRunQuery = jest.fn();
+    render(
+      <StatefulEditor
+        initial={makeQuery({ channel: 'pose', channelDataType: 'struct' })}
+        onChange={onChange}
+        onRunQuery={onRunQuery}
+      />
+    );
+    await settleInitialEffects();
+
+    fireEvent.click(screen.getByRole('radio', { name: 'String' }));
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ structFieldType: 'string' }));
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      jest.advanceTimersByTime(AGGREGATION_RUN_DELAY_MS);
+      await Promise.resolve();
+    });
+    expect(onRunQuery).not.toHaveBeenCalled();
+
+    const input = fieldInput()!;
+    fireEvent.change(input, { target: { value: '$field' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ structFieldPath: '$field', structFieldType: 'string' })
+    );
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    await act(async () => {
+      jest.advanceTimersByTime(AGGREGATION_RUN_DELAY_MS);
+      await Promise.resolve();
+    });
+    expect(onRunQuery).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('isRunnable', () => {
+  const query = makeQuery({ channel: '$chan', channelDataType: 'numeric' });
+  it.each([
+    { name: 'the saved type', type: undefined, path: undefined, want: true },
+    {
+      name: 'a struct type found for a templated channel, without a path',
+      type: 'struct',
+      path: undefined,
+      want: false,
+    },
+    { name: 'a struct type found for a templated channel, with a path', type: 'struct', path: 'a.b', want: true },
+  ])('follows $name', ({ type, path, want }) => {
+    expect(isRunnable({ ...query, structFieldPath: path }, type)).toBe(want);
+  });
+});
+
+describe('structFieldPathError', () => {
+  it.each([
+    ['', 'Set a field path.'],
+    ['meta.span.max', undefined],
+    ['items[0].value', undefined],
+    ['0.value', undefined],
+    ['meta.$field', undefined],
+    ['.meta', 'Use keys separated by dots and [n] for array elements, for example items[0].value.'],
+    ['meta.', 'Use keys separated by dots and [n] for array elements, for example items[0].value.'],
+    ['meta..span', 'Use keys separated by dots and [n] for array elements, for example items[0].value.'],
+    ['items[]', 'Use keys separated by dots and [n] for array elements, for example items[0].value.'],
+    ['items[-1]', 'Use keys separated by dots and [n] for array elements, for example items[0].value.'],
+    ['items]', 'Use keys separated by dots and [n] for array elements, for example items[0].value.'],
+    ['items[0', 'Use keys separated by dots and [n] for array elements, for example items[0].value.'],
+    ['[0][1]', undefined],
+  ])('%j gives %j', (path, want) => {
+    expect(structFieldPathError(path)).toBe(want);
   });
 });

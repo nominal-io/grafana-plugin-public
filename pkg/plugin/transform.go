@@ -62,6 +62,12 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 				// The fieldless frame carries the warning, since Grafana shows notices only from frames.
 				if _, ok := noMatchNotice(qm); ok && len(response.Frames) == 0 {
 					response = noMatchResponse(qm)
+				} else if qm.ChannelDataType == ChannelDataTypeStruct && len(response.Frames) == 0 {
+					// Points where the field is missing or of another type are left out, so a wrong
+					// path reads as no data.
+					response = warningResponse(qm, fmt.Sprintf(
+						"No %s values at `%s` in channel `%s` in this time range. If the channel has data here, check the field path and its type.",
+						qm.valueType(), qm.StructFieldPath, qm.Channel))
 				}
 			}
 
@@ -153,7 +159,7 @@ const maxSplitSeries = 500
 
 // framesPerGroup is the number of frames each group of a split query produces.
 func framesPerGroup(qm NominalQueryModel) int {
-	if qm.ChannelDataType == ChannelDataTypeString {
+	if qm.valueType() == ChannelDataTypeString {
 		return 1
 	}
 	return max(1, len(qm.Aggregations))
@@ -198,6 +204,7 @@ func framesFor(result TransformResult, qm NominalQueryModel, limit int, nulls nu
 
 func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel, nulls nullability) data.Frames {
 	labels := g.Labels
+	name := qm.seriesName()
 	suffix := labelPairs(labels)
 	named := func(name string) string {
 		if suffix == "" {
@@ -214,7 +221,7 @@ func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel, nulls nullabi
 			return nil
 		}
 		capTimes(g.TimePoints, qm.Range.To)
-		frame := data.NewFrame(named(qm.Channel))
+		frame := data.NewFrame(named(name))
 		// Mark enum frames as table type so panels like Stat can pick up string fields.
 		// Time series frames filter to numeric fields only by default.
 		frame.Meta = &data.FrameMeta{
@@ -240,10 +247,10 @@ func groupFrames(g seriesGroup, isEnum bool, qm NominalQueryModel, nulls nullabi
 			continue
 		}
 		capTimes(agg.TimePoints, qm.Range.To)
-		displayName := qm.Channel
+		displayName := name
 		fieldLabels := labels
 		if qm.ExplicitAggregations {
-			displayName = fmt.Sprintf("%s (%s)", qm.Channel, agg.Name)
+			displayName = fmt.Sprintf("%s (%s)", name, agg.Name)
 			if labels != nil && len(qm.Aggregations) > 1 {
 				// The group's labels go in last, so a split tag of the same name keeps its value.
 				fieldLabels = data.Labels{aggregationLabel: agg.Name}
@@ -321,6 +328,10 @@ func noMatchNotice(qm NominalQueryModel) (data.Notice, bool) {
 		return data.Notice{}, false
 	}
 	text := fmt.Sprintf("No data for channel %q", qm.Channel)
+	if qm.ChannelDataType == ChannelDataTypeStruct {
+		text += fmt.Sprintf(" at `%s`", qm.StructFieldPath)
+		check = append(check, "the field path")
+	}
 	if qm.DatasetRid == "" {
 		text += fmt.Sprintf(" in data scope %q", qm.DataScopeName)
 		check = append(check, "the data scope")
