@@ -2,6 +2,7 @@ import React from 'react';
 import { css } from '@emotion/css';
 import { dateTimeFormat, type GrafanaTheme2 } from '@grafana/data';
 import { Button, IconButton, Input, Spinner, Stack, Text, useStyles2 } from '@grafana/ui';
+import { MAX_ARRAY_ELEMENTS } from '../types';
 import type { ChannelSampleModel, SampleState } from './useChannelSample';
 
 export interface SampleField {
@@ -237,8 +238,9 @@ const lengthText = (length: number) =>
     ? 'Latest value has no elements.'
     : `Latest value has ${length} ${length === 1 ? 'element' : 'elements'} (indices 0 to ${length - 1}).`;
 
-/** The length of the latest value of an array channel, and whether the index is past its end. */
-export function ArrayLength({ sample, index }: { sample: ChannelSampleModel; index?: string }) {
+/** The length of the latest array, with a warning when the index is past its end or the array is too long to read
+ *  with All. */
+export function ArrayLength({ sample, index, all }: { sample: ChannelSampleModel; index?: string; all?: boolean }) {
   const { state } = sample;
   if (!state) {
     return null;
@@ -254,7 +256,7 @@ export function ArrayLength({ sample, index }: { sample: ChannelSampleModel; ind
   const length = done.length ?? 0;
   const at = index?.trim() || '0';
   // A $variable index is not checked.
-  const past = /^\d+$/.test(at) && Number(at) >= length;
+  const past = !all && /^\d+$/.test(at) && Number(at) >= length;
   return (
     <SampleLine sample={sample}>
       <Stack gap={1} alignItems="center" wrap>
@@ -262,6 +264,11 @@ export function ArrayLength({ sample, index }: { sample: ChannelSampleModel; ind
         {past && (
           <Text variant="bodySmall" color="warning">
             Index {at} is past the end.
+          </Text>
+        )}
+        {length > MAX_ARRAY_ELEMENTS && (
+          <Text variant="bodySmall" color="warning">
+            Too long for All mode, which reads up to {MAX_ARRAY_ELEMENTS} elements.
           </Text>
         )}
       </Stack>

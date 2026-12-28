@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
+	unitsapi "github.com/nominal-io/nominal-api-go/scout/units/api"
 	computev1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/compute/v1"
 	nominaltime "github.com/nominal-io/nominal-api-protos-go/nominal/protos/types/time"
 	"github.com/palantir/pkg/bearertoken"
@@ -20,7 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// maxComputeResponseBytes bounds a sample response. gRPC checks it before it reads
+// maxComputeResponseBytes bounds a whole-array or sample response. gRPC checks it before it reads
 // the message.
 const maxComputeResponseBytes = 64 << 20
 
@@ -118,6 +120,18 @@ func protoTimestamp(t time.Time) *nominaltime.Timestamp {
 	return &nominaltime.Timestamp{Seconds: new(t.Unix()), Nanos: new(int64(t.Nanosecond()))}
 }
 
+// wholeArraySpec reads every element of an array channel, the last array in each of the query's buckets.
+// Array series take no time range filter, so the buckets cover the range as given.
+func wholeArraySpec(qm NominalQueryModel) *computev1.ComputationSpec {
+	return &computev1.ComputationSpec{Kind: &computev1.ComputationSpec_SeriesSummary{SeriesSummary: &computev1.SeriesSummarySpec{
+		Input:        wholeArraySeries(qm, qm.ChannelDataType),
+		OutputFormat: new(computev1.ComputeOutputFormat_COMPUTE_OUTPUT_FORMAT_ARROW),
+		Summarization: &computev1.SeriesSummarization{Kind: &computev1.SeriesSummarization_BucketCount{
+			BucketCount: &computev1.BucketCountSummary{BucketCount: int32(qm.Points.Count)},
+		}},
+	}}}
+}
+
 // wholeArraySeries selects every element of an array channel across every series the source and
 // filters keep.
 func wholeArraySeries(qm NominalQueryModel, dataType string) *computev1.SeriesExpression {
@@ -200,4 +214,31 @@ func stringSet(values []string) *computev1.ParameterizedStringSet {
 		constants[i] = stringLiteral(v)
 	}
 	return &computev1.ParameterizedStringSet{Kind: &computev1.ParameterizedStringSet_Literal{Literal: &computev1.ParameterizedStringSetLiteral{Values: constants}}}
+}
+
+// outcomeToConjure wraps a whole-array outcome in the Conjure result the transform reads.
+func outcomeToConjure(o *computev1.ComputationOutcomeWithUnits) (computeapi.ComputeWithUnitsResult, error) {
+	var result computeapi.ComputeWithUnitsResult
+	if symbol, ok := o.GetUnits().GetKind().(*computev1.ComputationUnits_Single); ok {
+		if s, ok := symbol.Single.GetKind().(*computev1.ComputedUnit_Symbol); ok {
+			result.UnitResult = computeapi.NewComputeUnitResultFromSingle(computeapi.NewUnitResultFromSuccess(unitsapi.UnitSymbol(s.Symbol)))
+		}
+	}
+	if f := o.GetOutcome().GetFailure(); f != nil {
+		result.ComputeResult = computeapi.NewComputeNodeResultFromError(computeapi.ErrorResult{
+			ErrorType: computeapi.ErrorType(f.GetErrorType()), Code: computeapi.ErrorCode(f.GetHttpStatusCode())})
+		return result, nil
+	}
+	arrow := o.GetOutcome().GetSuccess().GetArrow()
+	var plot computeapi.ArrowArrayPlot
+	switch arrow.GetShape() {
+	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_NUMERIC_ARRAY_BUCKETS:
+		plot = computeapi.NewArrowArrayPlotFromBucketedNumeric(computeapi.BucketedNumericArrayPlot{ArrowBinary: arrow.GetIpcStream()})
+	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_CATEGORICAL_ARRAY_BUCKETS:
+		plot = computeapi.NewArrowArrayPlotFromBucketedEnum(computeapi.BucketedEnumArrayPlot{ArrowBinary: arrow.GetIpcStream()})
+	default:
+		return result, fmt.Errorf("unexpected compute result %T %s", o.GetOutcome().GetSuccess().GetKind(), arrow.GetShape())
+	}
+	result.ComputeResult = computeapi.NewComputeNodeResultFromSuccess(computeapi.NewComputeNodeResponseFromArray(plot))
+	return result, nil
 }

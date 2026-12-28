@@ -42,7 +42,7 @@ function clearedWhenKindChanges(query: NominalQuery, newType: string, channel = 
   const keepAll = !newType || channel?.includes('$');
   const { structFieldPath: _p, structFieldType: _t, ...unstructured } = query;
   const withField = keepAll || newType === 'struct' ? query : unstructured;
-  const { arrayIndex: _i, ...unindexed } = withField;
+  const { arrayIndex: _i, arrayAllElements: _a, ...unindexed } = withField;
   const kept = keepAll || isArrayChannelType(newType) ? withField : unindexed;
   if (!oldType || !newType || (oldType === 'log') === (newType === 'log')) {
     return kept;
@@ -134,6 +134,14 @@ export function changeStructFieldQuery(
 ): NominalQuery {
   const { structFieldPath, ...rest } = { ...query, ...patch };
   return structFieldPath ? { ...rest, structFieldPath } : rest;
+}
+
+// All elements reads the last array in each bucket and returns its own series per element, so aggregations and
+// Split by do not apply. The index is kept for a switch back, and Index without one reads 0.
+export function changeArrayAllElementsQuery(query: NominalQuery, all: boolean): NominalQuery {
+  const { arrayAllElements: _a, ...indexed } = query;
+  const { aggregations: _g, splitByTags: _s, ...rest } = indexed;
+  return all ? { ...rest, arrayAllElements: true } : { ...indexed, arrayIndex: indexed.arrayIndex || '0' };
 }
 
 // A cleared index is saved as 0, which it reads, so the query does not get the notice for a missing index.

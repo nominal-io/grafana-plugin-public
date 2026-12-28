@@ -9,6 +9,7 @@ import {
   changeSplitByQuery,
   changeStructFieldQuery,
   changeArrayIndexQuery,
+  changeArrayAllElementsQuery,
   changeTagFilterQuery,
   inferChannelDataTypeQuery,
   removeTagFilterQuery,
@@ -120,16 +121,23 @@ describe('queryMutations', () => {
       );
     });
 
-    const arrayQuery: NominalQuery = { ...baseQuery, channelDataType: 'double_array', arrayIndex: '3' };
+    const arrayQuery: NominalQuery = {
+      ...baseQuery,
+      channelDataType: 'double_array',
+      arrayIndex: '3',
+      arrayAllElements: true,
+    };
     it.each([
       { to: 'string_array', kept: true },
       { to: '', kept: true },
       { to: 'numeric', kept: false },
       { to: 'struct', kept: false },
-    ])('array to "$to" keeps the index: $kept', ({ to, kept }) => {
-      const expected = kept ? '3' : undefined;
-      expect(changeSelectedChannelQuery(arrayQuery, { channel: 'x', dataType: to }).arrayIndex).toBe(expected);
-      expect(inferChannelDataTypeQuery(arrayQuery, to).arrayIndex).toBe(expected);
+    ])('array to "$to" keeps the index and All: $kept', ({ to, kept }) => {
+      const expected = kept ? { arrayIndex: '3', arrayAllElements: true } : {};
+      const pick = ({ arrayIndex, arrayAllElements }: NominalQuery) =>
+        JSON.parse(JSON.stringify({ arrayIndex, arrayAllElements }));
+      expect(pick(changeSelectedChannelQuery(arrayQuery, { channel: 'x', dataType: to }))).toEqual(expected);
+      expect(pick(inferChannelDataTypeQuery(arrayQuery, to))).toEqual(expected);
     });
 
     it('keeps the index of a templated channel', () => {
@@ -170,6 +178,17 @@ describe('queryMutations', () => {
       { name: 'other channels get none', query: baseQuery, dataType: 'numeric', want: undefined },
     ])('$name', ({ query, dataType, want }) => {
       expect(changeSelectedChannelQuery(query, { channel: 'joints', dataType }).arrayIndex).toBe(want);
+    });
+
+    it('All drops aggregations and Split by and keeps the index; Index drops All', () => {
+      const indexed: NominalQuery = { ...baseQuery, arrayIndex: '2', aggregations: ['MAX'], splitByTags: ['vehicle'] };
+      const all = changeArrayAllElementsQuery(indexed, true);
+      expect(all).toEqual({ ...baseQuery, arrayIndex: '2', arrayAllElements: true });
+      expect(changeArrayAllElementsQuery(all, false)).toEqual({ ...baseQuery, arrayIndex: '2' });
+      expect(changeArrayAllElementsQuery({ ...baseQuery, arrayAllElements: true }, false)).toEqual({
+        ...baseQuery,
+        arrayIndex: '0',
+      });
     });
   });
 
