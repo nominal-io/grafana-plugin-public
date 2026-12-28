@@ -1,6 +1,7 @@
 import {
   AggregationType,
   DEFAULT_AGGREGATIONS,
+  isArrayChannelType,
   isDatasetQuery,
   QUERY_TYPE_COMPUTE,
   type LogSearchMode,
@@ -34,12 +35,15 @@ export function changeSelectedDataScopeQuery(query: NominalQuery, dataScopeName:
 }
 
 // Tag filters, Split by and the log search mean different things on log and other channels. A struct field
-// applies only to a struct channel. A templated channel keeps it, since the variable can pick a struct channel
-// again and the backend ignores the field on other channels.
+// applies only to a struct channel, and an index only to an array channel. A templated channel keeps them, since
+// the variable can pick such a channel again and the backend ignores them on other channels.
 function clearedWhenKindChanges(query: NominalQuery, newType: string, channel = query.channel): NominalQuery {
   const oldType = query.channelDataType;
+  const keepAll = !newType || channel?.includes('$');
   const { structFieldPath: _p, structFieldType: _t, ...unstructured } = query;
-  const kept = !newType || newType === 'struct' || channel?.includes('$') ? query : unstructured;
+  const withField = keepAll || newType === 'struct' ? query : unstructured;
+  const { arrayIndex: _i, ...unindexed } = withField;
+  const kept = keepAll || isArrayChannelType(newType) ? withField : unindexed;
   if (!oldType || !newType || (oldType === 'log') === (newType === 'log')) {
     return kept;
   }
@@ -57,8 +61,12 @@ export function changeSelectedChannelQuery(
     dataType: string;
   }
 ): NominalQuery {
+  const kept = clearedWhenKindChanges(query, dataType, channel);
   return {
-    ...clearedWhenKindChanges(query, dataType, channel),
+    ...kept,
+    // An array query without an index reads element 0 with a notice asking for one, so a picked array channel
+    // starts at 0 explicitly.
+    ...(isArrayChannelType(dataType) && !kept.arrayIndex && { arrayIndex: '0' }),
     channel,
     channelDataType: dataType,
     // A dataset query has no data scope; do not add an empty one.
@@ -126,6 +134,11 @@ export function changeStructFieldQuery(
 ): NominalQuery {
   const { structFieldPath, ...rest } = { ...query, ...patch };
   return structFieldPath ? { ...rest, structFieldPath } : rest;
+}
+
+// A cleared index is saved as 0, which it reads, so the query does not get the notice for a missing index.
+export function changeArrayIndexQuery(query: NominalQuery, arrayIndex: string): NominalQuery {
+  return { ...query, arrayIndex: arrayIndex.trim() || '0' };
 }
 
 export function changeLogSearchQuery(

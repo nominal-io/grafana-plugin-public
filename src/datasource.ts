@@ -128,8 +128,10 @@ interface PageQuery extends NominalQuery {
   adHocFilters?: TagFilter[];
   // The RID text before interpolation, so backend errors can name the variable.
   templateSources?: { assetRid?: string; datasetRid?: string; runRid?: string };
-  // The struct field path before interpolation, when it holds a variable, so backend errors can name the variable.
+  // The struct field path and the array index before interpolation, when they hold a variable, so backend errors
+  // can name the variable.
   structFieldPathSource?: string;
+  arrayIndexSource?: string;
 }
 
 const sessions = new Map<string, ScrollSession>();
@@ -820,6 +822,8 @@ export class DataSource
       dataScopeName: getTemplateSrv().replace(query.dataScopeName || '', scopedVars),
       structFieldPath: query.structFieldPath && getTemplateSrv().replace(query.structFieldPath, scopedVars),
       structFieldPathSource: templated(query.structFieldPath),
+      arrayIndex: query.arrayIndex && getTemplateSrv().replace(query.arrayIndex, scopedVars),
+      arrayIndexSource: templated(query.arrayIndex),
       // The RID text before interpolation, so backend errors can name the variable. Always assigned so a copied
       // query with interpolated RIDs drops it.
       templateSources: Object.values(templateSources).some(Boolean) ? templateSources : undefined,

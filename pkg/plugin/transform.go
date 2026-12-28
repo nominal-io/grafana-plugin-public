@@ -68,6 +68,12 @@ func (e *NominalQueryExecution) transformBatchResult(result computeapi.ComputeWi
 					response = warningResponse(qm, fmt.Sprintf(
 						"No %s values at `%s` in channel `%s` in this time range. If the channel has data here, check the field path and its type.",
 						qm.valueType(), qm.StructFieldPath, qm.Channel))
+				} else if qm.isArray() && len(response.Frames) == 0 {
+					// Points whose array has no element at the index are left out.
+					index, _ := qm.arrayIndex()
+					response = warningResponse(qm, fmt.Sprintf(
+						"No values at index %d in channel `%s` in this time range. If the channel has data here, check the index.",
+						index, qm.Channel))
 				}
 			}
 
@@ -331,6 +337,11 @@ func noMatchNotice(qm NominalQueryModel) (data.Notice, bool) {
 	if qm.ChannelDataType == ChannelDataTypeStruct {
 		text += fmt.Sprintf(" at `%s`", qm.StructFieldPath)
 		check = append(check, "the field path")
+	}
+	if qm.isArray() {
+		index, _ := qm.arrayIndex()
+		text += fmt.Sprintf(" at index %d", index)
+		check = append(check, "the index")
 	}
 	if qm.DatasetRid == "" {
 		text += fmt.Sprintf(" in data scope %q", qm.DataScopeName)
