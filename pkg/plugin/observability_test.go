@@ -522,3 +522,24 @@ func TestCancelledResourceRequestIsNotLoggedAsError(t *testing.T) {
 		})
 	}
 }
+
+// A Conjure error the client cannot decode into its registered type still names its error.
+func TestExtractErrorDetailsReadsUndecodedConjureError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"errorCode":"INVALID_ARGUMENT","errorName":"Compute:ChannelHasWrongType","errorInstanceId":"fa604ec9-9de3-4f86-bd67-aa621721e7f4",` +
+			`"parameters":{"seriesType":"DOUBLE_ARRAY","validTypes":"[STRUCT]","channel":"DataSourceAndChannel{dataSourceRid: ri.x, channel: pose}"}}`))
+	}))
+	defer server.Close()
+	client, err := newConjureClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = computeapi1.NewComputeServiceClient(client).Compute(context.Background(), "token",
+		newNominalQueryExecution(nil, nil).buildComputeRequest(NominalQueryModel{DatasetRid: "ri.x", Channel: "pose"}, backend.TimeRange{}))
+	want := errorDetails{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Name: "Compute:ChannelHasWrongType", InstanceID: "fa604ec9-9de3-4f86-bd67-aa621721e7f4"}
+	if got := extractErrorDetails(err); got != want {
+		t.Errorf("details = %+v, want %+v", got, want)
+	}
+}

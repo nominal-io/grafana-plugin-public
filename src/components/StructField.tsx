@@ -1,6 +1,8 @@
 import React from 'react';
 import { RadioButtonGroup } from '@grafana/ui';
 import type { NominalQuery, StructFieldType } from '../types';
+import { SampleButton } from './ChannelSample';
+import type { ChannelSampleModel } from './useChannelSample';
 import { CommitInput } from './CommitInput';
 import { InputRow } from './InputRow';
 import { changeStructFieldQuery } from './queryBuilder/queryMutations';
@@ -29,10 +31,12 @@ export function StructField({
   query,
   onChange,
   failed,
+  sample,
 }: {
   query: NominalQuery;
   onChange: (query: NominalQuery) => void;
   failed: boolean;
+  sample: ChannelSampleModel;
 }) {
   const [touched, setTouched] = React.useState(false);
   const path = query.structFieldPath ?? '';
@@ -43,12 +47,15 @@ export function StructField({
       error={error}
       tooltip="Keys separated by dots and [n] for array elements, counted from 0, for example items[0].value, or a $variable. A path that does not exist, or a value not of the chosen type, returns no data rather than an error. Applied on Enter or when the field loses focus."
       controls={
-        <RadioButtonGroup
-          aria-label="Struct field type"
-          options={TYPE_OPTIONS}
-          value={query.structFieldType ?? 'numeric'}
-          onChange={(structFieldType) => onChange(changeStructFieldQuery(query, { structFieldType }))}
-        />
+        <>
+          <RadioButtonGroup
+            aria-label="Struct field type"
+            options={TYPE_OPTIONS}
+            value={query.structFieldType ?? 'numeric'}
+            onChange={(structFieldType) => onChange(changeStructFieldQuery(query, { structFieldType }))}
+          />
+          <SampleButton sample={sample} show="Show sample" hide="Hide sample" />
+        </>
       }
     >
       <CommitInput

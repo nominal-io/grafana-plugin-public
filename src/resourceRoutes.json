@@ -12,6 +12,7 @@
   "eventLabels": "event-labels",
   "tagKeys": "tag-keys",
   "tagValues": "tag-values",
+  "channelSample": "channel-sample",
   "oauthStart": "oauth/start",
   "oauthLogin": "oauth/login",
   "oauthStatus": "oauth/status",

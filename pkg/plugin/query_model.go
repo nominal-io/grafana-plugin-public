@@ -510,17 +510,23 @@ func (e *NominalQueryExecution) prepareQuery(q backend.DataQuery) (preparedQuery
 	return preparedQuery{Query: q, Model: qm, Kind: preparedQueryBatchable}, nil
 }
 
+// channelTypeName names a channel type with its article, such as "a numeric" or "a string array". An
+// empty type is numeric.
+func channelTypeName(t string) string {
+	name := strings.ReplaceAll(cmp.Or(t, ChannelDataTypeNumeric), "_", " ")
+	if strings.ContainsAny(name[:1], "aeiou") {
+		return "an " + name
+	}
+	return "a " + name
+}
+
 // finishComputeQuery checks and normalizes a query once its run and channel type are known.
 // savedType is the channel type the query was saved with.
 func finishComputeQuery(p preparedQuery, savedType string) (preparedQuery, *backend.DataResponse) {
 	q, qm := p.Query, p.Model
 	if !supportedChannelDataType(qm.ChannelDataType) {
-		typeName, article := strings.ReplaceAll(qm.ChannelDataType, "_", " "), "a"
-		if strings.ContainsAny(typeName[:1], "aeiou") {
-			article = "an"
-		}
 		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream,
-			fmt.Sprintf("Channel `%s` is %s %s channel. %s", qm.Channel, article, typeName, supportedChannelTypesText))
+			fmt.Sprintf("Channel `%s` is %s channel. %s", qm.Channel, channelTypeName(qm.ChannelDataType), supportedChannelTypesText))
 		return preparedQuery{}, &response
 	}
 	if qm.ChannelDataType == ChannelDataTypeStruct {
@@ -539,7 +545,7 @@ func finishComputeQuery(p preparedQuery, savedType string) (preparedQuery, *back
 	// A dataset variable can switch the source to one where the channel is not a log.
 	if savedType == ChannelDataTypeLog && qm.ChannelDataType != ChannelDataTypeLog &&
 		(qm.LogSearch != "" || slices.ContainsFunc(qm.TagFilters, TagFilter.isRegex)) {
-		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, fmt.Sprintf("Channel `%s` is %s in this source, but the query's filters were written for a log channel.", qm.Channel, qm.ChannelDataType))
+		response := backend.ErrDataResponseWithSource(backend.StatusBadRequest, backend.ErrorSourceDownstream, fmt.Sprintf("Channel `%s` is %s channel in this source, but the query's filters were written for a log channel.", qm.Channel, channelTypeName(qm.ChannelDataType)))
 		return preparedQuery{}, &response
 	}
 	if prepErr := normalizeAggregations(&qm); prepErr != nil {
