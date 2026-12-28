@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"errors"
+	"net"
 	"net/url"
 
 	"github.com/palantir/pkg/bearertoken"
@@ -28,6 +29,16 @@ func dialNominalGRPC(baseURL, userAgent string) (*grpc.ClientConn, error) {
 		grpc.WithInitialWindowSize(grpcWindowSize),
 		grpc.WithInitialConnWindowSize(grpcWindowSize),
 	)
+}
+
+// isLoopbackHTTP reports an http base URL whose host is a loopback IP address.
+func isLoopbackHTTP(baseURL string) bool {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme != "http" {
+		return false
+	}
+	ip := net.ParseIP(parsed.Hostname())
+	return ip != nil && ip.IsLoopback()
 }
 
 // withBearerToken attaches the API key to a gRPC call.

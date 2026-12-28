@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	computeapi "github.com/nominal-io/nominal-api-go/scout/compute/api"
 	unitsapi "github.com/nominal-io/nominal-api-go/scout/units/api"
 	computev1 "github.com/nominal-io/nominal-api-protos-go/nominal/protos/compute/v1"
@@ -22,8 +24,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// maxComputeResponseBytes bounds a whole-array or sample response. gRPC checks it before it reads
-// the message.
+// maxComputeResponseBytes bounds a compute response. gRPC checks it before it reads the message.
 const maxComputeResponseBytes = 64 << 20
 
 // errResponseTooLarge carries a 4xx status, so the request is not killed: Nominal has finished it.
@@ -46,7 +47,14 @@ func (d *Datasource) batchComputeGRPC(ctx context.Context, token bearertoken.Tok
 		if err == nil {
 			return resp.GetResults(), nil
 		}
-		err = computeGRPCError(err, len(trailer) > 0)
+		answered := len(trailer) > 0
+		if !answered && streamReset(ctx, err) {
+			log.DefaultLogger.FromContext(ctx).Warn("Compute call was reset before Nominal answered; not retrying", "error", err, "queryCount", len(inputs))
+			st := status.Convert(err)
+			// The call may still be running on Nominal.
+			return nil, errors.Join(errNoAnswer, &apiError{Status: http.StatusInternalServerError, ErrorCode: st.Code().String(), ErrorName: st.Message()})
+		}
+		err = computeGRPCError(err, answered)
 		if retried || !retryable(err) {
 			return nil, err
 		}
@@ -56,6 +64,40 @@ func (d *Datasource) batchComputeGRPC(ctx context.Context, token bearertoken.Tok
 		case <-time.After(computeRetryDelay):
 		}
 	}
+}
+
+// streamReset reports a call that ended without an answer and not by the caller: the server or a
+// proxy reset the stream. gRPC reports a reset as Internal, or as Canceled for the CANCEL code.
+func streamReset(ctx context.Context, err error) bool {
+	code := status.Code(err)
+	return code == codes.Internal || (code == codes.Canceled && ctx.Err() == nil)
+}
+
+// conjureComputeTTL is how long a data source keeps using the Conjure compute service after gRPC
+// compute answered Unimplemented.
+const conjureComputeTTL = 5 * time.Minute
+
+// computeOnConjure reports whether this data source's calls go to the Conjure compute service, because
+// its local server did not serve gRPC compute.
+func (d *Datasource) computeOnConjure() bool {
+	return time.Now().UnixNano() < d.conjureComputeUntil.Load()
+}
+
+// fallBackToConjure reports whether a call that failed with err should run on the Conjure compute
+// service instead, and remembers that for conjureComputeTTL. Nominal Desktop builds before 0.11.0
+// serve compute only there, so this applies only to an http base URL on a loopback IP address.
+func (d *Datasource) fallBackToConjure(ctx context.Context, err error) bool {
+	var apiErr *apiError
+	if !d.loopbackHTTP || !errors.As(err, &apiErr) || apiErr.ErrorCode != codes.Unimplemented.String() {
+		return false
+	}
+	now := time.Now()
+	until := d.conjureComputeUntil.Load()
+	// Only the call that moves the data source over logs it, so this logs at most once per TTL.
+	if d.conjureComputeUntil.CompareAndSwap(until, now.Add(conjureComputeTTL).UnixNano()) && now.UnixNano() >= until {
+		log.DefaultLogger.FromContext(ctx).Warn("The local Nominal server does not serve compute over gRPC; compute queries use its HTTP API", "for", conjureComputeTTL)
+	}
+	return true
 }
 
 // retryable reports a 429 or 503. The size limit error is a 413, and a failed connection a 502.
@@ -120,16 +162,116 @@ func protoTimestamp(t time.Time) *nominaltime.Timestamp {
 	return &nominaltime.Timestamp{Seconds: new(t.Unix()), Nanos: new(int64(t.Nanosecond()))}
 }
 
-// wholeArraySpec reads every element of an array channel, the last array in each of the query's buckets.
-// Array series take no time range filter, so the buckets cover the range as given.
-func wholeArraySpec(qm NominalQueryModel) *computev1.ComputationSpec {
-	return &computev1.ComputationSpec{Kind: &computev1.ComputationSpec_SeriesSummary{SeriesSummary: &computev1.SeriesSummarySpec{
-		Input:        wholeArraySeries(qm, qm.ChannelDataType),
-		OutputFormat: new(computev1.ComputeOutputFormat_COMPUTE_OUTPUT_FORMAT_ARROW),
-		Summarization: &computev1.SeriesSummarization{Kind: &computev1.SeriesSummarization_BucketCount{
-			BucketCount: &computev1.BucketCountSummary{BucketCount: int32(qm.Points.Count)},
-		}},
+// computeSpec is the computation for a query that is not a log query, and the range it runs over.
+func (e *NominalQueryExecution) computeSpec(qm NominalQueryModel, timeRange backend.TimeRange) (*computev1.ComputationSpec, backend.TimeRange) {
+	summary := &computev1.SeriesSummarySpec{
+		OutputFormat:  new(computev1.ComputeOutputFormat_COMPUTE_OUTPUT_FORMAT_ARROW),
+		Summarization: bucketCount(qm.Points.Count),
+	}
+	spec := &computev1.ComputationSpec{Kind: &computev1.ComputationSpec_SeriesSummary{SeriesSummary: summary}}
+	sel := seriesSelection(qm)
+	switch {
+	case qm.wholeArray():
+		// Array series take no time range filter, so the buckets cover the range as given.
+		summary.Input = wholeArraySeries(qm, qm.ChannelDataType)
+		return spec, timeRange
+	case qm.valueType() == ChannelDataTypeString:
+		series := &computev1.CategoricalExpression{Kind: &computev1.CategoricalExpression_TagSelection{TagSelection: &computev1.CategoricalTagSelectionExpression{
+			Input: grpcEnumInput(qm, sel), Keys: &computev1.TagKeySet{Keys: stringSet(uniqueStrings(qm.SplitByTags))},
+		}}}
+		requestRange, aligned := alignedBucketRange(timeRange, qm.Points.Count)
+		if aligned {
+			start, end := e.bucketFilterBounds(timeRange, requestRange)
+			series = &computev1.CategoricalExpression{Kind: &computev1.CategoricalExpression_TimeRangeFilter{TimeRangeFilter: &computev1.CategoricalTimeRangeFilterExpression{
+				Input: series, Start: timestampConstant(start), End: timestampConstant(&end),
+			}}}
+		}
+		summary.Input = &computev1.SeriesExpression{Kind: &computev1.SeriesExpression_Categorical{Categorical: series}}
+		return spec, requestRange
+	}
+	splitKeys := make([]*computev1.StringConstant, 0, len(qm.SplitByTags))
+	for _, key := range uniqueStrings(qm.SplitByTags) {
+		splitKeys = append(splitKeys, stringLiteral(key))
+	}
+	series := &computev1.NumericExpression{Kind: &computev1.NumericExpression_TagSelection{TagSelection: &computev1.NumericTagSelectionExpression{
+		Input: grpcNumericInput(qm, sel), RetainedTagKeys: splitKeys,
 	}}}
+	if slices.Contains(qm.Aggregations, AggLTTB) {
+		summary.Input = &computev1.SeriesExpression{Kind: &computev1.SeriesExpression_Numeric{Numeric: series}}
+		summary.Summarization = &computev1.SeriesSummarization{Kind: &computev1.SeriesSummarization_LargestTriangleThreeBuckets{
+			LargestTriangleThreeBuckets: &computev1.LargestTriangleThreeBucketsSummary{MaxPointsPerGroup: int32(qm.Points.Count)},
+		}}
+		return spec, timeRange
+	}
+	requestRange, aligned := alignedBucketRange(timeRange, qm.Points.Count)
+	if aligned {
+		start, end := e.bucketFilterBounds(timeRange, requestRange)
+		series = &computev1.NumericExpression{Kind: &computev1.NumericExpression_TimeRangeFilter{TimeRangeFilter: &computev1.NumericTimeRangeFilterExpression{
+			Input: series, Start: timestampConstant(start), End: timestampConstant(&end),
+		}}}
+	}
+	summary.Input = &computev1.SeriesExpression{Kind: &computev1.SeriesExpression_Numeric{Numeric: series}}
+	columns := make([]*computev1.NumericOutputColumn, len(qm.Aggregations))
+	for i, agg := range qm.Aggregations {
+		statistic := computev1.NumericOutputStatistic(computev1.NumericOutputStatistic_value["NUMERIC_OUTPUT_STATISTIC_"+agg])
+		columns[i] = &computev1.NumericOutputColumn{Kind: &computev1.NumericOutputColumn_Statistic{Statistic: statistic}}
+	}
+	summary.NumericOutput = &computev1.NumericOutputSelection{Columns: &computev1.NumericOutputColumns{Columns: columns}}
+	return spec, requestRange
+}
+
+func bucketCount(n int) *computev1.SeriesSummarization {
+	return &computev1.SeriesSummarization{Kind: &computev1.SeriesSummarization_BucketCount{BucketCount: &computev1.BucketCountSummary{BucketCount: int32(n)}}}
+}
+
+// timestampConstant is nil for a nil time, which leaves that side of a time range filter open.
+func timestampConstant(t *time.Time) *computev1.TimestampConstant {
+	if t == nil {
+		return nil
+	}
+	return &computev1.TimestampConstant{Kind: &computev1.TimestampConstant_Literal{Literal: &computev1.ComputeTimestamp{Seconds: t.Unix(), Nanos: int64(t.Nanosecond())}}}
+}
+
+// grpcNumericInput is numericInput for the gRPC compute service.
+func grpcNumericInput(qm NominalQueryModel, sel *computev1.SeriesSelection) *computev1.NumericExpression {
+	switch qm.ChannelDataType {
+	case ChannelDataTypeStruct:
+		return &computev1.NumericExpression{Kind: &computev1.NumericExpression_StructField{StructField: &computev1.NumericStructFieldExpression{
+			Input: structSeries(sel), Path: []*computev1.StringConstant{stringLiteral(qm.StructFieldPath)},
+		}}}
+	case ChannelDataTypeDoubleArray:
+		return &computev1.NumericExpression{Kind: &computev1.NumericExpression_ArrayIndex{ArrayIndex: &computev1.NumericArrayIndexExpression{
+			Input: &computev1.NumericArrayExpression{Kind: &computev1.NumericArrayExpression_SeriesSelection{SeriesSelection: sel}},
+			Index: grpcArrayIndex(qm),
+		}}}
+	}
+	return &computev1.NumericExpression{Kind: &computev1.NumericExpression_SeriesSelection{SeriesSelection: sel}}
+}
+
+// grpcEnumInput is enumInput for the gRPC compute service.
+func grpcEnumInput(qm NominalQueryModel, sel *computev1.SeriesSelection) *computev1.CategoricalExpression {
+	switch qm.ChannelDataType {
+	case ChannelDataTypeStruct:
+		return &computev1.CategoricalExpression{Kind: &computev1.CategoricalExpression_StructField{StructField: &computev1.CategoricalStructFieldExpression{
+			Input: structSeries(sel), Path: []*computev1.StringConstant{stringLiteral(qm.StructFieldPath)},
+		}}}
+	case ChannelDataTypeStringArray:
+		return &computev1.CategoricalExpression{Kind: &computev1.CategoricalExpression_ArrayIndex{ArrayIndex: &computev1.CategoricalArrayIndexExpression{
+			Input: &computev1.CategoricalArrayExpression{Kind: &computev1.CategoricalArrayExpression_SeriesSelection{SeriesSelection: sel}},
+			Index: grpcArrayIndex(qm),
+		}}}
+	}
+	return &computev1.CategoricalExpression{Kind: &computev1.CategoricalExpression_SeriesSelection{SeriesSelection: sel}}
+}
+
+func structSeries(sel *computev1.SeriesSelection) *computev1.StructExpression {
+	return &computev1.StructExpression{Kind: &computev1.StructExpression_SeriesSelection{SeriesSelection: sel}}
+}
+
+// grpcArrayIndex is the query's array index, which finishComputeQuery has checked.
+func grpcArrayIndex(qm NominalQueryModel) *computev1.IntegerConstant {
+	index, _ := qm.arrayIndex()
+	return &computev1.IntegerConstant{Kind: &computev1.IntegerConstant_Literal{Literal: int32(index)}}
 }
 
 // wholeArraySeries selects every element of an array channel across every series the source and
@@ -216,7 +358,7 @@ func stringSet(values []string) *computev1.ParameterizedStringSet {
 	return &computev1.ParameterizedStringSet{Kind: &computev1.ParameterizedStringSet_Literal{Literal: &computev1.ParameterizedStringSetLiteral{Values: constants}}}
 }
 
-// outcomeToConjure wraps a whole-array outcome in the Conjure result the transform reads.
+// outcomeToConjure wraps an outcome in the Conjure result the transform reads.
 func outcomeToConjure(o *computev1.ComputationOutcomeWithUnits) (computeapi.ComputeWithUnitsResult, error) {
 	var result computeapi.ComputeWithUnitsResult
 	if symbol, ok := o.GetUnits().GetKind().(*computev1.ComputationUnits_Single); ok {
@@ -229,16 +371,37 @@ func outcomeToConjure(o *computev1.ComputationOutcomeWithUnits) (computeapi.Comp
 			ErrorType: computeapi.ErrorType(f.GetErrorType()), Code: computeapi.ErrorCode(f.GetHttpStatusCode())})
 		return result, nil
 	}
-	arrow := o.GetOutcome().GetSuccess().GetArrow()
-	var plot computeapi.ArrowArrayPlot
-	switch arrow.GetShape() {
-	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_NUMERIC_ARRAY_BUCKETS:
-		plot = computeapi.NewArrowArrayPlotFromBucketedNumeric(computeapi.BucketedNumericArrayPlot{ArrowBinary: arrow.GetIpcStream()})
-	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_CATEGORICAL_ARRAY_BUCKETS:
-		plot = computeapi.NewArrowArrayPlotFromBucketedEnum(computeapi.BucketedEnumArrayPlot{ArrowBinary: arrow.GetIpcStream()})
-	default:
-		return result, fmt.Errorf("unexpected compute result %T %s", o.GetOutcome().GetSuccess().GetKind(), arrow.GetShape())
+	response, err := resultToConjure(o.GetOutcome().GetSuccess())
+	result.ComputeResult = computeapi.NewComputeNodeResultFromSuccess(response)
+	return result, err
+}
+
+// resultToConjure maps a result to the Conjure response arm that carries the same Arrow stream.
+func resultToConjure(r *computev1.ComputationResult) (computeapi.ComputeNodeResponse, error) {
+	if grouped := r.GetGrouped(); grouped != nil {
+		responses := make([]computeapi.GroupedComputeNodeResponse, len(grouped.GetGroups()))
+		for i, group := range grouped.GetGroups() {
+			inner, err := resultToConjure(group.GetResult())
+			if err != nil {
+				return computeapi.ComputeNodeResponse{}, err
+			}
+			responses[i] = computeapi.GroupedComputeNodeResponse{Grouping: computeapi.NewGroupingFromTagsWithValues(group.GetGrouping().GetTags()), Response: inner}
+		}
+		return computeapi.NewComputeNodeResponseFromGrouped(computeapi.GroupedComputeNodeResponses{Responses: responses}), nil
 	}
-	result.ComputeResult = computeapi.NewComputeNodeResultFromSuccess(computeapi.NewComputeNodeResponseFromArray(plot))
-	return result, nil
+	arrow := r.GetArrow()
+	stream := arrow.GetIpcStream()
+	switch arrow.GetShape() {
+	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_NUMERIC_BUCKETS:
+		return computeapi.NewComputeNodeResponseFromArrowBucketedNumeric(computeapi.ArrowPlot{ArrowBinary: stream}), nil
+	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_NUMERIC:
+		return computeapi.NewComputeNodeResponseFromArrowNumeric(computeapi.ArrowPlot{ArrowBinary: stream}), nil
+	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_CATEGORICAL_BUCKETS:
+		return computeapi.NewComputeNodeResponseFromArrowBucketedEnum(computeapi.ArrowPlot{ArrowBinary: stream}), nil
+	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_NUMERIC_ARRAY_BUCKETS:
+		return computeapi.NewComputeNodeResponseFromArray(computeapi.NewArrowArrayPlotFromBucketedNumeric(computeapi.BucketedNumericArrayPlot{ArrowBinary: stream})), nil
+	case computev1.ArrowResultShape_ARROW_RESULT_SHAPE_CATEGORICAL_ARRAY_BUCKETS:
+		return computeapi.NewComputeNodeResponseFromArray(computeapi.NewArrowArrayPlotFromBucketedEnum(computeapi.BucketedEnumArrayPlot{ArrowBinary: stream})), nil
+	}
+	return computeapi.ComputeNodeResponse{}, fmt.Errorf("unexpected compute result %T %s", r.GetKind(), arrow.GetShape())
 }
